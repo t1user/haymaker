@@ -1085,3 +1085,28 @@ def test_roll_state_round_trips_through_book_persistence(
 
     assert recovered.rolls.for_series("es-series") == state
     assert recovered.rolls.all(active_only=True) == (state,)
+
+
+def test_corrected_decision_survives_bson_and_missing_metadata_defaults_empty(
+    book, state_saver
+):
+    from bson import BSON
+    from bson.codec_options import CodecOptions
+    from haymaker.book.positions import SignalExecutionState
+
+    now = datetime.now(timezone.utc)
+    metadata = {"nested": [2**48, now, now.isoformat(), None]}
+    book.create_signal_position(
+        "alpha",
+        "brackets",
+        contract(),
+        target_quantity=2,
+        target_created_at=now,
+        metadata=metadata,
+    )
+    book.correct_signal_position("alpha", 1, now)
+    saved = state_saver.read({"state_key": "signal_execution:alpha"})[0]
+    document = BSON.encode(saved).decode(codec_options=CodecOptions(tz_aware=True))
+    assert SignalExecutionState.decode(document).target.metadata == metadata
+    del document["target_metadata"]
+    assert SignalExecutionState.decode(document).target.metadata == {}

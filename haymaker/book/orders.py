@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from ..saver import AbstractBaseSaver
+from .metadata import decode_metadata, encode_metadata
 from .persistence import PersistenceWriter
 
 from collections.abc import Mapping, Sequence
@@ -358,6 +359,14 @@ class OrderInfo:
         """Return the complete order document stored by Book."""
 
         self._capture_trade_log()
+        params = dict(self.params)
+        if self.role in {"OPEN", "CLOSE"} and isinstance(
+            params.get("metadata"), Mapping
+        ):
+            metadata = params.pop("metadata")
+            params = {**tree(params), "metadata": encode_metadata(metadata)}
+        else:
+            params = tree(params)
         return {
             "orderId": self.orderId,
             "clientId": self.clientId,
@@ -370,7 +379,7 @@ class OrderInfo:
             "execution_model_name": self.execution_model_name,
             "signal_key": self.signal_key,
             "position_id": self.position_id,
-            "params": tree(dict(self.params)),
+            "params": params,
             "fills": [record.encode() for record in self.fills],
             "applied_fill_keys": sorted(self._applied_fill_keys),
             "active": self.active,
@@ -386,6 +395,14 @@ class OrderInfo:
                 "Book order lacks signal attribution; standalone conversion required"
             )
         trade = decode_tree(data["trade"])
+        params = dict(data.get("params", {}))
+        if data["role"] in {"OPEN", "CLOSE"} and isinstance(
+            params.get("metadata"), Mapping
+        ):
+            metadata = params.pop("metadata")
+            params = {**decode_tree(params), "metadata": decode_metadata(metadata)}
+        else:
+            params = decode_tree(params)
         info = cls(
             trade=trade,
             trade_log=tuple(
@@ -396,7 +413,7 @@ class OrderInfo:
             execution_model_name=str(data["execution_model_name"]),
             signal_key=data.get("signal_key"),
             position_id=data.get("position_id"),
-            params=decode_tree(data.get("params", {})),
+            params=params,
             fills=tuple(FillRecord.decode(fill) for fill in data.get("fills", ())),
             _applied_fill_keys=set(data.get("applied_fill_keys", ())),
             _persistence_priority=int(data.get("priority", 0)),

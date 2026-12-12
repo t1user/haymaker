@@ -565,8 +565,8 @@ ExecutionRouter forwards model feedback to the connected Portfolio.
 
 Override ``Portfolio.onFeedback(target, *args)`` to implement sequencing such
 as closing A before requesting B. Check the concrete Contract, quantity and
-target creation time against your own pending allocation. Notifications contain
-persisted target fields, not arbitrary execution metadata. They may repeat
+target creation time against your own pending allocation. Contract execution notifications contain
+only persisted target fields. Signal execution also includes decision metadata. They may repeat
 after restart, so feedback policy must be idempotent. Book queries remain the
 recovery authority if a notification was missed. This is an extension point,
 not a built-in cross-Contract allocation algorithm.
@@ -821,6 +821,26 @@ Bracket execution
 family. The legs convert a completely filled entry Trade and validated Signal
 metadata into IB stop or take-profit order fields. Their ``vol_field`` defaults
 to ``atr`` and must be present in PositionTarget metadata.
+
+At acceptance, the model copies the decision into ``SignalTarget.metadata``.
+Book stores it as ``target_metadata``. Each OPEN and CLOSE records that decision
+in ``OrderInfo.params["metadata"]``. For example, a CLOSE can record a new
+``atr`` of 9 there while ``params["atr"]`` remains 5 for the held position.
+Only validated protection inputs determine the brackets. Reserve ``metadata``
+for the decision when choosing a leg's ``vol_field``.
+
+A reversal uses the same decision and target creation time for the replacement
+OPEN after restart unless the model accepts a newer target. Protective and
+manual exits retain their own roles. Conversion keeps legacy parameters and
+leaves unavailable decision metadata empty.
+
+Use string keys and nested mappings, lists, strings, bytes, booleans, signed
+64-bit integers, floats, ``None``, or Python ``date``, ``datetime`` and ``time``
+values. Dates and times retain their ISO representation, including any UTC
+offset. Literal strings stay strings. Keys cannot contain a null character or
+match an ib_insync export or the codec markers ``__date__``, ``__datetime__``
+and ``__time__``. The model rejects unsupported values, nesting beyond 64
+levels and metadata over 1 MiB in BSON before it replaces the accepted target.
 
 .. autoclass:: haymaker.components.AbstractBracketLeg
 

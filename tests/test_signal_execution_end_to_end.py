@@ -1,6 +1,8 @@
 """Independent signal-to-broker tests; keep the older integration suite too."""
 
 import asyncio
+from datetime import date, datetime, time, timedelta, timezone
+from dataclasses import replace
 
 import ib_insync as ibi
 import pytest
@@ -168,6 +170,14 @@ async def test_differing_contract_exit_and_reversal(
         for t in broker.submitted
         if runtime.book.orders.by_id(t.order.orderId).role == StandardOrderRole.CLOSE
     )
+    assert runtime.book.orders.by_id(entry.order.orderId).params == {
+        "atr": 5,
+        "metadata": {"atr": 5},
+    }
+    assert runtime.book.orders.by_id(close.order.orderId).params == {
+        "atr": 5,
+        "metadata": {"atr": 9},
+    }
     assert close.contract == entry.contract
     assert close.order.ocaGroup == broker.submitted[1].order.ocaGroup
     await broker.fill(close, 1)
@@ -192,9 +202,17 @@ async def test_differing_contract_exit_and_reversal(
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
-@pytest.mark.parametrize("close_filled", [0, 1, 2])
+@pytest.mark.parametrize(
+    "close_filled, supersede", [(0, False), (1, False), (2, False), (2, True)]
+)
 async def test_reversal_recovers_new_contract_without_close_filled_callback(
-    position, atom_runtime_factory, order_saver, state_saver, direction, close_filled
+    position,
+    atom_runtime_factory,
+    order_saver,
+    state_saver,
+    direction,
+    close_filled,
+    supersede,
 ):
     """A detached persisted snapshot resumes the opening without old events."""
     runtime, broker, signal, model, pipe = position
@@ -207,9 +225,11 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
             target_quantity=-direction * 2,
             signal_key="alpha",
             intent=TargetIntent.REVERSE,
-            metadata={"atr": 9},
+            metadata={"atr": 9, "decision": "C"},
         )
     )
+    decision = runtime.book.targets.for_signal("alpha")
+    close_id = broker.submitted[-1].order.orderId
     if close_filled:
         await broker.fill(broker.submitted[-1], close_filled, notify_filled=False)
     assert len(broker.submitted) == 4
@@ -230,6 +250,22 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
     for trade in replacement.submitted:
         recovered.rebind_trade(trade)
     resumed = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
+    assert recovered.targets.for_signal("alpha") == decision
+    assert recovered.orders.by_id(close_id).params == {
+        "atr": 5,
+        "metadata": {"atr": 9, "decision": "C"},
+    }
+    if supersede:
+        resumed.onData(
+            PositionTarget(
+                contract=incoming,
+                target_quantity=-direction * 2,
+                signal_key="alpha",
+                intent=TargetIntent.OPEN,
+                metadata={"atr": 7, "decision": "D"},
+            )
+        )
+        decision = recovered.targets.for_signal("alpha")
     resumed.recover()
     if close_filled < 2:
         assert len(replacement.submitted) == 4
@@ -237,6 +273,118 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
     assert len(replacement.submitted) == 5
     new_entry = replacement.submitted[-1]
     assert new_entry.contract == incoming
+    assert recovered.targets.for_signal("alpha") == decision
+    assert recovered.orders.by_id(new_entry.order.orderId).params == {
+        "atr": 7 if supersede else 9,
+        "metadata": dict(decision.metadata),
+    }
     await replacement.fill(new_entry)
     assert recovered.positions._for_signal("alpha").filled_quantity == -direction * 2
     assert replacement.quantities[incoming] == -direction * 2
+
+
+async def test_decision_round_trip_and_protection(position, order_saver, state_saver):
+    runtime, broker, signal, model, pipe = position
+    nested = {
+        "values": [
+            None,
+            "None",
+            "2026-01-02",
+            True,
+            3.5,
+            b"abc",
+            date.today(),
+            time(12, 1),
+            datetime.now(timezone.utc),
+        ],
+        "atr": 999,
+    }
+    frame = observation(1)
+    frame["context"] = [nested]
+    frame["sl_price"] = -10
+    frame["ocaGroup"] = "unused"
+    expected = {
+        "atr": 5,
+        "context": deepcopy(nested),
+        "sl_price": -10,
+        "ocaGroup": "unused",
+    }
+    signal.onData(frame)
+    nested["values"].clear()
+    accepted = runtime.book.targets.for_signal("alpha")
+    accepted.metadata["context"]["values"].clear()
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert restored.targets.for_signal("alpha").metadata == expected
+    assert restored.orders.by_id(entry.order.orderId).params == {
+        "atr": 5,
+        "metadata": expected,
+    }
+
+    def legs(trades):
+        stop, profit = [trade.order for trade in trades]
+        assert stop.ocaGroup == profit.ocaGroup and stop.ocaGroup not in ("", "unused")
+        return (
+            stop.orderType,
+            stop.auxPrice,
+            stop.totalQuantity,
+            stop.ocaType,
+            profit.ocaType,
+        )
+
+    first = legs(broker.submitted[1:])
+    await broker.fill(broker.submitted[1])
+    assert runtime.book.targets.for_signal("alpha").metadata == {}
+    assert (
+        "metadata"
+        not in runtime.book.orders.by_id(broker.submitted[1].order.orderId).params
+    )
+    signal.signal_type = SignalType.STATE
+    model.onData(
+        PositionTarget(
+            contract=entry.contract,
+            signal_key="alpha",
+            intent=TargetIntent.OPEN,
+            target_quantity=2,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[-1])
+    assert legs(broker.submitted[-2:]) == first
+
+
+async def test_invalid_or_stale_decision_leaves_accepted_target(position):
+    runtime, broker, signal, model, pipe = position
+    signal.onData(observation(1))
+    await broker.fill(broker.submitted[0])
+    accepted = runtime.book.targets.for_signal("alpha")
+    close = PositionTarget(
+        contract=accepted.contract,
+        signal_key="alpha",
+        target_quantity=0,
+        intent=TargetIntent.CLOSE,
+    )
+    assert not model.accept(
+        replace(close, created_at=accepted.target_created_at - timedelta(seconds=1))
+    )
+    for bad in [
+        {1: 2},
+        {"Order": {}},
+        {"__date__": "x"},
+        {"a\0": 1},
+        object(),
+        2**64,
+        "x" * 2**20,
+    ]:
+        with pytest.raises(ValueError, match="metadata"):
+            model.accept(replace(close, metadata={"nested": [bad]}))
+        assert runtime.book.targets.for_signal("alpha") is accepted
+        assert len(broker.submitted) == 3
+    assert model.accept(close)
+    assert runtime.book.orders.by_id(broker.submitted[-1].order.orderId).params == {
+        "atr": 5,
+        "metadata": {},
+    }

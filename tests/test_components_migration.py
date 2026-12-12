@@ -95,7 +95,7 @@ def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
             "strategy": "alpha",
             "action": "OPEN",
             "trade": tree(trade),
-            "params": {"position_id": "position"},
+            "params": {"position_id": "position", "open": {"atr": 5}},
             "active": False,
         },
         source_database="legacy",
@@ -108,6 +108,8 @@ def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
     assert converted["signal_key"] == "alpha"
     assert converted["position_id"] == "position"
     assert converted["params"]["legacy_action"] == "OPEN"
+    assert converted["params"]["metadata"] == {}
+    assert converted["params"]["open"] == {"atr": 5}
     assert converted["fills"][0]["deduplication_key"] == "exec-1"
     assert converted["migration_id"] == MIGRATION_ID
 

@@ -167,6 +167,8 @@ def convert_order(
     )
     params = dict(document.get("params") or {})
     params.setdefault("legacy_action", action)
+    if role in {"OPEN", "CLOSE"}:
+        params.setdefault("metadata", {})
     if role == "ROLL":
         for old_name, new_name in (("old", "old_contract"), ("new", "new_contract")):
             if old_name in params:
@@ -245,6 +247,7 @@ def convert_latest_strategy_snapshot(
                 "target_quantity": quantity,
                 "target_created_at": snapshot_time,
                 "target_contract": tree(contract),
+                "target_metadata": {},
                 "target_protection_inputs": tree(protection_inputs),
                 "position_id": state.get("position_id") or None,
                 "blocked_direction": blocked_direction,

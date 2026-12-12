@@ -45,8 +45,9 @@ class ExecutionModel(Atom, ABC):
     ``targetReachedEvent`` emits a PositionTarget after accounting confirms
     convergence, and forwards it through Atom's reverse feedback path. It is
     distinct from ``dataEvent`` (target acceptance). Built-in completion
-    notifications contain persisted identity, quantity and creation time,
-    not arbitrary target metadata, and may be repeated after recovery.
+    notifications contain persisted identity, quantity and creation time.
+    Signal execution also includes accepted decision metadata. Notifications
+    may repeat after recovery.
     """
 
     @property

@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -538,6 +537,7 @@ class BracketExecutionModel(ExecutionModel):
                 target_quantity=target.target_quantity,
                 target_created_at=target.created_at,
                 protection_inputs=inputs,
+                metadata=target.metadata,
             )
         )
         self._converge()
@@ -653,6 +653,8 @@ class BracketExecutionModel(ExecutionModel):
         required = {
             leg.vol_field for leg in (self.stop, self.take_profit) if leg is not None
         }
+        if "metadata" in required:
+            raise ValueError("metadata is reserved for decision context")
         missing = required - metadata.keys()
         if missing:
             names = ", ".join(sorted(missing))
@@ -690,6 +692,7 @@ class BracketExecutionModel(ExecutionModel):
                         target_quantity=target,
                         signal_key=self.signal_key,
                         created_at=accepted.target_created_at,
+                        metadata=accepted.metadata,
                     )
                 )
             return
@@ -698,7 +701,7 @@ class BracketExecutionModel(ExecutionModel):
                 "Recovered bracket target requests unsupported same-side resizing"
             )
         if current:
-            self._submit_close(state)
+            self._submit_close(state, accepted)
         else:
             self._submit_open(state, accepted)
 
@@ -724,8 +727,8 @@ class BracketExecutionModel(ExecutionModel):
                 self.name,
                 contract,
                 target_quantity=target,
-                target_created_at=accepted.target_created_at
-                or datetime.now(timezone.utc),
+                target_created_at=accepted.target_created_at,
+                metadata=accepted.metadata,
                 protection_inputs=accepted.protection_inputs,
             )
         order = ibi.Order(
@@ -740,7 +743,10 @@ class BracketExecutionModel(ExecutionModel):
             execution_model_name=self.name,
             signal_key=self.signal_key,
             position_id=state.position_id,
-            params=self._current_protection_inputs(state),
+            params={
+                **self._current_protection_inputs(state),
+                "metadata": dict(accepted.metadata),
+            },
         )
         if trade is not None:
             self._bind_entry(trade)
@@ -751,7 +757,7 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError("Position protection identity is unavailable")
         return protection.protection_inputs
 
-    def _submit_close(self, state: SignalPosition) -> None:
+    def _submit_close(self, state: SignalPosition, accepted: SignalTarget) -> None:
         if state.contract is None:
             raise RuntimeError("Cannot close a position without its held Contract")
         options = {
@@ -770,7 +776,10 @@ class BracketExecutionModel(ExecutionModel):
             execution_model_name=self.name,
             signal_key=self.signal_key,
             position_id=state.position_id,
-            params=self._current_protection_inputs(state),
+            params={
+                **self._current_protection_inputs(state),
+                "metadata": dict(accepted.metadata),
+            },
         )
         if trade is not None:
             self._bind_convergence(trade)

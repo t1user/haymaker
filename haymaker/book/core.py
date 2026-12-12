@@ -352,7 +352,8 @@ class Book:
         contract: ibi.Contract,
         *,
         target_quantity: float,
-        target_created_at: datetime,
+        target_created_at: datetime | None,
+        metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalPosition:
         """Create and persist a fresh independently managed position."""
@@ -364,6 +365,7 @@ class Book:
                 contract,
                 target_quantity=target_quantity,
                 target_created_at=target_created_at,
+                metadata=metadata,
                 protection_inputs=protection_inputs,
             )
         ).position

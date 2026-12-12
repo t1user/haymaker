@@ -23,6 +23,7 @@ from ..validators import (
 from types import MappingProxyType
 from uuid import uuid4
 from ..saver import AbstractBaseSaver
+from .metadata import DecisionMetadata, encode_metadata, decode_metadata
 from .persistence import utc_now, PersistenceWriter
 from .rolls import RollState, FutureRollStage
 from .orders import FillRecord, OrderInfo, fill_direction
@@ -77,6 +78,7 @@ class SignalTarget:
         target_quantity: Absolute signed desired quantity.
         target_created_at: Accepted message time; absent for untimed recovered state.
         contract: Destination for the next opening; may be absent when cleared.
+        metadata: Upstream decision context retained independently of protection.
         protection_inputs: Saved inputs for that opening, separate from held protection.
     """
 
@@ -85,6 +87,7 @@ class SignalTarget:
     target_quantity: float
     target_created_at: datetime | None = None
     contract: ibi.Contract | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
     protection_inputs: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -95,6 +98,7 @@ class SignalTarget:
             "target_quantity",
             finite_number(self.target_quantity, "target_quantity"),
         )
+        object.__setattr__(self, "metadata", DecisionMetadata(self.metadata))
         if self.target_created_at is not None:
             aware_datetime(self.target_created_at, "target_created_at")
         if self.contract is not None:
@@ -287,6 +291,7 @@ class SignalExecutionState:
             execution_model_name=self.execution_model_name,
             target_quantity=filled_quantity,
             target_created_at=corrected_at,
+            metadata=self.target.metadata if self.target else {},
             contract=None if flat else self.contract,
             protection_inputs=protection.protection_inputs,
         )
@@ -309,6 +314,9 @@ class SignalExecutionState:
             "filled_quantity": self.filled_quantity,
             "target_quantity": self.target_quantity,
             "target_created_at": self.target_created_at,
+            "target_metadata": (
+                encode_metadata(self.target.metadata) if self.target else {}
+            ),
             "target_contract": tree(self.target_contract),
             "target_protection_inputs": tree(dict(self.target_protection_inputs)),
             "position_id": self.position_id,
@@ -342,6 +350,7 @@ class SignalExecutionState:
                 execution_model_name=position.execution_model_name,
                 target_quantity=data["target_quantity"],
                 target_created_at=decode_tree(data.get("target_created_at")),
+                metadata=decode_metadata(data.get("target_metadata", {})),
                 contract=decode_tree(data["target_contract"]),
                 protection_inputs=decode_tree(data["target_protection_inputs"]),
             )
@@ -781,7 +790,8 @@ class PositionStore:
         contract: ibi.Contract,
         *,
         target_quantity: float,
-        target_created_at: datetime,
+        target_created_at: datetime | None,
+        metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalExecutionState:
         """Construct a new position for Book to persist with an evidence checkpoint."""
@@ -800,6 +810,7 @@ class PositionStore:
                 contract=contract,
                 target_quantity=target_quantity,
                 target_created_at=target_created_at,
+                metadata=metadata,
                 protection_inputs=protection_inputs,
             ),
             protection=ProtectionState(

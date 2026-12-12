@@ -130,6 +130,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   position_id. Hold `contract/protection_inputs` separately from pending
   `target_contract/target_protection_inputs`; target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
+- Snapshot decision metadata at signal target acceptance. Keep it in
+  `target_metadata` and copy it to OPEN and CLOSE `params["metadata"]`.
+  CLOSE uses the held position's validated protection inputs even when the
+  accepted decision requests a reversal. Preserve its timestamp and metadata
+  through the flat interval. Protective and manual exits have their own roles.
 - Attach protection only after complete entry filling. Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.
