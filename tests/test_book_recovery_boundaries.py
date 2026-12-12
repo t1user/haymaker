@@ -101,18 +101,18 @@ def test_checkpoint_preserves_explicit_correction_and_reset(
 
 
 def test_rebound_order_is_counted_once_after_restart(book, order_saver, state_saver):
-    """Old persisted broker IDs must not become extra execution evidence."""
+    """Repeated sparse rebinds retain one order and one execution."""
     opening = trade(order_id=7, perm_id=900)
     book.save_order(order_info(opening, signal_key=None))
     execution = fill(opening)
     book.apply_fill(opening, execution)
-    for order_id in (8, 3):
+    for order_id in (0, 7):
         rebound = trade(order_id=order_id, perm_id=900)
         book.rebind_trade(rebound)
         book = restore(order_saver, state_saver)
         assert book.positions.filled_quantity(opening.contract) == 1
         assert len(book.orders.query()) == 1
-        assert book.orders.by_perm_id(900).orderId == order_id
+        assert book.orders.by_perm_id(900).orderId == 7
         assert not book.apply_fill(rebound, execution)
 
 
@@ -128,15 +128,15 @@ def test_trade_log_survives_legacy_restore_rebind_and_overlap(
     del order_saver.read({})[0]["trade_log"]
 
     book = restore(order_saver, state_saver)
-    rebound = trade(order_id=2)
+    rebound = trade()
     rebound.log.append(repeated)
     book.rebind_trade(rebound)
     rebound.log.append(repeated)
     book.rebind_trade(rebound)
     book = restore(order_saver, state_saver)
-    book.rebind_trade(trade(order_id=2))  # A fresh connection has no log.
+    book.rebind_trade(trade())  # A fresh connection has no log.
     book = restore(order_saver, state_saver)
-    info = book.orders.by_id(2)
+    info = book.orders.by_id(1)
     assert info.trade_log == (pending, repeated, repeated, repeated)
     assert info.trade.log == []
     assert rebound.log == [repeated, repeated]

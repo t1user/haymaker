@@ -486,3 +486,70 @@ async def test_manual_full_close_clears_target_but_partial_close_does_not(
     await controller.onExecDetailsEvent(current, item)
     assert runtime.book.positions._for_signal("alpha").target_quantity == 0
     assert runtime.book.positions.filled_quantity(current.contract) == 0
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_nq_zero_id_recovery_keeps_execution_ids(
+    book, order_saver, state_saver, completed
+):
+    original = trade(order_id=81586, perm_id=1429084320, quantity=1)
+    original.contract.symbol = "NQ"
+    original.order.clientId = 4
+    original.order.orderRef = "saved"
+    book.save_order(order_info(original, signal_key=None))
+    terminal = deepcopy(original)
+    terminal.order.orderId = terminal.orderStatus.orderId = 0
+    terminal.order.orderRef = ""
+    terminal.orderStatus.status = "Filled"
+    terminal.orderStatus.filled = 1
+    terminal.orderStatus.remaining = 0
+    item = fill(terminal)
+    item.execution.clientId = 4
+    expected = deepcopy(item.execution)
+    terminal.fills.append(item)
+    broker = Mock(spec=ibi.IB)
+    broker.trades.return_value = [deepcopy(original) if completed else terminal]
+    broker.openTrades.return_value = broker.fills.return_value = []
+    sync = OrderSync(broker, book).run()
+    if completed:
+        sync.resolve_completed_trades([terminal])
+    assert sync.done == [terminal]
+    assert terminal.order.orderId == 81586
+    assert terminal.order.orderRef == "saved"
+    assert book.apply_fill(terminal, terminal.fills[0])
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert not OrderSync(broker, restored).run().recovered_terminal_fills
+    info = restored.orders.by_id(81586)
+    assert info.orderRef == "saved"
+    assert [record.execution for record in info.fills] == [expected]
+    assert restored.positions.filled_quantity(original.contract) == 1
+
+
+@pytest.mark.parametrize("completed", [False, True])
+@pytest.mark.parametrize(
+    "field,value",
+    [("orderId", 2), ("permId", 202), ("clientId", 3), ("orderRef", "other")],
+)
+def test_sync_conflict_leaves_cached_and_saved_trades_untouched(
+    book, completed, field, value
+):
+    original = trade()
+    original.order.orderRef = "saved"
+    info = book.save_order(order_info(original))
+    candidate = deepcopy(original)
+    candidate.orderStatus.status = "Cancelled"
+    setattr(candidate.order, field, value)
+    candidate.fills.append(fill(candidate))
+    fills = candidate.fills
+    broker = Mock(spec=ibi.IB)
+    broker.trades.return_value = [original if completed else candidate]
+    broker.openTrades.return_value = broker.fills.return_value = []
+    with pytest.raises(ValueError, match=field):
+        sync = OrderSync(broker, book).run()
+        sync.resolve_completed_trades([candidate])
+    assert info.trade is original
+    assert not info.fills
+    assert candidate.fills is fills
+    assert getattr(candidate.order, field) == value

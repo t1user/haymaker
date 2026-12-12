@@ -479,11 +479,6 @@ class PositionStore:
             )
         self._signals.clear()
 
-    def _rekey_order(self, old_id: int, new_id: int) -> None:
-        """Move a rebound order's contribution without applying its fills again."""
-        contribution = self._contributions.pop(("order", old_id), {})
-        self._contributions[("order", new_id)] = contribution
-
     def _for_signal(self, signal_key: str) -> SignalExecutionState | None:
         """Return one recovered signal execution state without creating it."""
 

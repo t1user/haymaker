@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
 from typing import Any, Literal, Self
+from uuid import uuid4
 
 import eventkit as ev  # type: ignore
 import ib_insync as ibi
@@ -575,7 +576,14 @@ class Controller(Atom):
         ):
             raise ValueError("Order account differs from the reconciled account")
         self.book.check_writable()
+        reference = uuid4().hex
+        order.orderRef = reference
         trade = self.trader.trade(contract, order)
+        if not trade.order.orderRef:
+            trade.order.orderRef = reference
+        elif trade.order.orderRef != reference:
+            self.disable_trading("Broker returned a conflicting orderRef")
+            raise OrderIdentityError("Broker returned a conflicting orderRef")
         self.register_order(
             trade,
             role=metadata.role,
@@ -717,9 +725,8 @@ class Controller(Atom):
         if not misc.valid_trade_fill(trade, fill):
             return
         info = (
-            self.assign_manual_trade(trade)
-            or self.book.orders.by_id(trade.order.orderId)
-            or self.book.orders.by_perm_id(trade.order.permId)
+            self.book.orders.match_trade(trade)
+            or self.assign_manual_trade(trade)
             or self.assign_unknown_trade(trade)
         )
         if info is not None:
@@ -736,9 +743,7 @@ class Controller(Atom):
         """Persist final commission evidence and optionally write a blotter row."""
 
         await asyncio.sleep(0)
-        info = self.book.orders.by_id(
-            trade.order.orderId
-        ) or self.book.orders.by_perm_id(trade.order.permId)
+        info = self.book.orders.match_trade(trade)
         if info is None:
             log.error(
                 "Commission report for unknown orderId=%s clientId=%s permId=%s execId=%s",

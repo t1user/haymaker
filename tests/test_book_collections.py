@@ -166,17 +166,19 @@ def test_recovered_shorter_trade_log_cannot_drop_new_fill_evidence(state_saver):
     assert saved_fill.commission_report == report
 
 
-def test_in_place_trade_id_change_rekeys_its_contribution(
-    book, order_saver, state_saver
+@pytest.mark.parametrize("perm_id", [0, 101])
+def test_in_place_trade_id_change_preserves_contribution(
+    book, order_saver, state_saver, perm_id
 ):
-    """Mutable IB objects must not leave a second live or persisted order contract_position."""
-    opening = trade()
-    book.save_order(order_info(opening, signal_key=None))
+    opening = trade(perm_id=perm_id)
+    info = book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening))
     opening.order.orderId = 22
-    book.rebind_trade(opening)
-    assert book.orders.by_id(1) is None
-    assert book.orders.by_id(22).previous_order_ids == (1,)
+    with pytest.raises(ValueError, match="orderId"):
+        book.rebind_trade(opening)
+    assert book.orders.by_id(1) is info
+    assert info.orderId == 1
+    assert book.orders.by_id(22) is None
     recovered = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
@@ -194,21 +196,25 @@ def test_conflicting_broker_ids_fail_before_rebinding(book):
     assert info.trade is original
 
 
-def test_reused_superseded_id_fails_without_losing_evidence(
-    book, order_saver, state_saver
-):
-    """A cyclic alias history must not silently remove every version of an order."""
-    opening = trade()
-    book.save_order(order_info(opening, signal_key=None))
+def test_permanent_id_cannot_move_between_orders(book, order_saver, state_saver):
+    opening = trade(perm_id=0)
+    info = book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening))
-    book.rebind_trade(trade(order_id=2))
-    with pytest.raises(ValueError, match="superseded broker orderId"):
-        book.rebind_trade(trade(order_id=1))
+    other = book.save_order(order_info(trade(order_id=2, perm_id=202)))
+    with pytest.raises(ValueError, match="identify different orders"):
+        book.rebind_trade(trade(perm_id=202))
+    assert info.permId == 0
+    assert book.orders.by_perm_id(202) is other
+    opening.order.permId = 101
+    book.rebind_trade(opening)
+    assert book.orders.by_perm_id(101) is info
+    with pytest.raises(ValueError, match="orderId changed"):
+        book.rebind_trade(trade(order_id=3, perm_id=101))
     recovered = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     assert recovered.positions.filled_quantity(contract()) == 1
-    assert len(recovered.orders.query()) == 1
+    assert len(recovered.orders.query()) == 2
 
 
 @pytest.mark.parametrize("bag_first", [False, True])

@@ -155,10 +155,9 @@ and distinguish pre-existing failures from regressions.
   SyncCoordinator chooses safe broker corrections; SignalExecutionState defines their
   field changes and Book persists their accounting effects.
 - Persist complete Trade diagnostics and authoritative normalized
-  Fill/Execution evidence with actual IB orderId/clientId/permId. Rebind by
-  orderId with permId fallback; deduplicate normally by execId. Commission
-  updates must persist even with blotter output disabled; blotter is never
-  required to reconstruct accounting.
+  Fill/Execution evidence with actual IB orderId/clientId/permId. Deduplicate
+  normally by execId. Persist commission updates even when blotter output is
+  disabled. Accounting recovery must work without the blotter.
   Broker callbacks must use Book's fill/commission/rebinding methods, not replace
   OrderInfo.trade directly. Book Mongo savers decode UTC dates as aware datetimes;
   injected persistence backends must preserve that contract and raise on failure.
@@ -167,7 +166,17 @@ and distinguish pre-existing failures from regressions.
   independently of mutable IB Trade objects. Log and exclude foreign/empty execution
   placeholders; never discard a real fill just because its commission is pending.
   Unknown zero-ID Trades are errors and must not be persisted under synthetic IDs.
-  Known permanent orders can recover their previously stored nonzero order ID.
+  Match resident orders by the first nonzero orderId and verify clientId and
+  permId before changing a Trade or index. Accept the first nonzero permId.
+  A known permId can restore an omitted orderId. Never renumber an order.
+  Reconnect with the same username and API client ID. IB binding under another
+  username can assign a different orderId and requires operator review.
+- Controller reserves orderRef for a fresh UUID hex string on every new
+  submission, including copied replacements and reset orders. Modifications
+  retain it. Preserve imported and manual references, including blanks.
+  Reject conflicting nonempty references. Match by broker IDs only.
+  Register, queue the write and bind callbacks before yielding. A crash before
+  the initial write can lose attribution. Never resubmit solely on that basis.
 - A full, unambiguously attributed MANUAL close checkpoints target zero and cleared
   protection inputs with the fill. Cancel that position's remaining protective orders
   live and on recovery; reconciliation requires confirmed cancellation. Stay flat
@@ -187,9 +196,9 @@ and distinguish pre-existing failures from regressions.
   precedes derived projections, and the first failed write stops dependent work.
   Signal execution documents checkpoint applied fill keys atomically with quantity;
   startup finishes only uncheckpointed fills, preserving corrections and resets.
-  Rebound order records retain previous broker IDs so startup cannot count their
-  obsolete documents twice. Recover completed as well as active order
-  evidence. An explicit reset retains fills and persists concrete-target
+  Reject ambiguous order identities during restore and conversion.
+  Recover completed as well as active order evidence. An explicit reset
+  retains fills and persists concrete-target
   cutoffs so old fills do not resurrect cleared contract exposure.
 - Both execution modes use maintained `ContractPosition` records through
   `book.positions.filled_quantity(contract)` and `book.positions.by_contract()`;

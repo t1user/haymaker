@@ -28,6 +28,7 @@ class PositionBroker(ibi.IB):
     def __init__(self) -> None:
         super().__init__()
         self.submitted: list[ibi.Trade] = []
+        self.references: list[str] = []
         self.quantities: dict[ibi.Contract, float] = {}
         self._execution_number = 0
         self.contracts: dict[int, ibi.Contract] = {}
@@ -38,6 +39,7 @@ class PositionBroker(ibi.IB):
 
     def placeOrder(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
         """Accept a broker order and assign real-shaped IB identifiers."""
+        self.references.append(order.orderRef)
         order.orderId = len(self.submitted) + 1
         order.permId = 1000 + order.orderId
         trade = ibi.Trade(

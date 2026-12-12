@@ -179,16 +179,14 @@ class Book:
         return None
 
     def _bind_trade(self, trade: ibi.Trade) -> OrderInfo | None:
-        """Resolve a broker callback and move, rather than duplicate, its contribution."""
+        """Validate the incoming Trade before recovering or replacing evidence."""
         self.check_writable()
-        info = self.orders._match_trade(trade)
+        info = self.orders.match_trade(trade)
         if info is None:
             return None
         if info.trade is not trade and info.trade.isDone() and info.trade.fills:
             self.recover_terminal_executions(info)
-        previous_id = self.orders._rebind(info, trade)
-        if previous_id != info.orderId:
-            self.positions._rekey_order(previous_id, info.orderId)
+        self.orders._rebind(info, trade)
         return info
 
     def prune_order(self, order_id: int) -> None:

@@ -6,8 +6,10 @@ from functools import partial
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
+from threading import Event
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import ib_insync as ibi
 import pytest
@@ -780,8 +782,10 @@ async def test_unmatched_zero_order_id_fill_is_not_persisted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["", "manual"])
 async def test_manual_trade_has_explicit_role_and_source_attribution(
     controller_runtime,
+    reference,
 ):
     runtime, controller, _ = controller_runtime
     runtime.book._update_signal_state(
@@ -797,6 +801,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
         contract=contract(),
         order=ibi.Order(
             orderId=-1,
+            orderRef=reference,
             permId=999,
             action="SELL",
             totalQuantity=1,
@@ -806,6 +811,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
     await controller.onExecDetailsEvent(trade, fill(trade))
 
     info = runtime.book.orders.by_id(-1)
+    assert info.orderRef == reference
     assert info.role == StandardOrderRole.MANUAL
     assert info.signal_key == "alpha"
     assert info.position_id == "position"
@@ -1763,6 +1769,7 @@ def test_emergency_reset_liquidation_is_registered_with_position_attribution(
     assert trade.order.action == ("BUY" if quantity < 0 else "SELL")
     assert trade.order.totalQuantity == abs(quantity)
     assert info.role == StandardOrderRole.LIQUIDATION
+    assert info.orderRef == trade.order.orderRef != ""
     assert info.execution_model_name == "brackets"
     assert info.signal_key == "alpha"
     assert info.position_id == "position"
@@ -2833,7 +2840,7 @@ async def test_controller_run_does_not_restore_book(controller_runtime, monkeypa
 async def test_callbacks_rebind_accounting_before_recovery(
     controller_runtime, order_saver, state_saver, event
 ):
-    """Every broker callback preserves one order identity across ID changes."""
+    """Every broker callback preserves one order identity when the broker omits the local ID."""
     runtime, controller, _ = controller_runtime
     opening = controller.trade(
         contract(),
@@ -2847,10 +2854,10 @@ async def test_callbacks_rebind_accounting_before_recovery(
     rebound = ibi.Trade(
         contract=opening.contract,
         order=deepcopy(opening.order),
-        orderStatus=replace(opening.orderStatus, orderId=55),
+        orderStatus=replace(opening.orderStatus, orderId=0),
         fills=[execution],
     )
-    rebound.order.orderId = 55
+    rebound.order.orderId = 0
     report = ibi.CommissionReport(execId=execution.execution.execId, commission=2.5)
     if event == "status":
         controller.onOrderStatusEvent(rebound)
@@ -2858,8 +2865,7 @@ async def test_callbacks_rebind_accounting_before_recovery(
         await controller.onExecDetailsEvent(rebound, execution)
     else:
         await controller.onCommissionReport(rebound, execution, report)
-    assert runtime.book.orders.by_id(previous_id) is None
-    assert runtime.book.orders.by_id(55).trade is rebound
+    assert runtime.book.orders.by_id(previous_id).trade is rebound
     for _ in range(2):
         recovered = Book(
             order_saver=order_saver,
@@ -2870,7 +2876,9 @@ async def test_callbacks_rebind_accounting_before_recovery(
         assert len(recovered.orders.query()) == 1
         assert recovered.positions.filled_quantity(contract()) == 1
         if event == "commission":
-            assert recovered.orders.by_id(55).fills[0].commission_report == report
+            assert (
+                recovered.orders.by_id(previous_id).fills[0].commission_report == report
+            )
 
 
 def test_controller_refuses_submission_after_persistence_halts(
@@ -2906,3 +2914,94 @@ def test_rejections_are_scoped_by_execution_model(controller_runtime):
     )
 
     assert runtime.book.orders.rejection_count("brackets") == 1
+
+
+async def test_submission_returns_before_stalled_write_and_deferred_event(
+    controller_runtime, order_saver, state_saver, monkeypatch, caplog
+):
+    runtime, controller, trader = controller_runtime
+    runtime.book = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=True
+    )
+    started, release = Event(), Event()
+    save = order_saver.save
+    submit = trader.trade
+    seen = []
+    callback = Mock()
+
+    def stalled_save(document):
+        started.set()
+        assert release.wait(5)
+        save(document)
+
+    def send(contract, order):
+        seen.append(order.orderRef)
+        result = submit(contract, order)
+        runtime.ib.newOrderEvent.emit(result)
+        asyncio.get_running_loop().call_soon(result.filledEvent.emit, result)
+        return result
+
+    monkeypatch.setattr(order_saver, "save", stalled_save)
+    monkeypatch.setattr(trader, "trade", send)
+    try:
+        result = controller.trade(
+            contract(),
+            ibi.MarketOrder("BUY", 1, orderRef="user"),
+            role=StandardOrderRole.TARGET_ADJUSTMENT,
+            execution_model_name="serial",
+        )
+        result.filledEvent += callback
+        info = runtime.book.orders.by_id(result.order.orderId)
+        assert info.orderRef == seen[0] == UUID(seen[0], version=4).hex
+        assert len(result.filledEvent) == 2
+        assert await wait_for_condition(started.is_set)
+        assert await wait_for_condition(lambda: callback.called)
+        callback.assert_called_once_with(result)
+        result.order.totalQuantity = 2
+        runtime.ib.orderModifyEvent.emit(result)
+        assert info.orderRef == result.order.orderRef == seen[0]
+        assert "Unknown broker trade" not in caplog.text
+    finally:
+        release.set()
+        await runtime.book.close()
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert restored.orders.by_id(result.order.orderId).orderRef == seen[0]
+
+
+def test_rejected_send_leaves_no_registration(controller_runtime, monkeypatch):
+    runtime, controller, trader = controller_runtime
+    send = Mock(side_effect=RuntimeError("submission rejected"))
+    monkeypatch.setattr(trader, "trade", send)
+    with pytest.raises(RuntimeError, match="submission rejected"):
+        controller.trade(
+            contract(),
+            ibi.MarketOrder("BUY", 1),
+            role="OPEN",
+            execution_model_name="brackets",
+        )
+    send.assert_called_once()
+    assert send.call_args.args[1].orderRef
+    assert not runtime.book.orders.query()
+
+
+async def test_reset_tags_residual_liquidation(controller_runtime, monkeypatch):
+    runtime, controller, trader = controller_runtime
+    position = ibi.Position("test", contract(), 1, 100)
+    runtime.ib.reqPositionsAsync = AsyncMock(side_effect=[[position], []])
+    send = trader.trade
+    seen = []
+
+    def filled(contract, order):
+        seen.append(order.orderRef)
+        result = send(contract, order)
+        result.orderStatus.status = "Filled"
+        result.orderStatus.filled = order.totalQuantity
+        result.orderStatus.remaining = 0
+        return result
+
+    monkeypatch.setattr(trader, "trade", filled)
+    assert await controller.execute_reset()
+    assert seen == [runtime.book.orders.by_id(1).orderRef]
+    assert seen[0]

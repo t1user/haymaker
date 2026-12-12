@@ -30,9 +30,7 @@ class OrderSync:
         self.recovered_fills: list[tuple[ibi.Trade, ibi.Fill]] = []
         self.recovered_terminal_fills = False
         self.terminal_gaps: list[str] = []
-        self._trades_by_perm_id = {
-            trade.order.permId: trade for trade in ib.trades() if trade.order.permId
-        }
+        self._session = self._known_trades(ib.trades())
         self._fills_by_perm_id: dict[int, list[ibi.Fill]] = {}
         self._fills_by_order_id: dict[tuple[int, int], list[ibi.Fill]] = {}
         for fill in ib.fills():
@@ -40,6 +38,15 @@ class OrderSync:
             self._fills_by_order_id.setdefault(
                 (fill.execution.clientId, fill.execution.orderId), []
             ).append(fill)
+
+    def _known_trades(self, trades: Iterable[ibi.Trade]) -> dict[int, ibi.Trade]:
+        """Validate every candidate before merging any cached evidence."""
+        known = {}
+        for trade in trades:
+            info = self.book.orders.match_trade(trade)
+            if info is not None:
+                known[info.orderId] = trade
+        return known
 
     def run(self) -> Self:
         """Rebind, recover and classify one pass explicitly."""
@@ -52,9 +59,11 @@ class OrderSync:
         """Repair order-level gaps using the saved snapshot and existing IB caches."""
         for info in self.book.orders.query():
             trade = info.trade
+            # IB may mutate a bound Trade even if it leaves the session cache.
+            self.book.orders.match_trade(trade)
             if not trade.isDone():
                 continue
-            current = self._trades_by_perm_id.get(info.permId)
+            current = self._session.get(info.orderId)
             extra_fills = self._matching_broker_fills(trade)
             if current is not None and current is not trade:
                 extra_fills = (*extra_fills, *current.fills)
@@ -105,9 +114,7 @@ class OrderSync:
     def _unseen_fills(self, trade: ibi.Trade) -> tuple[ibi.Fill, ...]:
         """Return validated broker executions not yet normalized by Book."""
 
-        info = self.book.orders.by_id(
-            trade.order.orderId
-        ) or self.book.orders.by_perm_id(trade.order.permId)
+        info = self.book.orders.match_trade(trade)
         if info is None:
             raise ValueError("Rebound broker Trade has no Book order record")
         merged = info.execution_trade(
@@ -144,14 +151,14 @@ class OrderSync:
         """Match inactive local Trades to session history or execution fills."""
 
         for old_trade in self.inactive:
-            current = self._trades_by_perm_id.get(old_trade.order.permId)
+            current = self._session.get(old_trade.order.orderId)
             if current is not None:
-                current.order.orderId = old_trade.order.orderId
-                info = self.book.orders.by_id(old_trade.order.orderId)
-                if info is not None:
-                    current.fills = info.execution_trade(
-                        (*current.fills, *self._matching_broker_fills(current))
-                    ).fills
+                info = self.book.orders.match_trade(current)
+                if info is None or info.orderId != old_trade.order.orderId:
+                    raise ValueError("Cached Trade lost its Book identity")
+                current.fills = info.execution_trade(
+                    (*current.fills, *self._matching_broker_fills(current))
+                ).fills
             else:
                 current = self._reconstruct_from_fills(old_trade)
             if current is None:
@@ -179,16 +186,11 @@ class OrderSync:
 
     def resolve_completed_trades(self, completed: list[ibi.Trade]) -> None:
         """Resolve missing terminal status using broker completed-order evidence."""
-        known = {
-            trade.order.permId: trade
-            for trade in completed
-            if trade.order.permId and trade.isDone()
-        }
+        known = self._known_trades(trade for trade in completed if trade.isDone())
         for trade in tuple(self.unresolved):
-            terminal = known.get(trade.order.permId)
+            terminal = known.get(trade.order.orderId)
             if terminal is None:
                 continue
-            terminal.order.orderId = trade.order.orderId
             info = self.book.orders.by_id(trade.order.orderId)
             if info is None:
                 raise ValueError("Unresolved trade lost its Book record")

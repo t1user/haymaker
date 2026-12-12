@@ -928,15 +928,30 @@ A terminal execution quantity that remains unexplained after the normal sync
 retries prevents trading from resuming. A missing commission is handled by the
 separate commission timeout and reporting path.
 
+Reconnect with the same TWS username and API client ID. Book keeps the first
+nonzero ``orderId`` and accepts a nonzero ``permId`` when IB assigns it.
+If IB returns a Trade with ``orderId=0``, Book can recover the saved order ID
+by its known ``permId`` for the same client. It rejects a different nonzero
+order ID, a conflicting permanent ID or a different client. Under another
+username, `IB order binding <https://interactivebrokers.github.io/tws-api/modifying_orders.html>`_
+can assign a different API order ID. Review the broker records before resuming.
+
+Haymaker reserves ``orderRef``. Controller assigns a fresh UUID in hexadecimal
+to every new submission, including each protective child, replacement and reset
+order. A modification retains the original reference. Imported and manual
+orders keep their broker reference, even when blank. Book preserves a saved
+reference when IB omits it and rejects conflicting nonempty references.
+Runtime matching uses the broker IDs. A crash after submission but before the
+first durable write can lose attribution. Check broker evidence before retrying.
+Never resubmit solely because Book lacks a record.
+
 Execution identity uses matching permanent IDs when available, falling back to
 client/order IDs only when a permanent ID is absent. Foreign fills attached by IB
 after an order-number reset and empty execution placeholders are excluded from
 accounting and reporting and logged as errors. Reusing a stored order number for
 a different permanent order is rejected rather than overwriting its evidence,
 and a live identity conflict disables further submissions for investigation.
-A zero-ID Trade can rebind to a known permanent order and its saved nonzero ID;
-an unmatched zero-ID Trade is logged as an error and is never stored under a
-synthetic key.
+Book never assigns a synthetic key to an unmatched zero-ID Trade.
 
 .. _account-reset:
 

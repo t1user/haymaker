@@ -78,7 +78,7 @@ def test_position_queries_read_contract_positions_without_history(
 def trade(
     *,
     order_id: int = 1,
-    perm_id: int = 101,
+    perm_id: int | None = None,
     side: str = "BUY",
     quantity: float = 2,
     con_id: int = 1,
@@ -87,7 +87,7 @@ def trade(
         contract=contract(con_id),
         order=ibi.Order(
             orderId=order_id,
-            permId=perm_id,
+            permId=100 + order_id if perm_id is None else perm_id,
             action=side,
             totalQuantity=quantity,
         ),
@@ -439,19 +439,19 @@ def test_explicit_fill_cutoff_updates_current_contract_position(book):
 def test_rebinding_and_commissions_do_not_reapply_contract_position(
     book, state_saver, monkeypatch
 ):
-    """A changed broker orderId and later commission retain accounted quantity."""
+    """A sparse broker Trade and later commission retain accounted quantity."""
     opening = trade(order_id=7, perm_id=900)
     book.save_order(order_info(opening, signal_key=None))
     execution = fill(opening)
     book.apply_fill(opening, execution)
     save = Mock(wraps=state_saver.save)
     monkeypatch.setattr(state_saver, "save", save)
-    rebound = trade(order_id=8, perm_id=900)
+    rebound = trade(order_id=0, perm_id=900)
     assert book.rebind_trade(rebound) is None
-    assert book.orders.by_id(7) is None
+    assert book.orders.by_id(7).trade is rebound
     assert not book.apply_fill(rebound, execution)
     book.update_commission(rebound, execution, execution.commissionReport)
-    book.save_order(book.orders.by_id(8))
+    book.save_order(book.orders.by_id(7))
     assert book.positions.filled_quantity(opening.contract) == 1
     save.assert_not_called()
     book.apply_fill(rebound, fill(rebound, exec_id="new-id"))

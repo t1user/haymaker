@@ -85,8 +85,10 @@ def test_role_mapping_preserves_custom_values(legacy, expected):
     assert order_role(legacy) == expected
 
 
-def test_order_conversion_preserves_trade_fill_and_identifiers():
+@pytest.mark.parametrize("reference", ["", "legacy-ref"])
+def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
     trade = legacy_trade()
+    trade.order.orderRef = reference
     converted = convert_order(
         {
             "_id": "legacy-order",
@@ -102,6 +104,7 @@ def test_order_conversion_preserves_trade_fill_and_identifiers():
     assert converted["orderId"] == 7
     assert converted["clientId"] == 2
     assert converted["permId"] == 99
+    assert converted["orderRef"] == reference
     assert converted["signal_key"] == "alpha"
     assert converted["position_id"] == "position"
     assert converted["params"]["legacy_action"] == "OPEN"
@@ -862,3 +865,11 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
     } == source_before
     with pytest.raises(RuntimeError, match="runtime-written"):
         migrate(client, source_database="legacy", target_database="fresh")
+
+
+@pytest.mark.parametrize("field", ["orderId", "permId", "clientId", "orderRef"])
+def test_conversion_rejects_conflicting_order_identity(field):
+    with pytest.raises(ValueError, match=field):
+        convert_order(
+            {"trade": tree(legacy_trade()), field: "conflict"}, source_database="legacy"
+        )

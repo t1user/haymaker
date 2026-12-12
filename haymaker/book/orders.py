@@ -170,13 +170,22 @@ class OrderInfo:
     fills: Sequence[FillRecord] = field(default_factory=tuple)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
     _applied_fill_keys: set[str] = field(default_factory=set, repr=False)
-    previous_order_ids: tuple[int, ...] = ()
+    # IB can mutate the bound Trade before delivering a callback.
+    orderId: int = field(init=False)
+    clientId: int = field(init=False)
+    permId: int = field(init=False)
+    orderRef: str = field(init=False)
     _persistence_priority: int = field(default=0, repr=False)
     _captured_log_length: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.trade, ibi.Trade):
             raise TypeError("trade must be an ib_insync.Trade")
+        order = self.trade.order
+        self.orderId = order.orderId
+        self.clientId = order.clientId
+        self.permId = order.permId
+        self.orderRef = order.orderRef
         self.role = non_empty_string(self.role, "role")
         aware_datetime(self.submitted_at, "submitted_at")
         self.execution_model_name = non_empty_string(
@@ -219,17 +228,33 @@ class OrderInfo:
         self.trade_log += tuple(new_entries)
         self._captured_log_length = len(trade.log)
 
-    @property
-    def orderId(self) -> int:
-        """Return the broker client-local order id."""
+    def _validate_identity(self, order: ibi.Order) -> None:
+        if order.orderId and order.orderId != self.orderId:
+            raise OrderIdentityError(
+                f"Ambiguous broker permId={order.permId}: orderId changed "
+                f"from {self.orderId} to {order.orderId}"
+            )
+        if order.clientId != self.clientId:
+            raise OrderIdentityError(
+                f"Incompatible clientId={order.clientId} for orderId={self.orderId}"
+            )
+        if self.permId and order.permId and self.permId != order.permId:
+            raise OrderIdentityError(
+                "Broker orderId and permId identify different orders"
+            )
+        if self.orderRef and order.orderRef and self.orderRef != order.orderRef:
+            raise OrderIdentityError(f"Conflicting orderRef for orderId={self.orderId}")
 
-        return self.trade.order.orderId
-
-    @property
-    def permId(self) -> int:
-        """Return the broker permanent order id."""
-
-        return self.trade.order.permId
+    def _accept_identity(self, order: ibi.Order) -> None:
+        """Fill sparse Order fields only after both broker IDs have been checked."""
+        self.permId = self.permId or order.permId
+        self.orderRef = self.orderRef or order.orderRef
+        if not order.orderId:
+            order.orderId = self.orderId
+        if not order.permId:
+            order.permId = self.permId
+        if not order.orderRef:
+            order.orderRef = self.orderRef
 
     @property
     def active(self) -> bool:
@@ -335,7 +360,8 @@ class OrderInfo:
         self._capture_trade_log()
         return {
             "orderId": self.orderId,
-            "clientId": self.trade.order.clientId,
+            "clientId": self.clientId,
+            "orderRef": self.orderRef,
             "permId": self.permId,
             "trade": tree(self.trade),
             "trade_log": tree(self.trade_log),
@@ -349,7 +375,6 @@ class OrderInfo:
             "applied_fill_keys": sorted(self._applied_fill_keys),
             "active": self.active,
             "priority": self.priority,
-            "previous_order_ids": list(self.previous_order_ids),
         }
 
     @classmethod
@@ -374,9 +399,15 @@ class OrderInfo:
             params=decode_tree(data.get("params", {})),
             fills=tuple(FillRecord.decode(fill) for fill in data.get("fills", ())),
             _applied_fill_keys=set(data.get("applied_fill_keys", ())),
-            previous_order_ids=tuple(data.get("previous_order_ids", ())),
             _persistence_priority=int(data.get("priority", 0)),
         )
+        if (info.orderId, info.clientId, info.permId, info.orderRef) != (
+            data["orderId"],
+            data["clientId"],
+            data["permId"],
+            data["orderRef"],
+        ):
+            raise OrderIdentityError("Stored order identity disagrees with Trade")
         info._captured_log_length = len(trade.log)
         return info
 
@@ -393,9 +424,8 @@ class OrderStore:
         self._saver = saver
         self._writer = writer
         self._items: dict[int, OrderInfo] = {}
-        # Snapshot identity separately: ib_insync can mutate the same Trade
-        # in place when a broker order number is reused.
-        self._identities: dict[int, tuple[int, int]] = {}
+        self._by_perm_id: dict[int, OrderInfo] = {}
+        self._bound: dict[int, OrderInfo] = {}
         self._received_keys: defaultdict[str, set[str]] = defaultdict(set)
         self._rejections: defaultdict[str, int] = defaultdict(int)
 
@@ -403,31 +433,25 @@ class OrderStore:
         """Persist order evidence before the coordinator updates projections."""
         if not info.orderId:
             raise ValueError("Cannot persist an order with orderId 0")
-        self._check_identity(info.trade)
-        if info.orderId in self._identities and info.orderId not in self._items:
-            raise OrderIdentityError("Cannot reuse a superseded broker orderId")
-        previous = self._items.get(info.orderId)
+        previous = self.match_trade(info.trade)
+        if previous is None:
+            info._validate_identity(info.trade.order)
+            previous = self.by_id(info.orderId) or self.by_perm_id(info.permId)
         if previous is not None and previous is not info:
-            raise ValueError(
+            raise OrderIdentityError(
                 "Cannot replace an existing order record; rebind its Trade"
             )
+        info._accept_identity(info.trade.order)
         info._persistence_priority = info.priority
         self._writer.save(self._saver, info.encode())
-        self._items[info.orderId] = info
-        self._identities[info.orderId] = (info.permId, info.trade.order.clientId)
-        self._index_fills(info)
+        self._index_order(info)
 
-    def _check_identity(self, trade: ibi.Trade) -> None:
-        previous = self._identities.get(trade.order.orderId)
-        if previous is None:
-            return
-        perm_id, client_id = previous
-        if (perm_id and trade.order.permId and perm_id != trade.order.permId) or (
-            not (perm_id and trade.order.permId) and client_id != trade.order.clientId
-        ):
-            raise OrderIdentityError(
-                "Broker orderId and permId identify different orders"
-            )
+    def _index_order(self, info: OrderInfo) -> None:
+        self._items[info.orderId] = info
+        self._bound[id(info.trade)] = info
+        if info.permId:
+            self._by_perm_id[info.permId] = info
+        self._index_fills(info)
 
     def _index_fills(self, info: OrderInfo) -> None:
         """Maintain signal checkpoints without scanning historical orders on update."""
@@ -441,75 +465,56 @@ class OrderStore:
         return frozenset(self._received_keys.get(signal_key, ()))
 
     def _restore(self, order_documents: Sequence[Mapping[str, Any]]) -> None:
-        """Restore canonical records, excluding documents superseded by rebinding."""
-        self._items = {}
-        self._identities = {}
+        """Reject ambiguous records before rebuilding positions."""
         for document in order_documents:
-            document = dict(document)
-            document.pop("_id", None)
             info = OrderInfo.decode(document)
             if not info.orderId:
                 raise ValueError("Persisted order must have a non-zero orderId")
-            self._items[info.orderId] = info
-            self._identities[info.orderId] = (info.permId, info.trade.order.clientId)
-        superseded = {
-            order_id
-            for info in self._items.values()
-            for order_id in info.previous_order_ids
-        }
-        for info in tuple(self._items.values()):
-            for order_id in info.previous_order_ids:
-                previous = self._items.get(order_id)
-                if previous is not None and (
-                    not info.permId or previous.permId != info.permId
-                ):
-                    raise ValueError("Rebound order history has conflicting permId")
-        current = {
-            key: info for key, info in self._items.items() if key not in superseded
-        }
-        owners = {info.permId for info in current.values()}
-        if any(info.permId not in owners for info in self._items.values()):
-            raise ValueError("Rebound order history has no unambiguous current record")
-        self._items = current
+            if self.match_trade(info.trade) is not None:
+                raise OrderIdentityError(f"Duplicate orderId={info.orderId}")
+            self._index_order(info)
 
-        self._received_keys.clear()
-        for info in self._items.values():
-            self._index_fills(info)
+    def match_trade(self, trade: ibi.Trade) -> OrderInfo | None:
+        """Find a resident order by broker IDs without changing either Trade.
 
-    def _match_trade(self, trade: ibi.Trade) -> OrderInfo | None:
-        """Resolve the known order only after checking for an identity conflict."""
-        self._check_identity(trade)
-        return self.by_id(trade.order.orderId) or self.by_perm_id(trade.order.permId)
+        Args:
+            trade: Broker Trade to check against accepted order identity.
 
-    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> int:
-        """Bind a matched Trade and return its previous broker ID."""
-        old_order_id = info.orderId
-        if self._items.get(old_order_id) is not info:
-            # IB may mutate the same Trade in place before delivering its event.
-            old_order_id = next(
-                key for key, saved in self._items.items() if saved is info
-            )
-        if not trade.order.orderId:
-            trade.order.orderId = old_order_id
-        if trade.order.orderId in info.previous_order_ids:
+        Returns:
+            The matching record, or None if neither broker ID is known.
+
+        Raises:
+            OrderIdentityError: The Trade conflicts with accepted evidence.
+        """
+        order = trade.order
+        local = self.by_id(order.orderId)
+        permanent = self.by_perm_id(order.permId)
+        info = local or permanent
+        if info is not None:
+            info._validate_identity(order)
+            if permanent is not None and permanent is not info:
+                raise OrderIdentityError(
+                    "Broker orderId and permId identify different orders"
+                )
+        # A mutation can change both IDs, even before IB assigns a permId.
+        bound = self._bound.get(id(trade))
+        if bound is not None and bound is not info:
             raise OrderIdentityError(
-                "Cannot reuse a superseded broker orderId during rebinding"
+                f"Bound Trade lost its identity for orderId={bound.orderId}"
             )
-        if old_order_id != trade.order.orderId:
-            info.previous_order_ids = tuple(
-                key
-                for key in dict.fromkeys((*info.previous_order_ids, old_order_id))
-                if key != trade.order.orderId
-            )
+        return info
+
+    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
+        """Bind a verified Trade without changing the saved key or executions."""
+        info._accept_identity(trade.order)
         # Recovered Trades can have shorter logs. Their newer evidence must not
         # lose MongoSaver's priority comparison against the prior document.
         info._persistence_priority = info.priority
         if info.trade is not trade:
             info._capture_rebound_log(trade)
-        info.trade = trade
-        if old_order_id != info.orderId:
-            self._items.pop(old_order_id, None)
-        return old_order_id
+            del self._bound[id(info.trade)]
+            info.trade = trade
+            self._bound[id(trade)] = info
 
     def by_id(self, order_id: int, *, active_only: bool = False) -> OrderInfo | None:
         """Look up an order by actual broker orderId."""
@@ -522,16 +527,7 @@ class OrderStore:
     def by_perm_id(self, perm_id: int) -> OrderInfo | None:
         """Fall back to broker permanent-id order lookup."""
 
-        if not perm_id:
-            return None
-        return next(
-            (
-                info
-                for key, info in self._items.items()
-                if self._identities[key][0] == perm_id
-            ),
-            None,
-        )
+        return self._by_perm_id.get(perm_id)
 
     def query(
         self,

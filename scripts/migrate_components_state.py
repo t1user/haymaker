@@ -150,6 +150,9 @@ def convert_order(
             "Legacy order with orderId 0 cannot use Book's natural identity; "
             "reconcile its real broker orderId by permId before conversion"
         )
+    for key in ("orderId", "clientId", "permId", "orderRef"):
+        if key in document and document[key] != getattr(trade.order, key):
+            raise ValueError(f"Ambiguous broker {key} in legacy order")
     signal_key = str(document.get("strategy") or "UNKNOWN")
     action = str(document.get("action") or "UNKNOWN")
     role = order_role(action)
@@ -177,6 +180,7 @@ def convert_order(
         "orderId": trade.order.orderId,
         "clientId": trade.order.clientId,
         "permId": trade.order.permId,
+        "orderRef": trade.order.orderRef,
         "trade": tree(trade),
         "trade_log": tree(trade.log),
         "role": role,
@@ -452,13 +456,9 @@ def _validate_restoration(
         save_async=False,
         restore=True,
     )
-    perm_ids: set[int] = set()
     fill_keys: set[str] = set()
     accounts: set[str] = set()
     for info in book.orders.query():
-        if info.permId and info.permId in perm_ids:
-            raise ValueError(f"Ambiguous broker permId={info.permId}")
-        perm_ids.add(info.permId)
         if info.trade.order.account:
             accounts.add(info.trade.order.account)
         for record in info.fills:

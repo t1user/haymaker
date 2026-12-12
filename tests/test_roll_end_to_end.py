@@ -292,3 +292,10 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
         await broker.fill(opening)
         assert runtime.book.positions._for_signal("alpha").position_id != position_id
         assert runtime.book.positions._for_signal("alpha").filled_quantity == -2
+    # Includes both original children, the BAG and copied replacement children.
+    assert len(set(broker.references)) == len(broker.submitted)
+    assert all(broker.references)
+    assert broker.references == [
+        runtime.book.orders.by_id(trade.order.orderId).orderRef
+        for trade in broker.submitted
+    ]
