@@ -21,6 +21,7 @@ from ..misc import valid_trade_fill
 from ..validators import finite_number
 from ..enums import ExecutionMode
 from ..saver import AbstractBaseSaver, MongoSaver
+from .manual import ExecutionSafety, ManualClose
 from .orders import OrderInfo, FillRecord, OrderStore, _execution_key, fill_direction
 from .positions import (
     SignalExecutionState,
@@ -86,6 +87,7 @@ class Book:
         protection: Saved inputs for each current signal position.
         rolls: Durable futures-roll checkpoints.
         portfolios: Opaque custom Portfolio recovery mappings.
+        safety: Manual closes awaiting reconciliation and unresolved executions.
         blotter: Optional trade reporting service.
     """
 
@@ -107,6 +109,7 @@ class Book:
             DEFAULT_STATE_COLLECTION_NAME, query_key="state_key", tz_aware=True
         )
         self._writer = PersistenceWriter(order_saver, state_saver)
+        self.safety = ExecutionSafety(state_saver, self._writer)
         self.orders = OrderStore(order_saver, self._writer)
         self.positions = PositionStore(state_saver, self._writer)
         self.targets = TargetStore(state_saver, self._writer, self.positions)
@@ -169,6 +172,7 @@ class Book:
         for document in order_documents:
             self._writer.remember("orders", document)
         loaders: dict[str, Callable[[Mapping[str, Any]], None]] = {
+            "execution_safety": self.safety._restore,
             "signal_execution": self.positions._restore_signal,
             "contract_position": self.positions._restore_contract_position,
             "contract_execution": self.targets._restore,
@@ -451,6 +455,117 @@ class Book:
         ).position
 
     @_operation
+    def require_execution_review(
+        self,
+        reason: str,
+        trade: ibi.Trade,
+        fill: ibi.Fill | None = None,
+        info: OrderInfo | None = None,
+    ) -> None:
+        """Preserve unsafe evidence without treating it as an attributed fill."""
+        self.safety._fault(reason, trade, fill)
+        if info is not None and not info.review_reason:
+            info.review_reason = reason
+            self.save_order(info)
+
+    @_operation
+    def admit_manual_close(
+        self, info: OrderInfo, close: ManualClose, fill: ibi.Fill
+    ) -> None:
+        """Checkpoint admission and the first verified execution together."""
+        record = info._normalized_fill(info.trade, fill, None)
+        self._check_manual_fills(info, info.trade, [record], close)
+        self.save_order(info)
+        self.safety._put(close)
+        self.apply_fill(info.trade, fill)
+
+    @_operation
+    def confirm_manual_close(self, close: ManualClose) -> None:
+        """Release convergence after Controller verifies cancellations and exposure."""
+        self.safety._finish(close)
+
+    def _check_manual_fills(
+        self,
+        info: OrderInfo,
+        trade: ibi.Trade,
+        additions: Sequence[FillRecord],
+        close: ManualClose | None = None,
+    ) -> None:
+        if info.role != "MANUAL":
+            return
+        close = close or self.safety.for_contract(trade.contract)
+        if (
+            close is None
+            or close.conId != trade.contract.conId
+            or close.order_id != info.orderId
+            or close.flat
+        ):
+            raise ValueError("Unexpected execution outside a pending manual close")
+        quantity = close.original_quantity
+        remaining = abs(quantity) - sum(item.execution.shares for item in info.fills)
+        if (
+            trade.order.totalQuantity != abs(quantity)
+            or trade.order.action != ("SELL" if quantity > 0 else "BUY")
+            or info.position_id != close.position_id
+            or info.signal_key != close.signal_key
+            or self.positions.filled_quantity(trade.contract)
+            != (remaining if quantity > 0 else -remaining)
+        ):
+            raise ValueError("Manual close size or ownership changed")
+        if close.signal_key:
+            state = self.positions.for_signal(close.signal_key)
+            if (
+                state is None
+                or state.position_id != close.position_id
+                or state.contract != trade.contract
+                or state.execution_model_name != info.execution_model_name
+                or state.filled_quantity
+                != self.positions.filled_quantity(trade.contract)
+            ):
+                raise ValueError("Manual close position changed")
+        else:
+            target = self.targets.for_contract(trade.contract)
+            if (
+                target is None
+                or target.execution_model_name != info.execution_model_name
+            ):
+                raise ValueError("Manual close contract owner changed")
+        for record in additions:
+            execution = record.execution
+            shares = finite_number(execution.shares, "execution shares")
+            finite_number(execution.price, "execution price")
+            if (
+                not execution.execId
+                or execution.acctNumber != close.account
+                or execution.orderId not in (0, close.order_id)
+                or fill_direction(record) * quantity >= 0
+                or not 0 < shares <= remaining
+            ):
+                raise ValueError("Invalid manual close execution")
+            remaining -= shares
+
+    def _after_manual_fill(self, info: OrderInfo, record: FillRecord) -> None:
+        close = self.safety.for_contract(record.contract)
+        if close is None:
+            return
+        if info.orderId != close.order_id:
+            self.require_execution_review(
+                "Competing execution during manual close",
+                info.trade,
+                record.to_fill(),
+                info,
+            )
+            return
+        if self.positions.filled_quantity(record.contract):
+            return
+        if close.signal_key is None:
+            target = self.targets.for_contract(record.contract)
+            if target is None:
+                raise ValueError("Missing manual close contract target")
+            self.update_target(replace(target, target_quantity=0, updated_at=utc_now()))
+        self.safety._put(replace(close, flat=True))
+
+    @_operation
     def apply_fill(self, trade: ibi.Trade, fill: ibi.Fill) -> bool:
         """Conditionally apply one unseen Fill and persist evidence first.
 
@@ -474,6 +589,8 @@ class Book:
         record = info._normalized_fill(trade, fill, previous)
         if not isinstance(trade.contract, ibi.Bag):
             fill_direction(record)
+        if previous is None:
+            self._check_manual_fills(info, trade, [record])
         if record is previous and info._unchanged_trade(trade):
             return False
         self._bind_trade(trade)
@@ -495,8 +612,9 @@ class Book:
         state = self.positions._after_fill(info, record, initial_checkpoint=received)
         if state is not None:
             self._save_position(state)
-            return True
-        return new
+        if new:
+            self._after_manual_fill(info, record)
+        return new or state is not None
 
     @_operation
     def recover_terminal_executions(
@@ -511,6 +629,9 @@ class Book:
         Returns:
             Whether normalized order evidence changed.
         """
+        if info.role == "UNKNOWN":
+            # A later rebind must not turn review evidence into a position.
+            return False
         candidates = (*info.trade.fills, *broker_fills)
         if not candidates:
             return False
@@ -531,6 +652,7 @@ class Book:
         if additions:
             info.execution_trade([record.to_fill() for record in additions])
             self._verify_terminal_replay(info, additions)
+            self._check_manual_fills(info, info.trade, additions)
         for record in additions:
             info.add_fill(record)
         info.fills = tuple(records.values())
@@ -539,6 +661,8 @@ class Book:
             updated = self.positions._after_fill(info, record)
             if updated is not None:
                 self._save_position(updated)
+        if additions:
+            self._after_manual_fill(info, additions[-1])
         return True
 
     def _verify_terminal_replay(

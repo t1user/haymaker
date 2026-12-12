@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING
 import ib_insync as ibi
 
 from haymaker import misc
+from haymaker.book.manual import ManualClose
 from haymaker.book.orders import OrderIdentityError
 from haymaker.components.messages import StandardOrderRole
 
@@ -125,6 +126,21 @@ class SyncCoordinator:
                 trading immediately.
         """
 
+        book = self.controller.book
+        if reason := book.safety.review_reason:
+            raise SyncBrokenStateError(reason)
+        # A snapshot requested before cancellation cannot verify its outcome.
+        ready = {
+            close
+            for close in book.safety.pending()
+            if close.flat
+            and all(
+                (info := book.orders.by_id(key)) is not None
+                and info.trade.orderStatus.status
+                in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
+                for key in close.exit_ids
+            )
+        }
         position_snapshot = await verify_broker_position_source(
             self.controller.ib,
             self.controller.broker_request_timeout,
@@ -158,23 +174,21 @@ class SyncCoordinator:
                 f"Order execution evidence is inconsistent: {exc}"
             ) from exc
 
-        if order_sync.done:
-            self.handle_done_trades(order_sync.done)
-        if order_sync.recovered_fills:
-            self.handle_recovered_fills(order_sync.recovered_fills)
-        if order_sync.done or order_sync.recovered_fills:
-            await asyncio.sleep(0)
         try:
+            if order_sync.done:
+                self.handle_done_trades(order_sync.done)
+            if order_sync.recovered_fills:
+                self.handle_recovered_fills(order_sync.recovered_fills)
+            if order_sync.done or order_sync.recovered_fills:
+                await asyncio.sleep(0)
             self.recover_commissions()
         except OrderIdentityError as exc:
             raise SyncBrokenStateError(str(exc)) from exc
-        pending_manual_exits = False
-        for info in self.controller.book.orders.query(role=StandardOrderRole.MANUAL):
-            pending_manual_exits |= self.controller.cancel_manual_close_protection(info)
-        if pending_manual_exits:
-            log.info("Waiting for manual-close protective order cancellations")
-            return False
+        if reason := book.safety.review_reason:
+            raise SyncBrokenStateError(reason)
         if self.request_restart:
+            return False
+        if not self._verify_manual_closes(order_sync, ready):
             return False
         if order_sync.unresolved:
             raise SyncBrokenStateError(
@@ -195,6 +209,8 @@ class SyncCoordinator:
         )
         position_errors = self._defer_active_position_errors(position_sync.errors)
 
+        if any(book.safety.for_contract(contract) for contract in position_sync.errors):
+            raise SyncBrokenStateError("Position mismatch during manual close")
         if position_errors:
             self._report_position_errors(
                 position_errors, position_sync.broker_positions
@@ -228,6 +244,15 @@ class SyncCoordinator:
             return False
         if order_sync.done or order_sync.errors:
             return False
+        awaiting = self.controller._unknown_cancellations
+        awaiting[:] = [
+            trade
+            for trade in awaiting
+            if trade.orderStatus.status
+            not in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
+        ]
+        if awaiting:
+            return False
 
         # position fixes
         if position_errors:
@@ -242,6 +267,8 @@ class SyncCoordinator:
                 ) from exc
             return False
 
+        for close in ready:
+            book.confirm_manual_close(close)
         try:
             self.controller.future_roller.recover()
         except (RuntimeError, TypeError, ValueError) as exc:
@@ -258,18 +285,50 @@ class SyncCoordinator:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
         return True
 
+    def _verify_manual_closes(
+        self, order_sync: OrderSync, ready: set[ManualClose]
+    ) -> bool:
+        """Check each close before any mismatch correction or exit remediation."""
+        book = self.controller.book
+        waiting = False
+        for close in book.safety.pending():
+            if any(
+                trade.order.orderId in close.exit_ids for trade in order_sync.unresolved
+            ):
+                raise SyncBrokenStateError("Manual close exit cancellation unconfirmed")
+            if close.account != self.controller._broker_account:
+                raise SyncBrokenStateError("Manual close account changed")
+            if close.flat:
+                if (
+                    self.controller.cancel_manual_close_protection(close)
+                    or close not in ready
+                    or book.orders.by_id(close.order_id, active_only=True) is not None
+                ):
+                    waiting = True
+            else:
+                manual = book.orders.by_id(close.order_id)
+                if manual is None:
+                    raise SyncBrokenStateError("Missing pending manual order")
+                self.controller.check_manual_status(manual)
+                if manual.trade in order_sync.errors:
+                    raise SyncBrokenStateError("Pending manual order missing at broker")
+        if reason := book.safety.review_reason:
+            raise SyncBrokenStateError(reason)
+        if book.safety.pending() and order_sync.recovered_fills:
+            return False
+        return not waiting and not self.controller._trading_disabled
+
     def handle_unknown_trades(self, trades: list[ibi.Trade]) -> None:
         """Cancel unknown broker trades after the configured policy permits it."""
         log.critical(f"Unknown broker orders during sync: {trades}.")
         for trade in trades:
             log.debug(f"Cancelling unknown broker order: {trade.order.orderId}")
-            self.controller.cancel(trade)
+            if trade not in self.controller._unknown_cancellations:
+                self.controller._unknown_cancellations.append(trade)
+                self.controller.cancel(trade)
 
     def handle_done_trades(self, trades: list[ibi.Trade]) -> None:
-        """
-        Events artificially emitted here will trigger registering
-        position and saving trade to blotter.
-        """
+        """Account cached evidence only for orders already known to Book."""
         for trade in trades:
             log.debug(
                 f"Back-reporting trade: {trade.contract.symbol} "
@@ -277,9 +336,9 @@ class SyncCoordinator:
                 f"order id: {trade.order.orderId} {trade.order.permId} "
                 f"active?: {trade.isActive()}"
             )
-            self.controller.ib.orderStatusEvent.emit(trade)
             for fill in trade.fills:
-                self.controller.ib.execDetailsEvent.emit(trade, fill)
+                self.controller.account_cached_execution(trade, fill)
+            self.controller.onOrderStatusEvent(trade)
 
     def recover_commissions(self) -> None:
         """Recover late per-execution reports for working and terminal records."""
@@ -322,7 +381,7 @@ class SyncCoordinator:
                 fill.execution.execId,
                 trade.order.orderId,
             )
-            self.controller.ib.execDetailsEvent.emit(trade, fill)
+            self.controller.account_cached_execution(trade, fill)
 
     def handle_error_trades(self, trades: list[ibi.Trade]) -> None:
         """

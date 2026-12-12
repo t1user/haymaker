@@ -192,6 +192,8 @@ class FutureRoller:
                 ),
             )
             old_contract, new_contract = endpoints
+            if any(self.book.safety.for_contract(endpoint) for endpoint in endpoints):
+                continue
             planned = by_contract[endpoints]
             old_holdings = [holding for holding, _ in planned]
             if not self._broker_quantity_matches(old_contract):

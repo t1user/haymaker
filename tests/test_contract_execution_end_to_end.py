@@ -170,3 +170,34 @@ async def test_portfolio_can_wait_for_flat_before_opening_another_contract(
     await broker.fill(close, 1)
     assert broker.submitted[-1].contract.conId == 102
     assert runtime.book.positions.filled_quantity(close.contract) == 0
+
+
+async def test_manual_close_reserves_only_one_expiry(contract_execution, monkeypatch):
+    runtime, broker, portfolio, model, _ = contract_execution
+    portfolio.onData(signal("alpha", 101, 5))
+    portfolio.onData(signal("beta", 102, 2))
+    first, second = broker.submitted
+    await broker.fill(first)
+    await broker.fill(second)
+    runtime.controller.verify_broker_account(tuple(broker.positions()))
+    manual = ibi.Trade(
+        contract=first.contract,
+        order=ibi.MarketOrder("SELL", 5, orderId=-1, permId=9999),
+        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=5),
+    )
+    broker.submitted.append(manual)
+    await broker.fill(manual, 3)
+    assert runtime.book.positions.filled_quantity(first.contract) == 2
+    assert runtime.book.targets.for_contract(first.contract).target_quantity == 5
+    assert not model.accept(PositionTarget(contract=first.contract, target_quantity=4))
+    model.recover()
+    assert len(broker.submitted) == 3
+    await broker.fill(manual, 2)
+    assert runtime.book.targets.for_contract(first.contract).target_quantity == 0
+    assert runtime.book.targets.for_contract(second.contract).target_quantity == 2
+    assert runtime.book.positions.by_contract() == {second.contract: 2}
+    assert not model.accept(PositionTarget(contract=first.contract, target_quantity=1))
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    assert await runtime.controller.sync()
+    assert not runtime.book.safety.pending()
+    assert model.accept(PositionTarget(contract=first.contract, target_quantity=1))

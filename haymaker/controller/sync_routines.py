@@ -104,10 +104,7 @@ class OrderSync:
                     (trade, fill) for fill in self._unseen_fills(trade)
                 )
                 info = self.book.orders.by_id(trade.order.orderId)
-                if info is not None and info.role in {
-                    StandardOrderRole.UNKNOWN,
-                    StandardOrderRole.MANUAL,
-                }:
+                if info is not None and info.role == StandardOrderRole.UNKNOWN:
                     self.unknown.append(trade)
         return self
 
@@ -162,7 +159,12 @@ class OrderSync:
             else:
                 current = self._reconstruct_from_fills(old_trade)
             if current is None:
-                self.errors.append(old_trade)
+                close = self.book.safety.for_contract(old_trade.contract)
+                if close and old_trade.order.orderId in close.exit_ids:
+                    # Never prune a missing protective order as cancellation proof.
+                    self.unresolved.append(old_trade)
+                else:
+                    self.errors.append(old_trade)
             else:
                 self.book.rebind_trade(current)
                 if current.isDone():

@@ -181,11 +181,19 @@ and distinguish pre-existing failures from regressions.
   Reject conflicting nonempty references. Match by broker IDs only.
   Register, queue the write and bind callbacks before yielding. A crash before
   the initial write can lose attribution. Never resubmit solely on that basis.
-- A full, unambiguously attributed MANUAL close checkpoints target zero and cleared
-  protection inputs with the fill. Cancel that position's remaining protective orders
-  live and on recovery; reconciliation requires confirmed cancellation. Stay flat
-  until a new target. Partial fills retain the target,
-  and ambiguous manual fills must not be assigned to an arbitrary signal.
+- Only live callbacks can admit a new MANUAL order. Require a negative ID,
+  reconciled account, concrete Contract, unique holding and exact opposite size.
+  Reject offsets, competing work and unfinished rolls. Never adopt orphan cache
+  entries or emit synthetic execution events during sync. Unexplained live
+  executions stop trading for offline review, even with a matching broker net.
+  Keep review evidence in `execution_safety:current` and a reason on the order
+  where safe. Never use review evidence for deduplication or automatic correction.
+- Checkpoint original MANUAL ownership and size with admission. Apply split fills
+  once and suspend convergence. A cancelled remainder, shortfall or competing
+  exit requires review. The final fill clears only the affected target and
+  protection inputs, preserving the direction block. Keep position and exit IDs
+  in current state until confirmed cancellations and a fresh comparison. Resume
+  flat until a new target. Require cancellation confirmation for unknown orders.
 - Account synchronously on execution, status, modification and commission events.
   Eventkit schedules awaitable listeners separately and cannot catch their later
   exceptions through the event error handler. Keep broker work outside accounting.
@@ -202,7 +210,7 @@ and distinguish pre-existing failures from regressions.
 - SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState keeps its ContractTarget and reset cutoff together.
 - Physical collections are `orders`, `state`, `blotter`. State identities:
   `signal_execution:{signal_key}`, `contract_position:{conId}`, `contract_execution:{conId}`, `roll:{series_key}`,
-  `portfolio:{portfolio_key}`. Do not add snapshot/decision/lock collections
+  `portfolio:{portfolio_key}`, `execution_safety:current`. Do not add snapshot/decision/lock collections
   without an explicit design change.
 - Queue Book mutations through one ordered critical DRAIN queue: order evidence
   precedes derived projections. Capture detached final documents on the loop.

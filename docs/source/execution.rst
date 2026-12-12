@@ -902,14 +902,35 @@ envelope. Its direction block and applied-fill checkpoint are persisted with
 all three records in one flat document. Protective flattening updates filled
 exposure, clears the target opening and checkpoints the fill together. A reversal
 keeps held protection inputs separate from the next opening's inputs.
-An unambiguously attributed manual fill that fully closes a signal position also
-clears its target and protection inputs in that checkpoint. Controller cancels
-the remaining protective orders for that position, including after a restart.
-Reconciliation waits for those cancellations to be confirmed before succeeding.
-The signal stays flat until a new target arrives; a manual close does not add a
-direction block. Partial manual fills retain the existing target. When several
-signals hold the same Contract, manual fills are not assigned to an arbitrary
-signal; inspect the attribution before resuming those signals.
+
+A live execution without a registered order stops trading for offline review,
+even if the account nets flat. The sole exception is a verified full manual
+close. Controller requires a negative TWS order ID, the reconciled account
+and an opposite order for the entire holding on one concrete Contract.
+Signal execution also requires a unique signal and position ID. Offsetting
+owners, an unfinished roll, a competing adjustment or an intentional reduction
+require review. A zero order ID can only rebind through a known permanent ID.
+
+For example, a sell order for five against a long holding of five can fill
+in two executions of three and two. After the first execution Book shows two
+remaining and keeps the accepted target. Convergence pauses for that holding
+across restarts. A cancelled remainder or terminal shortfall stops trading.
+An order for only three requires review on its first live execution.
+
+The final fill sets the target to zero for that signal or concrete Contract.
+Other expiries retain their targets. A signal close clears protection inputs
+and preserves the direction block. Controller cancels that position's remaining
+exits. Book keeps their IDs and the position ID in
+``execution_safety:current`` until cancellation is confirmed and a fresh broker
+position comparison succeeds. The holding stays flat until a new target.
+
+Inspect ``review_reason`` on the order and the observed evidence in
+``execution_safety:current`` before offline repair. Neither restarting nor
+``position_mismatch_policy: correct`` clears a review. Known orders continue
+to receive fills and fees while trading is disabled. A cached fill or completed
+Trade alone cannot establish a new order. Reconciliation checks active orders
+and net positions independently.
+
 Contract targets share an internal document with their reset cutoff and tombstone.
 Historical evidence remains available after reset; pre-reset fills cannot restore
 cleared exposure, while fills arriving after the clear are still accounted.
@@ -1061,7 +1082,8 @@ uses account and concrete conId. Multiple managed accounts, snapshots or order
 records spanning accounts, and account changes across reconnects are rejected.
 Unknown active broker orders fail reconciliation when
 ``cancel_unknown_trades=False``; those orders remain untouched. Setting it to
-``True`` permits cancellation followed by another reconciliation pass.
+``True`` permits cancellation. Reconciliation requires confirmation of the
+cancellation. Disappearance from the open order list alone is insufficient.
 
 .. _position-mismatch-policy:
 

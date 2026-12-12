@@ -14,6 +14,7 @@ from test_book import fill, order_info, trade
 
 from haymaker.async_wrappers import QueueDrainTimeoutError, QueueProcessingError
 from haymaker.book import Book, persistence
+from haymaker.book.manual import ManualClose
 from haymaker.controller import Controller
 from haymaker.saver import MongoSaver
 
@@ -70,12 +71,14 @@ def test_manual_close_target_recovers_with_interrupted_position_write(
             protection_inputs={"atr": 5},
         )
     )
-    book.save_order(order_info(closing, role="MANUAL"))
+    manual = order_info(closing, role="MANUAL")
+    close = ManualClose(1, -1, "alpha", "position-1", 2, "test", ())
     save = state_saver.save
     monkeypatch.setattr(state_saver, "save", Mock(side_effect=RuntimeError("crash")))
     execution = fill(closing, quantity=2)
+    execution.execution.acctNumber = "test"
     with pytest.raises(RuntimeError, match="crash"):
-        book.apply_fill(closing, execution)
+        book.admit_manual_close(manual, close, execution)
     monkeypatch.setattr(state_saver, "save", save)
     for _ in range(2):
         recovered = restore(order_saver, state_saver)

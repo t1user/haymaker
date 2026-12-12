@@ -33,6 +33,9 @@ class PositionBroker(ibi.IB):
         self._execution_number = 0
         self.contracts: dict[int, ibi.Contract] = {}
 
+    def managedAccounts(self) -> list[str]:
+        return ["test"]
+
     def register_contracts(self, *contracts: ibi.Contract) -> None:
         """Supply qualified combo-leg identities to the independent broker ledger."""
         self.contracts.update((contract.conId, contract) for contract in contracts)
@@ -135,6 +138,7 @@ class PositionBroker(ibi.IB):
                 self.quantities.get(trade.contract, 0) + side * quantity
             )
         execution = ibi.Execution(
+            acctNumber="test",
             execId=f"position-{self._execution_number}",
             orderId=trade.order.orderId,
             permId=trade.order.permId,

@@ -267,6 +267,7 @@ class OrderInfo:
     params: Mapping[str, Any] = field(default_factory=dict)
     fills: Sequence[FillRecord] = field(default_factory=tuple)
     pending_commissions: dict[str, FillRecord] = field(default_factory=dict)
+    review_reason: str | None = None
     report_ready_at: datetime | None = None
     report_offered: bool = field(default=False, init=False, repr=False)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
@@ -537,6 +538,7 @@ class OrderInfo:
             "trade": tree(self.trade),
             "trade_log": tree(self.trade_log),
             "role": self.role,
+            "review_reason": self.review_reason,
             "submitted_at": self.submitted_at,
             "execution_model_name": self.execution_model_name,
             "signal_key": self.signal_key,
@@ -578,6 +580,7 @@ class OrderInfo:
                 decode_tree(data["trade_log"]) if "trade_log" in data else trade.log
             ),
             role=str(data["role"]),
+            review_reason=data["review_reason"],
             submitted_at=decode_tree(data["submitted_at"]),
             execution_model_name=str(data["execution_model_name"]),
             signal_key=data.get("signal_key"),

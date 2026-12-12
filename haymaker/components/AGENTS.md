@@ -137,6 +137,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   CLOSE uses the held position's validated protection inputs even when the
   accepted decision requests a reversal. Preserve its timestamp and metadata
   through the flat interval. Protective and manual exits have their own roles.
+- Check `book.safety` before accepting targets, converging, installing initial
+  protection or starting a roll for a pending manual close. Controller releases
+  the holding after verifying cancellations and broker quantity. Keep other
+  concrete expiries independent.
 - Attach protection only after complete entry filling. Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.

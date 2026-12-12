@@ -399,7 +399,12 @@ async def test_ambiguous_manual_close_does_not_guess_a_signal(controller_runtime
                 target_quantity=1,
             )
         )
-    controller.onExecDetailsEvent(current, fill(current, quantity=2))
+    controller._broker_account = "test"
+    item = fill(current, quantity=2)
+    item.execution.acctNumber = "test"
+    controller.onExecDetailsEvent(current, item)
+    assert controller._trading_disabled
+    assert runtime.book.orders.by_id(-1).review_reason
     assert runtime.book.orders.by_id(-1).signal_key is None
     assert trader.cancelled == []
     for signal_key in ("alpha", "beta"):
@@ -512,15 +517,19 @@ async def test_manual_full_close_clears_target_but_partial_close_does_not(
     )
     protective = trade(order_id=2, perm_id=102, side="SELL")
     runtime.book.save_order(order_info(protective, role="STOP_LOSS"))
+    controller._broker_account = "test"
     item = fill(current, quantity=quantity)
+    item.execution.acctNumber = "test"
     controller.onExecDetailsEvent(current, item)
     state = runtime.book.positions._for_signal("alpha")
-    assert state.filled_quantity == 2 - quantity
     if quantity == 1:
+        assert controller._trading_disabled
+        assert state.filled_quantity == 2
         assert state.target_quantity == 2
         assert trader.cancelled == []
         return
-    assert state.target_quantity == 0
+    assert not controller._trading_disabled
+    assert state.filled_quantity == state.target_quantity == 0
     assert state.position_id is None
     assert state.protection_inputs == {}
     assert trader.cancelled == []
@@ -734,3 +743,50 @@ async def test_duplicate_execution_can_add_a_fee_without_moving_quantity(
     assert order_saver.read({})[0]["revision"] == saved["revision"]
     assert len(info.fills) == 1
     assert runtime.book.positions.filled_quantity(current.contract) == 1
+
+
+@pytest.mark.parametrize(
+    "problem", ["account", "side", "cross", "position", "adjustment", "offset"]
+)
+async def test_manual_close_rejects_unverified_exposure(controller_runtime, problem):
+    runtime, controller, trader = controller_runtime
+    controller.position_mismatch_policy = "correct"
+    controller._broker_account = "test"
+    current = trade(
+        order_id=-1, perm_id=999, side="SELL", quantity=3 if problem == "cross" else 2
+    )
+    runtime.book._update_signal_state(
+        signal_execution_state(
+            signal_key="alpha",
+            execution_model_name="brackets",
+            contract=current.contract,
+            filled_quantity=3 if problem == "offset" else 2,
+            target_quantity=2,
+            position_id=None if problem == "position" else "position-1",
+        )
+    )
+    if problem == "offset":
+        runtime.book._update_signal_state(
+            signal_execution_state(
+                signal_key="beta",
+                execution_model_name="brackets",
+                contract=current.contract,
+                filled_quantity=-1,
+                target_quantity=-1,
+                position_id="position-2",
+            )
+        )
+    if problem == "adjustment":
+        runtime.book.save_order(
+            order_info(trade(order_id=2, side="SELL"), role="CLOSE")
+        )
+    item = fill(current, quantity=2)
+    item.execution.acctNumber = "other" if problem == "account" else "test"
+    if problem == "side":
+        item.execution.side = "BOT"
+    runtime.ib.execDetailsEvent.emit(current, item)
+    assert controller._trading_disabled
+    assert runtime.book.safety.review_reason
+    assert runtime.book.positions.filled_quantity(current.contract) == 2
+    assert runtime.book.targets.for_signal("alpha").target_quantity == 2
+    assert not trader.cancelled

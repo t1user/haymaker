@@ -19,6 +19,7 @@ import ib_insync as ibi
 from haymaker import misc
 from haymaker.base import Atom
 from haymaker.book import OrderInfo
+from haymaker.book.manual import ManualClose
 from haymaker.book.orders import (
     OrderIdentityError,
     commission_fills,
@@ -98,6 +99,9 @@ class Controller(Atom):
     )
     _broker_ready: bool = field(default=False, init=False, repr=False)
     _broker_account: str | None = field(default=None, init=False, repr=False)
+    _unknown_cancellations: list[ibi.Trade] = field(
+        default_factory=list, init=False, repr=False
+    )
     _sync_timer: ev.Timer | None = field(default=None, repr=False)
     _health_check_timer: ev.Timer | None = field(default=None, repr=False)
     _order_loggers: OrderLoggers | None = field(default=None, repr=False)
@@ -157,6 +161,8 @@ class Controller(Atom):
     def __post_init__(self) -> None:
         Atom.__init__(self)
         self.book.on_persistence_failure(self.disable_trading)
+        if reason := self.book.safety.review_reason:
+            self.disable_trading(reason)
         self.future_roller = FutureRoller(self)
         self.ib.disconnectedEvent.connect(self.suspend_broker_work)
         self.ignore_errors = _broker_messages_to_ignore(self.ignore_errors)
@@ -301,6 +307,7 @@ class Controller(Atom):
     def verify_broker_account(self, positions: tuple[ibi.Position, ...]) -> None:
         """Enforce the process's single account across reconnects and order history."""
         accounts = set(self.ib.managedAccounts())
+        accounts.update(close.account for close in self.book.safety.pending())
         accounts.update(position.account for position in positions)
         accounts.update(trade.order.account for trade in self.ib.openTrades())
         accounts.update(info.trade.order.account for info in self.book.orders.query())
@@ -474,11 +481,14 @@ class Controller(Atom):
             log.debug("Sync attempt %s/%s", attempt, self.sync_max_attempts)
             coordinator = SyncCoordinator(self, self._restart_before_correction)
             try:
-                if await coordinator.run():
+                complete = await coordinator.run()
+                if self._trading_disabled:
+                    return SyncOutcome.FAILED
+                if complete:
                     self._restart_before_correction = False
                     self._broker_ready = True
                     return SyncOutcome.OK
-            except SyncBrokenStateError as exc:
+            except (SyncBrokenStateError, OrderIdentityError) as exc:
                 self.disable_trading(str(exc))
                 return SyncOutcome.FAILED
             if self._sync_abort_event is not None and self._sync_abort_event.is_set():
@@ -534,6 +544,11 @@ class Controller(Atom):
                 role,
                 contract.localSymbol or contract.symbol,
             )
+            return None
+        if role != StandardOrderRole.LIQUIDATION and (
+            self.book.safety.for_contract(contract)
+            or (signal_key and self.book.safety.for_signal(signal_key))
+        ):
             return None
         if role == StandardOrderRole.OPEN and self._new_position_lock:
             log.debug("New-position lock suppressed trade for %s", signal_key)
@@ -690,7 +705,13 @@ class Controller(Atom):
 
     def onOrderStatusEvent(self, trade: ibi.Trade) -> None:
         """Persist status changes and rebind current live Trade objects."""
-        if self.book.rebind_trade(trade) is not None:
+        try:
+            unknown = self.book.rebind_trade(trade)
+        except OrderIdentityError as exc:
+            self.disable_trading(str(exc))
+            self.book.require_execution_review(str(exc), trade)
+            return
+        if unknown is not None:
             if not trade.order.orderId:
                 log.error(
                     "Cannot persist unknown orderId=0 trade: clientId=%s permId=%s status=%s",
@@ -707,6 +728,12 @@ class Controller(Atom):
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
             self.check_commission_completion(info)
+            if info.role == StandardOrderRole.MANUAL:
+                if trade.orderStatus.status == ibi.OrderStatus.Filled:
+                    # IB can deliver terminal status before the execution callback.
+                    asyncio.get_running_loop().call_soon(self.check_manual_status, info)
+                else:
+                    self.check_manual_status(info)
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
@@ -737,27 +764,96 @@ class Controller(Atom):
     def onExecDetailsEvent(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Match, persist, and account one broker execution callback."""
 
-        resident = self.book.orders.match_trade(trade)
-        if not misc.valid_trade_fill(trade, fill):
-            return
-        self._verify_execution_account(trade, fill)
-        info = (
-            resident
-            or self.assign_manual_trade(trade)
-            or self.assign_unknown_trade(trade)
-        )
-        if info is not None:
-            self.register_position(trade, fill)
-            self.check_commission_completion(info)
-            if info.role == StandardOrderRole.MANUAL:
-                asyncio.get_running_loop().call_soon(self._finish_manual_close, info)
+        self._account_execution(trade, fill, live=True)
 
-    def _finish_manual_close(self, info: OrderInfo) -> None:
+    def account_cached_execution(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
+        """Recover evidence for resident orders without admitting cached trades."""
+        self._account_execution(trade, fill, live=False)
+
+    def _account_execution(
+        self, trade: ibi.Trade, fill: ibi.Fill, *, live: bool
+    ) -> None:
+        info = None
         try:
-            if self.book.orders.by_id(info.orderId) is info:
-                self.cancel_manual_close_protection(info)
+            info = self.book.orders.match_trade(trade)
+            unknown = info is None or info.role == StandardOrderRole.UNKNOWN
+            if unknown and not live:
+                return
+            # A genuine unkeyed execution cannot pass ordinary Trade matching.
+            execution = fill.execution
+            if (
+                unknown
+                and not trade.order.orderId
+                and not execution.orderId
+                and not (trade.order.permId and execution.permId)
+                and (execution.execId or execution.shares)
+            ):
+                raise ValueError("Unexplained live execution orderId=0")
+            if not misc.valid_trade_fill(trade, fill):
+                return
+            self._verify_execution_account(trade, fill)
+            if info is None and trade.order.orderId < 0:
+                info = self._admit_manual_close(trade, fill)
+            elif info is None or info.role == StandardOrderRole.UNKNOWN:
+                raise ValueError(
+                    f"Unexplained live execution orderId={trade.order.orderId}"
+                )
+            else:
+                self.register_position(trade, fill)
+        except (ValueError, TypeError) as exc:
+            self.disable_trading(str(exc))
+            if isinstance(exc, OrderIdentityError):
+                # The incoming Trade may itself be the mutated resident object.
+                # Preserve the last accepted order document in that case.
+                info = None
+            elif info is None and trade.order.orderId:
+                info = OrderInfo(
+                    trade=trade,
+                    role=StandardOrderRole.UNKNOWN,
+                    execution_model_name="unknown",
+                    submitted_at=datetime.datetime.now(datetime.UTC),
+                    params={"observed_fill": misc.tree(fill)},
+                )
+            if not trade.order.orderId:
+                log.error(
+                    "Cannot persist unknown orderId=0 trade; execution requires review"
+                )
+            self.book.require_execution_review(str(exc), trade, fill, info)
+            return
+        if reason := self.book.safety.review_reason:
+            self.disable_trading(reason)
+        self.check_commission_completion(info)
+        if live and info.role == StandardOrderRole.MANUAL:
+            self._schedule_manual_check(info)
+
+    def _schedule_manual_check(self, info: OrderInfo) -> None:
+        close = self.book.safety.for_contract(info.trade.contract)
+        if close:
+            if close.flat:
+                asyncio.get_running_loop().call_soon(self._finish_manual_close, close)
+            elif (
+                info.trade.isDone()
+                or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
+            ):
+                asyncio.get_running_loop().call_soon(self.check_manual_status, info)
+
+    def _finish_manual_close(self, close: ManualClose) -> None:
+        try:
+            if close in self.book.safety.pending():
+                if not self._sync_lock.locked():
+                    self.cancel_manual_close_protection(close)
+                if self.ib.isConnected() and not self._trading_disabled:
+                    asyncio.create_task(
+                        self._sync_manual_close(), name="manual-close-sync"
+                    )
         except Exception as exc:
             self.disable_trading(f"Manual close protection cancellation failed: {exc}")
+
+    async def _sync_manual_close(self) -> None:
+        try:
+            await self.sync()
+        except Exception as exc:
+            self.disable_trading(f"Manual close reconciliation failed: {exc}")
 
     def onCommissionReport(
         self,
@@ -928,6 +1024,8 @@ class Controller(Atom):
     ) -> bool:
         """Return whether Book still identifies this exact accepted setpoint."""
 
+        if self.book.safety.for_contract(target.contract):
+            return False
         if target.signal_key is not None:
             signal_target = self.book.targets.for_signal(target.signal_key)
             return (
@@ -960,64 +1058,102 @@ class Controller(Atom):
                 broker,
             )
 
-    def _signal_for_unknown_trade(self, trade: ibi.Trade) -> str | None:
-        """Attribute an unknown trade only when one logical position is clear."""
-
-        if not trade.contract.conId:
-            return None
-        states = self.book.positions.signal_positions_for_contract(trade.contract)
-        if len(states) == 1:
-            return states[0].signal_key
-        return None
-
-    def _unknown_order_info(
-        self,
-        trade: ibi.Trade,
-        *,
-        role: StandardOrderRole = StandardOrderRole.UNKNOWN,
-    ) -> OrderInfo:
-        if not trade.order.orderId:
-            raise ValueError("Cannot register unknown Trade with orderId 0")
-        signal_key = self._signal_for_unknown_trade(trade)
-        state = (
-            self.book.positions.for_signal(signal_key)
-            if signal_key is not None
-            else None
+    def _admit_manual_close(self, trade: ibi.Trade, fill: ibi.Fill) -> OrderInfo:
+        order, contract = trade.order, trade.contract
+        account = self._broker_account
+        if fill.execution.orderId != order.orderId:
+            raise ValueError("Manual execution lacks the negative order ID")
+        if not account or fill.execution.acctNumber != account:
+            raise ValueError("Manual execution lacks the reconciled account")
+        if (
+            not contract.conId
+            or isinstance(contract, ibi.Bag)
+            or self.book.safety.for_contract(contract)
+        ):
+            raise ValueError("Manual close requires one unreserved concrete contract")
+        quantity = self.book.positions.filled_quantity(contract)
+        if not quantity or abs(quantity) != order.totalQuantity:
+            raise ValueError("Manual order does not close the exact holding")
+        if any(
+            contract in (roll.old_contract, roll.new_contract)
+            for roll in self.book.rolls.all(active_only=True)
+        ):
+            raise ValueError("Manual close conflicts with an unresolved roll")
+        states = self.book.positions.signal_positions_for_contract(contract)
+        target = self.book.targets.for_contract(contract)
+        signal_key = position_id = None
+        if (
+            len(states) == 1
+            and target is None
+            and self.execution_mode != ExecutionMode.CONTRACT
+        ):
+            state = states[0]
+            if state.filled_quantity != quantity or not state.position_id:
+                raise ValueError("Manual close lacks a unique signal position")
+            signal_key, position_id = state.signal_key, state.position_id
+            model = state.execution_model_name
+        elif not states and target and self.execution_mode == ExecutionMode.CONTRACT:
+            model = target.execution_model_name
+        else:
+            raise ValueError("Ambiguous manual close ownership")
+        exits = []
+        for active in self.book.orders.active():
+            if active.trade.contract != contract and not (
+                signal_key and active.signal_key == signal_key
+            ):
+                continue
+            if (
+                not signal_key
+                or active.signal_key != signal_key
+                or active.position_id != position_id
+                or active.execution_model_name != model
+                or active.trade.contract != contract
+                or active.role
+                not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
+            ):
+                raise ValueError("Manual close conflicts with working orders")
+            exits.append(active.orderId)
+        for working in self.ib.openTrades():
+            if working.contract == contract and working.order.orderId != order.orderId:
+                owner = self.book.orders.match_trade(working)
+                if owner is None or owner.orderId not in exits:
+                    raise ValueError("Manual close conflicts with a broker order")
+        close = ManualClose(
+            contract.conId,
+            order.orderId,
+            signal_key,
+            position_id,
+            quantity,
+            account,
+            tuple(exits),
         )
-        return OrderInfo(
+        info = OrderInfo(
             trade=trade,
-            role=str(role),
-            submitted_at=datetime.datetime.now(datetime.timezone.utc),
-            execution_model_name=(
-                state.execution_model_name if state is not None else str(role).lower()
-            ),
+            role=StandardOrderRole.MANUAL,
+            submitted_at=datetime.datetime.now(datetime.UTC),
+            execution_model_name=model,
             signal_key=signal_key,
-            position_id=state.position_id if state is not None else None,
+            position_id=position_id,
+            params={"original_quantity": quantity, "account": account},
         )
+        self.book.admit_manual_close(info, close, fill)
+        return info
 
-    def assign_manual_trade(self, trade: ibi.Trade) -> OrderInfo | None:
-        """Register a negative-orderId manual broker trade."""
-
-        if trade.order.orderId >= 0:
-            return None
-        existing = self.book.orders.by_id(trade.order.orderId)
-        if existing is not None:
-            return existing
-        return self.book.save_order(
-            self._unknown_order_info(trade, role=StandardOrderRole.MANUAL)
-        )
-
-    def assign_unknown_trade(self, trade: ibi.Trade) -> OrderInfo | None:
-        """Register an unattributed non-manual broker trade."""
-
-        if not trade.order.orderId:
-            log.error(
-                "Cannot persist unknown orderId=0 trade with permId=%s",
-                trade.order.permId,
-            )
-            return None
-        log.critical("Unknown broker trade: %s", trade)
-        return self.book.save_order(self._unknown_order_info(trade))
+    def check_manual_status(self, info: OrderInfo) -> None:
+        """Latch cancelled remainders without reversing already accepted fills."""
+        close = self.book.safety.for_contract(info.trade.contract)
+        if close is None or close.order_id != info.orderId or close.flat:
+            return
+        order = info.trade.order
+        if (
+            info.trade.isDone()
+            or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
+            or order.totalQuantity != abs(close.original_quantity)
+            or order.action != ("SELL" if close.original_quantity > 0 else "BUY")
+        ):
+            reason = "Manual close ended or changed before complete execution evidence"
+            self.disable_trading(reason)
+            self.book.require_execution_review(reason, info.trade, info=info)
 
     def cancel_orders_for_signal(self, signal_key: str) -> None:
         """Cancel every working order attributed to one signal."""
@@ -1025,32 +1161,45 @@ class Controller(Atom):
         for info in self.book.orders.active(signal_key=signal_key):
             self.cancel(info.trade)
 
-    def cancel_manual_close_protection(self, info: OrderInfo) -> bool:
-        """Cancel a manually closed position's exits; return whether any still work."""
-        if (
-            info.role != StandardOrderRole.MANUAL
-            or not info.signal_key
-            or not info.fills
-        ):
+    def cancel_manual_close_protection(self, close: ManualClose) -> bool:
+        """Request only recorded exits and require explicit broker cancellation."""
+        if not close.flat:
             return False
-        state = self.book.positions.for_signal(info.signal_key)
-        target = self.book.targets.for_signal(info.signal_key)
-        if (
-            state is None
-            or state.filled_quantity
-            or target is None
-            or target.target_quantity
-        ):
-            return False
-        pending = False
-        for protective in self.book.orders.active(signal_key=info.signal_key):
-            if protective.position_id == info.position_id and protective.role in {
-                StandardOrderRole.STOP_LOSS,
-                StandardOrderRole.TAKE_PROFIT,
+        waiting = False
+        for order_id in close.exit_ids:
+            exit_info = self.book.orders.by_id(order_id)
+            if (
+                exit_info is None
+                or exit_info.position_id != close.position_id
+                or exit_info.signal_key != close.signal_key
+                or exit_info.trade.contract.conId != close.conId
+                or exit_info.role
+                not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
+            ):
+                raise SyncBrokenStateError(
+                    f"Cannot verify manual close exit {order_id}"
+                )
+            trade = exit_info.trade
+            if (
+                exit_info.fills
+                or trade.orderStatus.filled
+                or trade.orderStatus.status == ibi.OrderStatus.Filled
+            ):
+                reason = "Protective exit raced a manual close"
+                self.disable_trading(reason)
+                self.book.require_execution_review(reason, trade, info=exit_info)
+                raise SyncBrokenStateError(reason)
+            if trade.orderStatus.status not in {
+                ibi.OrderStatus.Cancelled,
+                ibi.OrderStatus.ApiCancelled,
             }:
-                self.cancel(protective.trade)
-                pending |= protective.active
-        return pending
+                waiting = True
+                if (
+                    trade.isActive()
+                    and trade.orderStatus.status != ibi.OrderStatus.PendingCancel
+                ):
+                    self.cancel(trade)
+        return waiting
 
     def close_position_for_signal(
         self, signal_key: str, role: str = StandardOrderRole.LIQUIDATION

@@ -169,13 +169,13 @@ async def test_manual_close_stays_flat_until_new_target_after_restart(
         order=ibi.MarketOrder("SELL", 3, orderId=-1, permId=9999),
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=3),
     )
+    runtime.controller.verify_broker_account(tuple(broker.positions()))
     broker.submitted.append(manual)
     if cancel_before_restart:
         await broker.fill(manual)
     else:
         execution = await broker.fill(manual, notify_events=False)
-        runtime.controller.assign_manual_trade(manual)
-        runtime.book.apply_fill(manual, execution)
+        runtime.controller.onExecDetailsEvent(manual, execution)
     fresh, replacement, controller, recovered_model = restart_entry(runtime, broker)
     if not confirm_cancellation and not cancel_before_restart:
         monkeypatch.setattr(replacement, "cancelOrder", Mock(return_value=None))
@@ -553,3 +553,70 @@ async def test_suppressed_stop_does_not_leave_only_take_profit(entry_path, monke
         model.ensure_entry_brackets(broker.submitted[0])
     assert submission.call_count == 1
     assert submission.call_args.kwargs["role"] == StandardOrderRole.STOP_LOSS
+
+
+@pytest.mark.parametrize(
+    "outcome", ["complete", "cancel", "shortfall", "stop", "offline"]
+)
+async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
+    runtime, broker, model, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    runtime.controller.verify_broker_account(tuple(broker.positions()))
+    manual = ibi.Trade(
+        contract=entry.contract,
+        order=ibi.MarketOrder("SELL", 3, orderId=-1, permId=9999),
+        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=3),
+    )
+    broker.submitted.append(manual)
+    first = await broker.fill(manual, 2)
+    broker.execDetailsEvent.emit(manual, first)
+    assert runtime.book.positions.filled_quantity(entry.contract) == 1
+    assert runtime.book.targets.for_signal("alpha").target_quantity == 3
+    assert runtime.book.orders.by_id(-1).params["original_quantity"] == 3
+    if outcome == "offline":
+        await broker.fill(manual, notify_events=False)
+    fresh, replacement, controller, recovered = restart_entry(runtime, broker)
+    controller.position_mismatch_policy = "correct"
+    assert await controller.run() is SyncOutcome.OK
+    recovered.recover()
+    assert len(replacement.submitted) == 4
+    manual = replacement.submitted[-1]
+    if outcome == "offline":
+        assert not fresh.book.safety.pending()
+        assert fresh.book.targets.for_signal("alpha").target_quantity == 0
+        assert not replacement.openTrades()
+        return
+    assert not recovered.accept(
+        PositionTarget(
+            contract=entry.contract,
+            signal_key="alpha",
+            target_quantity=0,
+            intent=TargetIntent.CLOSE,
+        )
+    )
+    if outcome == "complete":
+        await replacement.fill(manual)
+        assert await controller.sync() is SyncOutcome.OK
+        assert not fresh.book.safety.pending()
+        assert fresh.book.targets.for_signal("alpha").target_quantity == 0
+        assert not replacement.openTrades()
+        return
+    if outcome in {"cancel", "shortfall"}:
+        if outcome == "cancel":
+            replacement.cancelOrder(manual.order)
+        else:
+            manual.orderStatus.status = ibi.OrderStatus.Filled
+            replacement.orderStatusEvent.emit(manual)
+            await settle_events()
+        assert fresh.book.positions.filled_quantity(entry.contract) == 1
+        assert fresh.book.targets.for_signal("alpha").target_quantity == 3
+        assert fresh.book.orders.by_id(-1).review_reason
+    else:
+        await replacement.fill(replacement.submitted[1])
+        assert fresh.book.positions.filled_quantity(entry.contract) == -2
+    assert controller._trading_disabled
+    assert fresh.book.safety.review_reason
+    _, _, restarted, _ = restart_entry(fresh, replacement)
+    restarted.position_mismatch_policy = "correct"
+    assert await restarted.run() is SyncOutcome.FAILED

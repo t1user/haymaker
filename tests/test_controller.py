@@ -758,7 +758,7 @@ async def test_offline_zero_order_id_fill_rebinds_by_perm_id(controller_runtime)
 
 
 @pytest.mark.asyncio
-async def test_unmatched_zero_order_id_fill_is_not_persisted(
+async def test_unmatched_zero_order_id_fill_requires_review_without_order(
     controller_runtime, caplog
 ):
     runtime, controller, _ = controller_runtime
@@ -778,6 +778,8 @@ async def test_unmatched_zero_order_id_fill_is_not_persisted(
 
     assert runtime.book.orders.by_id(0) is None
     assert runtime.book.orders.by_perm_id(999001) is None
+    assert controller._trading_disabled
+    assert runtime.book.safety.review_reason
     assert "Cannot persist unknown orderId=0 trade" in caplog.text
 
 
@@ -808,7 +810,10 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
         ),
     )
 
-    controller.onExecDetailsEvent(trade, fill(trade))
+    controller._broker_account = "test"
+    execution = fill(trade)
+    execution.execution.acctNumber = "test"
+    controller.onExecDetailsEvent(trade, execution)
 
     info = runtime.book.orders.by_id(-1)
     assert info.orderRef == reference
@@ -2268,6 +2273,10 @@ async def test_unknown_broker_orders_are_cancelled_without_disabling_trading(
 
     assert not result
     assert cancelled == [trade]
+    set_broker_state(controller, monkeypatch)
+    assert not await SyncCoordinator(controller).run()
+    trade.orderStatus.status = ibi.OrderStatus.Cancelled
+    assert await SyncCoordinator(controller).run()
     assert not controller._trading_disabled
     assert controller.book.orders.by_id(trade.order.orderId) is None
     assert controller.book.positions.filled_quantity(trade.contract) == 0
@@ -3003,3 +3012,49 @@ async def test_reset_tags_residual_liquidation(controller_runtime, monkeypatch):
     assert await controller.execute_reset()
     assert seen == [runtime.book.orders.by_id(1).orderRef]
     assert seen[0]
+
+
+@pytest.mark.parametrize("order_id", [0, 987])
+async def test_orphan_cache_vs_live_execution(
+    controller_runtime, monkeypatch, order_saver, state_saver, order_id
+):
+    runtime, controller, trader = controller_runtime
+    controller.position_mismatch_policy = "correct"
+    orphan = ibi.Trade(
+        contract=contract(),
+        order=ibi.MarketOrder("SELL", 1, orderId=order_id),
+        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Filled, filled=1),
+    )
+    item = fill(orphan, "orphan")
+    orphan.fills.append(item)
+    set_broker_state(controller, monkeypatch, trades=(orphan,), fills=(item,))
+    monkeypatch.setattr(runtime.ib, "isConnected", lambda: True)
+    monkeypatch.setattr(runtime.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
+    assert await controller.sync() is SyncOutcome.OK
+    assert not runtime.book.orders.query()
+    known = controller.trade(
+        contract(),
+        ibi.MarketOrder("BUY", 1),
+        role=StandardOrderRole.OPEN,
+        execution_model_name="brackets",
+        signal_key="alpha",
+        position_id="pos",
+    )
+    runtime.ib.execDetailsEvent.emit(orphan, item)
+    assert controller._trading_disabled
+    assert not runtime.book.positions.by_contract()
+    assert await controller.sync() is SyncOutcome.FAILED
+    runtime.ib.execDetailsEvent.emit(known, fill(known, "known"))
+    assert runtime.book.positions.filled_quantity(contract()) == 1
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert restored.safety.review_reason
+    if order_id:
+        assert restored.orders.by_id(order_id).review_reason
+        assert restored.orders.by_id(order_id).signal_key is None
+    else:
+        assert restored.orders.by_id(0) is None
+    runtime.book = restored
+    restarted = Controller(trader=trader, position_mismatch_policy="correct")
+    assert await restarted.sync() is SyncOutcome.FAILED

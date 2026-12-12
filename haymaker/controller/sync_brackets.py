@@ -67,6 +67,8 @@ class BracketSync:
         """Require attributed stops without requiring optional take-profits."""
 
         for signal_key, state in self.controller.book.positions.by_signal().items():
+            if self.controller.book.safety.for_signal(signal_key):
+                continue
             orders = self.controller.book.orders.active(signal_key=signal_key)
             entry_active = any(info.role == StandardOrderRole.OPEN for info in orders)
             exit_active = any(info.role == StandardOrderRole.CLOSE for info in orders)
@@ -120,6 +122,7 @@ class BracketSync:
             ProtectionIssue(position.contract, position.position)
             for position in self.controller.ib.positions()
             if position.position
+            and not self.controller.book.safety.for_contract(position.contract)
             and not self._position_is_protected(position.contract, position.position)
         ]
 

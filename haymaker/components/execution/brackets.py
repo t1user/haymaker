@@ -499,6 +499,10 @@ class BracketExecutionModel(ExecutionModel):
             )
         if target.intent is None:
             raise ValueError("BracketExecutionModel requires TargetIntent")
+        if self.book.safety.for_signal(
+            self.signal_key
+        ) or self.book.safety.for_contract(target.contract):
+            return False
         effective = self.book.effective_quantity(self.signal_key)
         expected = self._expected_intent(effective, target.target_quantity)
         if target.intent is not expected:
@@ -606,6 +610,8 @@ class BracketExecutionModel(ExecutionModel):
         self,
     ) -> tuple[SignalPosition, tuple[OrderInfo, ...]] | None:
         """Select an unprotected position without interfering with other stages."""
+        if self.book.safety.for_signal(self.signal_key):
+            return None
         state = self.book.positions.for_signal(self.signal_key)
         if state is None or not state.filled_quantity:
             return None
@@ -665,7 +671,10 @@ class BracketExecutionModel(ExecutionModel):
         return values
 
     def _converge(self) -> None:
-        if self.book.rolls.for_signal(self.signal_key) is not None:
+        if (
+            self.book.safety.for_signal(self.signal_key)
+            or self.book.rolls.for_signal(self.signal_key) is not None
+        ):
             return
         state = self.book.positions.for_signal(self.signal_key)
         accepted = self.book.targets.for_signal(self.signal_key)
