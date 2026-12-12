@@ -2892,8 +2892,10 @@ def test_controller_refuses_submission_after_persistence_halts(
     with pytest.raises(RuntimeError, match="offline"):
         controller.trade(*args, **kwargs)
     assert len(trader.trades) == 1
+    assert controller._trading_disabled
+    assert controller.trade(*args, **kwargs) is None
     with pytest.raises(QueueProcessingError):
-        controller.trade(*args, **kwargs)
+        controller.book.check_writable()
     assert len(trader.trades) == 1
 
 

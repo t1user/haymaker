@@ -246,6 +246,7 @@ class LiveRuntime:
         )
         if self.book is None:
             self.book = self._create_book(self.config.book, blotter=blotter)
+        self.book.prepare_live_writes()
         trader = Trader(self.ib)
         self.context = RuntimeContext(
             ib=self.ib,
@@ -295,6 +296,8 @@ class LiveRuntime:
 
         assert self.mongo_service is not None
         options = dict(settings)
+        if options.get("save_async", True) is not True:
+            raise ValueError("Live book.save_async must be true")
         order_collection_name = options.pop(
             "order_collection_name", DEFAULT_ORDER_COLLECTION_NAME
         )

@@ -149,13 +149,35 @@ Advanced storage interfaces
 Accounting persistence
 ~~~~~~~~~~~~~~~~~~~~~~
 
-LiveRuntime constructs Book's order and state savers from the ``book`` and
-``storage`` configuration. A custom Book backend implements synchronous
-``AbstractBaseSaver.save`` and ``read``; Book supplies the shared ordered queue.
-Do not put a second queue inside a custom saver: successful return must mean
-the write completed, and failures must raise. Orders use ``orderId`` as their
-update key; state records use ``state_key``. Reads must preserve aware datetimes.
-With ``MongoSaver``, use ``tz_aware=True`` for these accounting collections.
+LiveRuntime requires ``book.save_async: true``. One process owns Book and
+one ordered ``DRAIN`` queue writes its changes. A mutation returns after queue
+acceptance. ``Book.order_write_confirmed(order_id)`` checks whether storage has
+confirmed the latest change to a resident order. A failure disables trading
+and stops subsequent writes. Preserve the database for review.
+
+Book writes a single document atomically. For a change spanning several
+documents, Book first saves the ordered replacements under the reserved
+``state_key`` value ``pending_write_targets``. It writes order evidence before
+dependent state and clears the matching marker last. Readers can observe
+intermediate values. On restart Book completes a pending write before it
+loads orders and state. A malformed record or conflicting revision blocks
+startup. Do not remove the marker to bypass recovery.
+
+A fill must fit in one pending document. If an account reset exceeds that
+limit, Book saves ``reset_in_progress`` before writing individual replacements.
+An interruption leaves startup blocked, including with ``--cold-start``.
+Keep the process stopped, preserve the evidence, verify and finish the
+remaining reset work offline, and obtain fresh broker confirmation that the
+account is flat before clearing the marker under operator review.
+
+Custom Book savers implement synchronous ``read``, ``replace_book`` and
+``clear_book_marker``. Use unique ``orderId`` and ``state_key`` indexes and
+preserve aware UTC dates. With ``MongoSaver``, set ``tz_aware=True``.
+A replacement must match the expected revision or the same operation's
+revision on replay. A missing expected revision permits only a new insert or
+an identical retry. Confirm each replacement and each deletion of a matching
+marker before returning. Raise on conflicts and unacknowledged writes.
+Do not queue work inside the saver.
 
 The optional Blotter is a reporting service. Disabling it does not disable
 order, normalized Fill or CommissionReport persistence. See

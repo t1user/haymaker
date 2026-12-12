@@ -575,6 +575,9 @@ def test_legacy_accounted_keys_survive_missing_trade_fill_history(
     old_fill.commissionReport.execId = "older-fill"
     assert book.apply_fill(book.orders.by_id(7).trade, old_fill)
     assert len(book.orders.by_id(7).fills) == 2
+    (saved,) = order_saver.read({"orderId": 7})
+    assert saved["legacy_accounted_exec_ids"] == ["exec-1", "older-fill"]
+    assert saved["revision"] != saved["migration_key"]
     assert book.positions.filled_quantity(old_fill.contract) == 1
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
@@ -853,6 +856,9 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
         restore=True,
         save_async=False,
     )
+    book.save_order(book.orders.by_id(7))
+    with pytest.raises(RuntimeError, match="runtime-written"):
+        migrate(client, source_database="legacy", target_database="fresh")
     for source in ("new-a", "new-b"):
         book._update_signal_state(
             signal_execution_state(signal_key=source, execution_model_name="new")

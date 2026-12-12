@@ -314,6 +314,28 @@ class InMemorySaver(AbstractBaseSaver):
 
         return tuple(dict(document) for document in self._documents)
 
+    def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
+        """Check the same revision and priority guards as live accounting."""
+        key = self.query_key or ("orderId" if "orderId" in document else "state_key")
+        rows = self.read({key: document[key]})
+        if (not rows and expected is not None) or (
+            rows
+            and (
+                rows[0]["revision"] not in (expected, document["revision"])
+                or rows[0].get("priority", 0) > document.get("priority", 0)
+            )
+        ):
+            raise ValueError("Conflicting Book revision")
+        self.save(document)
+
+    def clear_book_marker(self, key: str, revision: str) -> None:
+        """Remove only the matching prepared operation."""
+        for index, row in enumerate(self._documents):
+            if row.get("state_key") == key and row["revision"] == revision:
+                del self._documents[index]
+                return
+        raise ValueError("Missing Book marker")
+
     def save(self, data: Any, /, *args: Any) -> None:
         """Copy and upsert one mapping.
 

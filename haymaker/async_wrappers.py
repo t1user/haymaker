@@ -234,7 +234,8 @@ class QueueRunner(Generic[T]):
         return f"<{self.__class__.__name__}-{self.owner}>"
 
 
-_SyncTask: TypeAlias = tuple[Callable[..., None], tuple[Any, ...]]
+_Completion: TypeAlias = Callable[[Exception | None], None]
+_SyncTask: TypeAlias = tuple[Callable[..., None], tuple[Any, ...], _Completion | None]
 
 
 @dataclass
@@ -293,15 +294,34 @@ class SyncQueueRunner:
         )
 
     def enqueue(self, fn: Callable[..., None], *args: Any) -> None:
-        self._queue_runner.push((fn, args))
+        self._queue_runner.push((fn, args, None))
+
+    def enqueue_confirmed(
+        self, fn: Callable[..., None], completion: _Completion, *args: Any
+    ) -> None:
+        """Run completion on the loop before releasing this queue item."""
+        self._queue_runner.push((fn, args, completion))
 
     def check_accepting_work(self) -> None:
         """Raise if shutdown or a critical processing failure prevents new work."""
         self._queue_runner._ensure_accepting_work()
 
     async def _execute_store_task(self, data: _SyncTask) -> None:
-        func, args = data
-        await asyncio.to_thread(func, *args)
+        func, args, completion = data
+        try:
+            await asyncio.to_thread(func, *args)
+        except asyncio.CancelledError:
+            if completion:
+                completion(
+                    QueueProcessingError("Write completion unknown after cancellation")
+                )
+            raise
+        except Exception as exc:
+            if completion:
+                completion(exc)
+            raise
+        if completion:
+            completion(None)
 
     async def close(self) -> None:
         await self._queue_runner.close()

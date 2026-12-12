@@ -254,11 +254,14 @@ def load_live_config(
         "futures",
     }
     _reject_unknown(config, allowed, "root")
+    book = _section(config, "book")
+    if book.get("save_async", True) is not True:
+        raise ConfigError("Live book.save_async must be true")
     return LiveConfig(
         connection=_section(config, "connection"),
         logging=_section(config, "logging"),
         controller=_section(config, "controller"),
-        book=_section(config, "book"),
+        book=book,
         storage=_parse_storage(_section(config, "storage")),
         market_data_store=_section(config, "market_data_store"),
         signal_persistence=_section(config, "signal_persistence"),

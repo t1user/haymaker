@@ -11,9 +11,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
+from functools import wraps
 from math import isfinite
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Concatenate, ParamSpec, TypeVar
 
 import ib_insync as ibi
 
@@ -41,6 +42,22 @@ from .persistence import (
     PersistenceWriter,
 )
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _operation(
+    method: Callable[Concatenate[Book, P], R],
+) -> Callable[Concatenate[Book, P], R]:
+    """Collect nested Book mutations in the initiating call's operation."""
+
+    @wraps(method)
+    def mutate(self: Book, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._writer.operation():
+            return method(self, *args, **kwargs)
+
+    return mutate
+
 
 class Book:
     """Coordinate typed accounting through state-owning collections.
@@ -52,7 +69,8 @@ class Book:
 
     Args:
         order_saver: Synchronous keyed order backend; defaults to Mongo orders.
-            Injected backends must restore aware datetimes and raise on failure.
+            Injected backends must confirm guarded replacements, raise on failure
+            and restore aware UTC datetimes.
         state_saver: Synchronous keyed state backend with the same timestamp and
             failure contract; defaults to Mongo state.
         blotter: Optional reporting service, never an accounting dependency.
@@ -87,7 +105,7 @@ class Book:
         state_saver = state_saver or MongoSaver(
             DEFAULT_STATE_COLLECTION_NAME, query_key="state_key", tz_aware=True
         )
-        self._writer = PersistenceWriter()
+        self._writer = PersistenceWriter(order_saver, state_saver)
         self.orders = OrderStore(order_saver, self._writer)
         self.positions = PositionStore(state_saver, self._writer)
         self.targets = TargetStore(state_saver, self._writer, self.positions)
@@ -96,12 +114,41 @@ class Book:
         self.portfolios = PortfolioStateStore(state_saver, self._writer)
         self.blotter = blotter
         self.max_rejected_orders = max_rejected_orders
+        self._restored = restore
         if restore:
+            self._writer.recover()
             self._restore_documents(order_saver.read({}), state_saver.read({}))
             self._recover_position_fills()
             self._repair_contract_positions()
         if save_async:
             self._writer.enable_async()
+
+    def prepare_live_writes(self) -> None:
+        """Require queued writes and prevent cold-start bypass of interrupted work."""
+        if not self._restored:
+            self._writer.recover(replay=False)
+        self._writer.enable_async()
+
+    def on_persistence_failure(self, disable_trading: Callable[[str], None]) -> None:
+        """Register Controller's trading latch for critical write failures.
+
+        Args:
+            disable_trading: Called on the loop with the failure reason.
+        """
+        self._writer.on_failure = disable_trading
+
+    def order_write_confirmed(self, order_id: int) -> bool:
+        """Check the latest required write for a resident order.
+
+        Args:
+            order_id: Accepted IB order ID.
+
+        Returns:
+            True for a restored or confirmed order while the writer is healthy.
+        """
+        return self.orders.by_id(order_id) is not None and self._writer.order_confirmed(
+            order_id
+        )
 
     def check_writable(self) -> None:
         """Reject new broker work after critical persistence has halted."""
@@ -118,6 +165,8 @@ class Book:
     ) -> None:
         """Dispatch each physical document once, before cross-state verification."""
         self.orders._restore(order_documents)
+        for document in order_documents:
+            self._writer.remember("orders", document)
         loaders: dict[str, Callable[[Mapping[str, Any]], None]] = {
             "signal_execution": self.positions._restore_signal,
             "contract_position": self.positions._restore_contract_position,
@@ -130,18 +179,20 @@ class Book:
             if kind not in loaders:
                 raise ValueError(f"Unknown Book state_type: {kind!r}")
             loaders[kind](document)
+            self._writer.remember("state", document)
 
     def clear_state(self) -> None:
         """Persist reset tombstones without deleting order or execution evidence."""
-        self.check_writable()
-        cleared_at = utc_now()
-        contracts = tuple(self.positions.by_contract())
-        self.positions._clear(cleared_at)
-        self.targets._clear(contracts, cleared_at)
-        self.rolls._clear(cleared_at)
-        self.portfolios._clear(cleared_at)
-        self._repair_contract_positions()
+        with self._writer.operation(reset=True):
+            cleared_at = utc_now()
+            contracts = tuple(self.positions.by_contract())
+            self.positions._clear(cleared_at)
+            self.targets._clear(contracts, cleared_at)
+            self.rolls._clear(cleared_at)
+            self.portfolios._clear(cleared_at)
+            self._repair_contract_positions()
 
+    @_operation
     def _repair_contract_positions(self) -> None:
         """Verify shared contract positions after loading/reset, never during a query."""
         for contract_position in self.positions._rebuild(
@@ -149,6 +200,7 @@ class Book:
         ):
             self.positions._put_contract_position(contract_position)
 
+    @_operation
     def save_order(self, info: OrderInfo) -> OrderInfo:
         """Save order evidence before replacing its physical position contribution."""
         self.orders._put(info)
@@ -167,6 +219,7 @@ class Book:
         self.positions._replace_contributions(changes)
         return info
 
+    @_operation
     def rebind_trade(self, trade: ibi.Trade) -> ibi.Trade | None:
         """Bind a known live Trade, preserving the identity of its accounted fills.
 
@@ -268,6 +321,7 @@ class Book:
         )
         return self._save_position(state)
 
+    @_operation
     def _save_position(self, state: SignalExecutionState) -> SignalExecutionState:
         """Commit a checkpoint before updating the aggregate position derived from it."""
         self.positions._put_signal(state)
@@ -284,6 +338,7 @@ class Book:
         """Accept a latest target, retaining any established accounting reset cutoff."""
         return self.targets._put(state)
 
+    @_operation
     def update_roll(self, state: RollState) -> RollState:
         """Persist a roll checkpoint and replace all affected contributions together."""
         previous = self.rolls.for_series(state.series_key)
@@ -394,6 +449,7 @@ class Book:
             )
         ).position
 
+    @_operation
     def apply_fill(self, trade: ibi.Trade, fill: ibi.Fill) -> bool:
         """Conditionally apply one unseen Fill and persist evidence first.
 
@@ -430,6 +486,7 @@ class Book:
             return True
         return new
 
+    @_operation
     def recover_terminal_executions(
         self, info: OrderInfo, broker_fills: Sequence[ibi.Fill] = ()
     ) -> bool:
@@ -539,6 +596,7 @@ class Book:
             if state is not None:
                 self.positions._put_signal(state)
 
+    @_operation
     def update_commission(
         self,
         trade: ibi.Trade,

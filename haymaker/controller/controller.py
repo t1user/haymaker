@@ -150,6 +150,7 @@ class Controller(Atom):
 
     def __post_init__(self) -> None:
         Atom.__init__(self)
+        self.book.on_persistence_failure(self.disable_trading)
         self.future_roller = FutureRoller(self)
         self.ib.disconnectedEvent.connect(self.suspend_broker_work)
         self.ignore_errors = _broker_messages_to_ignore(self.ignore_errors)

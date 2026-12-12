@@ -30,6 +30,18 @@ class AbstractBaseSaver(ABC):
     @abstractmethod
     def read(self, key=None, /, *args: Any) -> Any: ...
 
+    def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
+        """Replace one Book document at the expected revision or retry its own revision.
+
+        A missing expected revision requires an insert. Raise on conflict or
+        unacknowledged writes. Book reads must return aware UTC dates.
+        """
+        raise NotImplementedError
+
+    def clear_book_marker(self, key: str, revision: str) -> None:
+        """Delete a matching Book marker and raise unless one deletion is confirmed."""
+        raise NotImplementedError
+
     def __repr__(self) -> str:
         return (
             f"{self.__class__.__name__}"
@@ -170,6 +182,47 @@ class MongoSaver(AbstractBaseSaver):
             self.collection.create_index([(self.query_key, 1)], unique=True)
         else:
             self.collection.create_index([("timestamp", -1)])
+
+    def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
+        """Apply a guarded absolute replacement, bypassing best-effort save."""
+        key = self.query_key
+        if (
+            key not in ("orderId", "state_key")
+            or not document.get(key)
+            or (key == "orderId" and type(document[key]) is not int)
+            or (key == "state_key" and not isinstance(document[key], str))
+            or "_id" in document
+        ):
+            raise ValueError("Missing or incorrect Book key")
+        revision = document["revision"]
+        if not isinstance(revision, str) or not revision:
+            raise ValueError("Missing Book revision")
+        # A retry can match its own operation. On first insert a different
+        # resident revision must collide with the unique natural key.
+        query: dict[str, Any] = {key: document[key], "revision": revision}
+        if expected is not None:
+            query["revision"] = {"$in": [expected, revision]}
+        if key == "orderId":
+            query["priority"] = {"$lte": document["priority"]}
+        result = self.collection.replace_one(query, document, upsert=expected is None)
+        if not result.acknowledged or not (
+            result.matched_count == 1
+            or (expected is None and result.upserted_id is not None)
+        ):
+            raise RuntimeError(
+                f"Unconfirmed Book replacement for {key}={document[key]}"
+            )
+
+    def clear_book_marker(self, key: str, revision: str) -> None:
+        """Clear only the marker prepared by this operation."""
+        if self.query_key != "state_key" or key not in (
+            "pending_write_targets",
+            "reset_in_progress",
+        ):
+            raise ValueError("Invalid Book marker")
+        result = self.collection.delete_one({"state_key": key, "revision": revision})
+        if not result.acknowledged or result.deleted_count != 1:
+            raise RuntimeError(f"Unconfirmed Book marker deletion for {key}")
 
     def save(self, data: dict[str, Any], /, *args) -> None:
         try:

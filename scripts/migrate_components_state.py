@@ -195,6 +195,7 @@ def convert_order(
         "applied_fill_keys": [fill["deduplication_key"] for fill in fills],
         "active": bool(document.get("active", trade.isActive())),
         "priority": document.get("priority", 0),
+        "revision": migration["migration_key"],
         **migration,
     }
     if "accounted_exec_ids" in document:
@@ -260,6 +261,7 @@ def convert_latest_strategy_snapshot(
                         document.get("timestamp"), name="whole-system snapshot"
                     ),
                 ),
+                "revision": migration["migration_key"],
                 **migration,
             }
         )
@@ -352,7 +354,13 @@ def _ensure_target_compatible(
                 "source_fingerprint": source_fingerprint,
             }
         )
-        if count != compatible:
+        if count != compatible or (
+            collection_name != "blotter"
+            and any(
+                row.get("revision") != row.get("migration_key")
+                for row in collection.find({})
+            )
+        ):
             raise RuntimeError(
                 f"Target collection {collection_name!r} is incompatible or "
                 "contains foreign, changed-source, or runtime-written data"
@@ -431,6 +439,20 @@ class _ValidationSaver(AbstractBaseSaver):
             document[identity]: deepcopy(dict(document)) for document in documents
         }
         self.identity = identity
+
+    def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
+        previous = self.documents.get(document[self.identity])
+        if (previous is None and expected is not None) or (
+            previous is not None
+            and previous["revision"] not in (expected, document["revision"])
+        ):
+            raise ValueError("Conflicting validation revision")
+        self.save(document)
+
+    def clear_book_marker(self, key: str, revision: str) -> None:
+        if self.documents[key]["revision"] != revision:
+            raise ValueError("Conflicting validation marker")
+        del self.documents[key]
 
     def save(self, data: Any, /, *args: Any) -> None:
         self.documents[data[self.identity]] = deepcopy(data)
@@ -777,6 +799,7 @@ def migrate(
                     source_id=f"derived:{row['state_key']}",
                 )
             )
+        row["revision"] = row["migration_key"]
         row["source_fingerprint"] = source_fingerprint
     states[:] = restored_states
     if (

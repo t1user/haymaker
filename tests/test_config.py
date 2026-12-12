@@ -582,3 +582,8 @@ def test_plain_probe_contract_mapping_is_converted(tmp_path: Path) -> None:
     settings = ConnectionSettings.from_mapping(config.connection)
 
     assert settings.probe_contract == ibi.Stock("SPY", "SMART", "USD")
+
+
+def test_live_book_requires_queued_writes():
+    with pytest.raises(ConfigError, match="book.save_async"):
+        load_live_config(live_command(None, ("book.save_async", False)), environ={})

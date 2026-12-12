@@ -283,7 +283,7 @@ async def test_offline_position_repair_requires_a_new_controller(
     repaired = replace_signal_state(
         original, filled_quantity=0, target_quantity=0, position_id=None
     )
-    state_saver.save(repaired.encode())
+    state_saver.save({**repaired.encode(), "revision": "offline-repair"})
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )

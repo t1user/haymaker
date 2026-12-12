@@ -418,6 +418,8 @@ async def test_successive_snapshots_retain_partial_final_and_commission_evidence
         restore=True,
     )
     assert recovered.positions.filled_quantity(current.contract) == 1
+    runtime.book = recovered
+    recovered.on_persistence_failure(controller.disable_trading)
     assert not recovered.apply_fill(current, first)
     if terminal == ibi.OrderStatus.Filled:
         await execution(controller, current, "second")

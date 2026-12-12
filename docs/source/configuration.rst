@@ -163,7 +163,10 @@ closely related runtime objects.
    Construction-time state restoration, critical-save policy, ``orders`` and
    ``state`` Mongo collection names, and the rejected-order limit. The bundled
    live profile restores Book before the first broker connection; ``--cold-start``
-   disables that restoration. Book mutations use one ordered ``DRAIN`` queue.
+   disables that restoration. An interrupted write still blocks cold start.
+   Live execution requires ``book.save_async: true`` so broker callbacks can
+   queue changes without waiting for storage. Synchronous writes are available
+   only for isolated tests and offline conversion.
 
 ``storage``
    Base directory plus Mongo client arguments and the framework database name.

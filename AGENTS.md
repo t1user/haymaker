@@ -150,8 +150,10 @@ and distinguish pre-existing failures from regressions.
   Query through `book.orders/positions/targets/protection/rolls/portfolios`. Book coordinates
   accounting mutations across owners; their private mutation hooks must not be
   called by components or Controller. All owners share `PersistenceWriter`;
-  never give them separate queues. Restoration reads each physical collection
-  once, delegates decoding, then repairs dependent projections before trading.
+  never give them separate queues. Before the normal collection reads, check
+  `reset_in_progress` and replay the single `pending_write_targets` slot in
+  `state`. Then read each collection once, delegate decoding and repair
+  dependent projections before trading. Reconnect keeps the running Book.
   SyncCoordinator chooses safe broker corrections; SignalExecutionState defines their
   field changes and Book persists their accounting effects.
 - Persist complete Trade diagnostics and authoritative normalized
@@ -160,7 +162,9 @@ and distinguish pre-existing failures from regressions.
   disabled. Accounting recovery must work without the blotter.
   Broker callbacks must use Book's fill/commission/rebinding methods, not replace
   OrderInfo.trade directly. Book Mongo savers decode UTC dates as aware datetimes;
-  injected persistence backends must preserve that contract and raise on failure.
+  injected backends must preserve that contract and confirm revision-guarded
+  replacements and matching marker deletions. Live execution requires
+  `book.save_async: true`.
 - Validate fill identity before accounting or reporting: conflicting permanent IDs
   must never fall back to matching local order IDs. Retain accepted order identity
   independently of mutable IB Trade objects. Log and exclude foreign/empty execution
@@ -193,7 +197,14 @@ and distinguish pre-existing failures from regressions.
   `portfolio:{portfolio_key}`. Do not add snapshot/decision/lock collections
   without an explicit design change.
 - Queue Book mutations through one ordered critical DRAIN queue: order evidence
-  precedes derived projections, and the first failed write stops dependent work.
+  precedes derived projections. Capture detached final documents on the loop.
+  Queue one operation per mutation. For multiple documents, prepare the slot,
+  apply absolute replacements and clear the matching slot last. Confirm on the
+  loop before drain completes. Only the latest required sequence confirms an
+  order. The first failure disables trading and stops dependent writes.
+  Oversized resets use a durable marker and individually confirmed replacements.
+  An interrupted oversized reset blocks startup pending offline completion and
+  fresh broker flatness verification. Never split a fill.
   Signal execution documents checkpoint applied fill keys atomically with quantity;
   startup finishes only uncheckpointed fills, preserving corrections and resets.
   Reject ambiguous order identities during restore and conversion.

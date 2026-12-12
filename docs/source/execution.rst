@@ -916,7 +916,9 @@ cleared exposure, while fills arriving after the clear are still accounted.
 
 One ordered critical ``DRAIN`` writer saves order evidence before dependent state
 and contract positions. Its first failed write stops dependent work and prevents
-new broker submissions. Startup completes missing fill effects exactly once,
+new broker submissions. Controller disables trading on a write failure.
+Startup first replays any prepared replacements in ``pending_write_targets``.
+It completes missing fill effects exactly once,
 then rebuilds contract positions from durable records without undoing accepted
 corrections. Ordinary queries never replay fills. BAG fallback and explicit roll
 legs represent the same movement and are never counted twice.
@@ -932,8 +934,10 @@ authoritative execution and commission evidence in ``OrderInfo.fills``.
 ``OrderInfo.trade_log`` preserves observed IB lifecycle entries across
 reconnects, including the initial submission time when available. Earlier
 records seed this history from their saved Trade log. A queued update is not yet
-durable. Committed executions whose position update was interrupted are replayed
-from the saved order without counting already checkpointed fills again.
+durable. Before the pending write reaches storage, a crash can lose the entire
+change. Reconcile with broker evidence. A lost initial submission can require
+operator review. Never resubmit solely because a record is absent.
+See :ref:`storage:Accounting persistence` for reset markers and recovery.
 
 .. _terminal-order:
 

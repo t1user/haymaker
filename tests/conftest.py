@@ -112,6 +112,29 @@ class FakeMongoSaver(AbstractBaseSaver):
         else:
             self.store[self.collection] = []
 
+    def replace_book(self, document, expected):
+        store = self.store[self.collection]
+        key = document[self.query_key]
+        previous = store.get(key)
+        if previous is None:
+            if expected is not None:
+                raise RuntimeError("Missing Book revision")
+        elif previous["revision"] not in (
+            expected,
+            document["revision"],
+        ) or previous.get("priority", 0) > document.get("priority", 0):
+            raise RuntimeError("Conflicting Book revision")
+        if key in ("pending_write_targets", "reset_in_progress"):
+            store[key] = document
+        else:
+            self.save(document)
+
+    def clear_book_marker(self, key, revision):
+        store = self.store[self.collection]
+        if store[key]["revision"] != revision:
+            raise RuntimeError("Conflicting Book marker")
+        del store[key]
+
     def save(self, data: dict[str, Any], /, *args: str) -> None:
         try:
             if self.query_key:

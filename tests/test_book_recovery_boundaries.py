@@ -1,16 +1,21 @@
 """Crash boundaries across order evidence, signal state and aggregate contract positions."""
 
-from runtime_helpers import replace_signal_state, signal_execution_state
-
+import asyncio
 from datetime import datetime, timezone
+from threading import Event
 from unittest.mock import Mock
 
 import ib_insync as ibi
+import mongomock
 import pytest
-
-from haymaker.async_wrappers import QueueProcessingError
-from haymaker.book import Book
+from helpers import wait_for_condition
+from runtime_helpers import replace_signal_state, signal_execution_state
 from test_book import fill, order_info, trade
+
+from haymaker.async_wrappers import QueueDrainTimeoutError, QueueProcessingError
+from haymaker.book import Book, persistence
+from haymaker.controller import Controller
+from haymaker.saver import MongoSaver
 
 
 def restore(order_saver, state_saver):
@@ -236,3 +241,269 @@ async def test_failed_evidence_write_stops_dependent_projections(
     with pytest.raises(QueueProcessingError):
         await book.close()
     writes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stop",
+    ["before", "prepare", "order", "signal_execution", "contract_position", "clear"],
+)
+def test_fill_commit_boundaries(book, order_saver, state_saver, monkeypatch, stop):
+    opening = trade()
+    book.save_order(order_info(opening))
+    record = fill(opening)
+    events = []
+
+    def boundary(step):
+        events.append(step)
+        if stop == step:
+            raise RuntimeError("interrupted")
+
+    def instrument(saver):
+        replace = saver.replace_book
+
+        def write(document, expected):
+            if document.get("state_key") == "pending_write_targets":
+                boundary("before")
+            replace(document, expected)
+            boundary(
+                document.get(
+                    "state_type", "order" if "orderId" in document else "prepare"
+                )
+            )
+
+        return write
+
+    clear = state_saver.clear_book_marker
+
+    def remove(key, revision):
+        clear(key, revision)
+        boundary("clear")
+
+    with monkeypatch.context() as patch:
+        for saver in (order_saver, state_saver):
+            patch.setattr(saver, "replace_book", instrument(saver))
+        patch.setattr(state_saver, "clear_book_marker", remove)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            book.apply_fill(opening, record)
+    steps = [
+        "before",
+        "prepare",
+        "order",
+        "signal_execution",
+        "contract_position",
+        "clear",
+    ]
+    assert events == steps[: steps.index(stop) + 1]
+    assert not book.order_write_confirmed(1)
+    if stop == "before":
+        assert state_saver.read({}) == []
+        assert not order_saver.read({})[0]["fills"]
+        recovered = restore(order_saver, state_saver)
+        assert recovered.apply_fill(opening, record)
+    elif stop != "clear":
+        (slot,) = state_saver.read({"state_key": "pending_write_targets"})
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                state_saver, "save", Mock(side_effect=RuntimeError("second crash"))
+            )
+            with pytest.raises(RuntimeError, match="second crash"):
+                restore(order_saver, state_saver)
+        restore(order_saver, state_saver)
+        for target in slot["targets"]:
+            saver = order_saver if target["collection"] == "orders" else state_saver
+            assert target["document"] in saver.read({})
+    assert not state_saver.read({"state_key": "pending_write_targets"})
+    for _ in range(2):
+        recovered = restore(order_saver, state_saver)
+        assert recovered.positions.filled_quantity(opening.contract) == 1
+        assert recovered.order_write_confirmed(1)
+        assert not recovered.apply_fill(opening, record)
+
+
+@pytest.mark.parametrize("damage", ["key", "collection", "payload", "revision"])
+def test_invalid_replay_preserves_pending_evidence(
+    book, order_saver, state_saver, monkeypatch, damage
+):
+    opening = trade()
+    book.save_order(order_info(opening))
+    with monkeypatch.context() as patch:
+        patch.setattr(order_saver, "save", Mock(side_effect=RuntimeError("crash")))
+        with pytest.raises(RuntimeError, match="crash"):
+            book.apply_fill(opening, fill(opening))
+    (slot,) = state_saver.read({})
+    if damage == "revision":
+        order_saver.read({})[0]["revision"] = "foreign"
+    elif damage == "payload":
+        slot["targets"][-1]["document"]["filled_quantity"] = 42
+    else:
+        slot["targets"][-1][damage] = "unrelated"
+    with pytest.raises((ValueError, RuntimeError)):
+        restore(order_saver, state_saver)
+    assert state_saver.read({}) == [slot]
+    assert not order_saver.read({})[0]["fills"]
+
+
+def test_oversized_fill_never_prepares_or_splits(
+    book, order_saver, state_saver, monkeypatch
+):
+    opening = trade()
+    book.save_order(order_info(opening))
+    monkeypatch.setattr(persistence, "_MAX_BYTES", 1)
+    with pytest.raises(ValueError, match="BSON limit"):
+        book.apply_fill(opening, fill(opening))
+    assert not order_saver.read({})[0]["fills"]
+    assert not state_saver.read({})
+    assert not book.order_write_confirmed(1)
+    with pytest.raises(QueueProcessingError):
+        book.check_writable()
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_large_reset_marker_blocks_incomplete_startup(
+    book, order_saver, state_saver, monkeypatch, interrupt
+):
+    for key in ("first", "second", "third"):
+        book.portfolios.save(key, {"weight": 4})
+    monkeypatch.setattr(persistence, "_MAX_BYTES", 400)
+    save = state_saver.save
+
+    def write(document):
+        assert state_saver.read({"state_key": "reset_in_progress"})
+        if interrupt and document["portfolio_key"] == "second":
+            raise RuntimeError("lost reset")
+        save(document)
+
+    monkeypatch.setattr(state_saver, "save", write)
+    if interrupt:
+        with pytest.raises(RuntimeError, match="lost reset"):
+            book.clear_state()
+        with pytest.raises(RuntimeError, match="flatness"):
+            restore(order_saver, state_saver)
+        with pytest.raises(RuntimeError, match="flatness"):
+            Book(
+                order_saver=order_saver, state_saver=state_saver, save_async=False
+            ).prepare_live_writes()
+    else:
+        book.clear_state()
+        assert len(state_saver.read({})) == 3
+        assert all(not row["state"] for row in state_saver.read({}))
+        restore(order_saver, state_saver)
+
+
+async def test_two_fills_have_distinct_snapshots_and_ordered_confirmations(
+    order_saver, state_saver, monkeypatch
+):
+    book = Book(order_saver=order_saver, state_saver=state_saver)
+    opening = trade()
+    save = order_saver.save
+    started, release = [Event(), Event()], [Event(), Event()]
+
+    def stall(document):
+        if document["fills"]:
+            index = len(document["fills"]) - 1
+            started[index].set()
+            assert release[index].wait(5)
+        save(document)
+
+    monkeypatch.setattr(order_saver, "save", stall)
+    try:
+        book.save_order(order_info(opening))
+        book.apply_fill(opening, fill(opening))
+        assert await wait_for_condition(started[0].is_set)
+        opening.orderStatus.filled = 2
+        book.apply_fill(opening, fill(opening, exec_id="second"))
+        assert book.positions.filled_quantity(opening.contract) == 2
+        assert not book.order_write_confirmed(1)
+        release[0].set()
+        assert await wait_for_condition(started[1].is_set)
+        assert book._writer.acknowledged == 2
+        assert not book.order_write_confirmed(1)
+        assert len(order_saver.read({})[0]["fills"]) == 1
+        assert (
+            state_saver.read({"state_key": "signal_execution:alpha"})[0][
+                "filled_quantity"
+            ]
+            == 1
+        )
+        closing = asyncio.create_task(book.close())
+        await asyncio.sleep(0)
+        closing.cancel()
+        await asyncio.sleep(0)
+        assert not closing.done()
+        release[1].set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    finally:
+        for event in release:
+            event.set()
+        await book.close()
+    assert book.order_write_confirmed(1)
+    assert book._writer.acknowledged == 3
+    assert (
+        restore(order_saver, state_saver).positions.filled_quantity(opening.contract)
+        == 2
+    )
+
+
+async def test_failure_disables_controller_before_shutdown(
+    atom_runtime_factory, order_saver, state_saver, monkeypatch
+):
+    book = Book(order_saver=order_saver, state_saver=state_saver)
+    runtime = atom_runtime_factory(book_=book)
+    controller = runtime.bind_controller(Controller(trader=runtime.trader))
+    opening = trade()
+    book.save_order(order_info(opening))
+    monkeypatch.setattr(state_saver, "save", Mock(side_effect=RuntimeError("failed")))
+    book.apply_fill(opening, fill(opening))
+    book.apply_fill(opening, fill(opening, exec_id="second"))
+    await asyncio.wait_for(controller.wait_for_trading_disabled(), 2)
+    assert book.orders.by_id(1) is not None
+    assert not book.order_write_confirmed(1)
+    assert len(order_saver.read({})[0]["fills"]) == 1
+    assert state_saver.read({"state_key": "pending_write_targets"})
+    with pytest.raises(QueueProcessingError):
+        await book.close()
+
+
+async def test_drain_timeout_never_confirms_started_write(
+    order_saver, state_saver, monkeypatch
+):
+    book = Book(order_saver=order_saver, state_saver=state_saver)
+    started, release, finished = Event(), Event(), Event()
+
+    def stall(document):
+        started.set()
+        release.wait(5)
+        finished.set()
+
+    monkeypatch.setattr(order_saver, "save", stall)
+    book.save_order(order_info(trade()))
+    try:
+        assert await wait_for_condition(started.is_set)
+        with pytest.raises(QueueDrainTimeoutError):
+            await book._writer._queue._queue_runner.close(timeout=0.01)
+    finally:
+        release.set()
+        assert await wait_for_condition(finished.is_set)
+    assert not book.order_write_confirmed(1)
+    with pytest.raises(QueueProcessingError):
+        book.check_writable()
+
+
+def test_mongo_replays_bson_slot_after_targets_before_clear(monkeypatch):
+    client = mongomock.MongoClient()
+    orders = MongoSaver("orders", "orderId", client, tz_aware=True)
+    state = MongoSaver("state", "state_key", client, tz_aware=True)
+    book = restore(orders, state)
+    opening = trade()
+    book.save_order(order_info(opening))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            state, "clear_book_marker", Mock(side_effect=RuntimeError("crash"))
+        )
+        with pytest.raises(RuntimeError, match="crash"):
+            book.apply_fill(opening, fill(opening))
+    recovered = restore(orders, state)
+    assert recovered.positions.filled_quantity(opening.contract) == 1
+    assert not state.read({"state_key": "pending_write_targets"})
+    assert orders.read({})[0]["submitted_at"].utcoffset().total_seconds() == 0

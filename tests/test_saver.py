@@ -1154,3 +1154,46 @@ def test_multiple_keys_race(mongo_saver):
         docs = list(mongo_saver.collection.find({"id": k}))
         assert len(docs) == 1
         assert docs[0]["value"] in range(5)
+
+
+def test_book_guard_retries_inserts_and_rejects_collisions_and_stale_updates():
+    saver = MongoSaver(
+        "orders", "orderId", client=mongomock.MongoClient(), tz_aware=True
+    )
+    first = dict(
+        orderId=7, priority=10, revision="a", submitted_at=datetime.now(timezone.utc)
+    )
+    saver.replace_book(first, None)
+    saver.replace_book(first, None)
+    with pytest.raises(pymongo.errors.DuplicateKeyError):
+        saver.replace_book({**first, "revision": "other"}, None)
+    next_order = dict(orderId=7, priority=11, revision="b")
+    saver.replace_book(next_order, "a")
+    saver.replace_book(next_order, "a")
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        saver.replace_book({**next_order, "revision": "c"}, "a")
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        saver.replace_book({**first, "revision": "c"}, "b")
+    with pytest.raises(ValueError, match="key"):
+        saver.replace_book({"state_key": "wrong"}, None)
+    (saved,) = saver.read({})
+    del saved["_id"]
+    assert saved == next_order
+
+
+def test_book_rejects_unconfirmed_results_and_wrong_marker():
+    saver = MongoSaver(
+        "state", "state_key", client=mongomock.MongoClient(), tz_aware=True
+    )
+    slot = dict(state_key="pending_write_targets", revision="a")
+    saver.replace_book(slot, None)
+    with pytest.raises(RuntimeError, match="deletion"):
+        saver.clear_book_marker(slot["state_key"], "b")
+    assert len(saver.read({})) == 1
+    saver.collection = Mock()
+    saver.collection.replace_one.return_value.acknowledged = False
+    saver.collection.delete_one.return_value.acknowledged = False
+    with pytest.raises(RuntimeError, match="replacement"):
+        saver.replace_book(slot, None)
+    with pytest.raises(RuntimeError, match="deletion"):
+        saver.clear_book_marker(slot["state_key"], "a")

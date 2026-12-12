@@ -4,7 +4,7 @@ from runtime_helpers import signal_execution_state
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import ib_insync as ibi
 import mongomock
@@ -68,7 +68,11 @@ def test_restoration_reads_each_physical_collection_once(
         save_async=False,
     )
     order_read.assert_called_once_with({})
-    state_read.assert_called_once_with({})
+    assert state_read.call_args_list == [
+        call({"state_key": "reset_in_progress"}),
+        call({"state_key": "pending_write_targets"}),
+        call({}),
+    ]
     assert recovered.targets.for_contract(contract()) == target
     assert recovered.positions._for_signal("alpha").filled_quantity == 0
     assert recovered.portfolios.load("allocation") == {"weights": {"ES": 0.5}}
