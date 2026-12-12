@@ -25,8 +25,8 @@ retaining that one broker-position snapshot. The ordered flow is:
 The coordinator does not disable trading and does not retry.  Any recovery
 action returns ``False`` so :meth:`Controller.sync` can start a fresh pass from
 current broker/local state.  A caller can request a reconnect-before-correction
-mode so known-fill housekeeping runs first, but unresolved order or position
-errors only set ``request_restart`` instead of mutating broker/local state.
+mode before cancelling unknown orders or correcting positions. Known execution
+gaps must be resolved first, even when broker and Book quantities match.
 The default position-mismatch failure policy takes precedence over that gate.
 Non-retryable unsafe state raises ``SyncBrokenStateError``.
 """
@@ -44,7 +44,6 @@ import ib_insync as ibi
 
 from haymaker import misc
 from haymaker.book.manual import ManualClose
-from haymaker.book.orders import OrderIdentityError
 from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncAction, BracketSyncError
@@ -80,6 +79,14 @@ class BrokerPositionSnapshot:
     positions: tuple[ibi.Position, ...] = ()
 
 
+@dataclass
+class SyncRequests:
+    """Broker history shared by the passes of one serialized sync cycle."""
+
+    completed: list[ibi.Trade] | None = None
+    executions: bool = False
+
+
 class SyncCoordinator:
     """Run one broker/local sync pass and report the outcome.
 
@@ -93,21 +100,27 @@ class SyncCoordinator:
     """
 
     def __init__(
-        self, controller: Controller, restart_before_correction: bool = False
+        self,
+        controller: Controller,
+        restart_before_correction: bool = False,
+        requests: SyncRequests | None = None,
     ) -> None:
         """Initialize the coordinator for one controller sync run.
 
         Args:
             controller: Controller whose broker and local state should be
                 reconciled.
+            requests: History request budget for this cycle.
             restart_before_correction: When ``True``, unresolved order or
                 position mismatches set ``request_restart`` and end the pass
-                before cancelling unknown orders, pruning local order records,
-                or changing logical positions.  Trade-object refreshes and
-                known completed-fill back-reporting still run first. The
+                before cancelling unknown orders or changing logical positions.
+                Rebinding and known execution recovery still run first. The
                 ``fail`` position-mismatch policy takes precedence.
         """
         self.controller = controller
+        self.requests = requests or SyncRequests()
+        self.refreshed = False
+        self.needs_snapshot = False
         self.request_restart = False
         self._restart_before_correction = restart_before_correction
 
@@ -141,67 +154,58 @@ class SyncCoordinator:
                 for key in close.exit_ids
             )
         }
+        before = book.mutation_number
         position_snapshot = await verify_broker_position_source(
             self.controller.ib,
             self.controller.broker_request_timeout,
         )
-        if position_snapshot.status is not BrokerPositionStatus.MATCH:
-            self.request_restart = (
-                position_snapshot.status is BrokerPositionStatus.REQUEST_UNAVAILABLE
-            )
+        if position_snapshot.status is BrokerPositionStatus.REQUEST_UNAVAILABLE:
+            self.request_restart = True
+            return False
+        if self.controller.sync_interrupted() is not None:
+            return False
+        self.controller.verify_broker_account(position_snapshot.positions)
+        if before != book.mutation_number:
+            self.needs_snapshot = True
+            return False
+        if position_snapshot.status is BrokerPositionStatus.SNAPSHOT_DISAGREEMENT:
             return False
 
-        self.controller.verify_broker_account(position_snapshot.positions)
-
         try:
-            order_sync = OrderSync(self.controller.ib, self.controller.book).run()
+            order_sync = OrderSync(
+                self.controller.ib, book, self.controller._broker_account
+            ).run()
             if order_sync.unresolved:
-                try:
-                    completed = await asyncio.wait_for(
-                        self.controller.ib.reqCompletedOrdersAsync(apiOnly=False),
-                        self.controller.broker_request_timeout,
-                    )
-                except Exception:
-                    log.warning(
-                        "Completed-order history unavailable; "
-                        "terminal status remains unresolved"
-                    )
-                    completed = []
-                    self.request_restart = True
-                order_sync.resolve_completed_trades(completed)
+                self.handle_error_trades(order_sync, position_snapshot.positions)
+                if (
+                    self.requests.completed is None
+                    and not await self._request_completed()
+                ):
+                    return False
+            if self.requests.completed:
+                order_sync.resolve_completed_trades(self.requests.completed)
+                self.requests.completed = []
+            self.recover_commissions()
         except (TypeError, ValueError) as exc:
             raise SyncBrokenStateError(
                 f"Order execution evidence is inconsistent: {exc}"
             ) from exc
-
-        try:
-            if order_sync.done:
-                self.handle_done_trades(order_sync.done)
-            if order_sync.recovered_fills:
-                self.handle_recovered_fills(order_sync.recovered_fills)
-            if order_sync.done or order_sync.recovered_fills:
-                await asyncio.sleep(0)
-            self.recover_commissions()
-        except OrderIdentityError as exc:
-            raise SyncBrokenStateError(str(exc)) from exc
         if reason := book.safety.review_reason:
             raise SyncBrokenStateError(reason)
-        if self.request_restart:
+        if self.controller.sync_interrupted() is not None:
             return False
-        if not self._verify_manual_closes(order_sync, ready):
-            return False
-        if order_sync.unresolved:
-            raise SyncBrokenStateError(
-                "Order terminal status unresolved after execution recovery: "
-                f"{[trade.order.orderId for trade in order_sync.unresolved]}"
-            )
-        if order_sync.terminal_gaps:
+        if order_sync.unresolved or order_sync.terminal_gaps:
             for gap in order_sync.terminal_gaps:
                 log.warning(gap)
-            # Give pending execution callbacks the regular sync retry window.
+            if not self.requests.executions:
+                await self._refresh_executions(position_snapshot.positions)
             return False
-        if order_sync.recovered_terminal_fills:
-            return False  # Compare positions against a fresh broker snapshot.
+        if order_sync.recovered_fills or order_sync.done:
+            self.needs_snapshot = True
+            return False
+        if not self._verify_manual_closes(ready):
+            self.needs_snapshot = True
+            return False
 
         position_sync = PositionSync(
             position_snapshot.positions,
@@ -232,17 +236,9 @@ class SyncCoordinator:
             self.request_restart = True
             return False
 
-        # these are corrective actions that will be taken only if they
-        # persist after a restart
-
-        # order fixes
-        if order_sync.errors:
-            self.handle_error_trades(order_sync.errors)
-            await asyncio.sleep(0)
         if order_sync.unknown:
             self.handle_unknown_trades(order_sync.unknown)
-            return False
-        if order_sync.done or order_sync.errors:
+            self.needs_snapshot = True
             return False
         awaiting = self.controller._unknown_cancellations
         awaiting[:] = [
@@ -261,6 +257,7 @@ class SyncCoordinator:
                     position_errors,
                     position_sync.broker_positions,
                 )
+                self.needs_snapshot = True
             except PositionsOutOfSync as exc:
                 raise SyncBrokenStateError(
                     f"local state does not match broker state: {exc}"
@@ -280,22 +277,51 @@ class SyncCoordinator:
                 self.controller.missing_brackets,
                 self.controller,
             )
-            await action.run()
+            before = book.mutation_number
+            settled = await action.run()
         except BracketSyncError as exc:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
-        return True
+        self.needs_snapshot = not settled or before != book.mutation_number
+        return not self.needs_snapshot and self.controller.sync_interrupted() is None
 
-    def _verify_manual_closes(
-        self, order_sync: OrderSync, ready: set[ManualClose]
-    ) -> bool:
+    async def _request_completed(self) -> bool:
+        """Keep the response for a fresh pass if a callback changed Book."""
+        before = self.controller.book.mutation_number
+        try:
+            self.requests.completed = await asyncio.wait_for(
+                self.controller.ib.reqCompletedOrdersAsync(apiOnly=False),
+                self.controller.broker_request_timeout,
+            )
+        except Exception:
+            if self.controller.sync_interrupted() is not None:
+                return False
+            log.warning("Completed-order history unavailable")
+            self.request_restart = True
+            return False
+        self.needs_snapshot = before != self.controller.book.mutation_number
+        return not self.needs_snapshot and self.controller.sync_interrupted() is None
+
+    async def _refresh_executions(self, positions: tuple[ibi.Position, ...]) -> None:
+        """IB caches historical responses without emitting a live event."""
+        self.requests.executions = True
+        try:
+            fills = await asyncio.wait_for(
+                self.controller.ib.reqExecutionsAsync(),
+                self.controller.broker_request_timeout,
+            )
+        except Exception:
+            log.warning("Execution history unavailable")
+            self.request_restart = True
+            return
+        if self.controller.sync_interrupted() is None:
+            self.controller.verify_broker_account(positions, fills)
+            self.refreshed = True
+
+    def _verify_manual_closes(self, ready: set[ManualClose]) -> bool:
         """Check each close before any mismatch correction or exit remediation."""
         book = self.controller.book
         waiting = False
         for close in book.safety.pending():
-            if any(
-                trade.order.orderId in close.exit_ids for trade in order_sync.unresolved
-            ):
-                raise SyncBrokenStateError("Manual close exit cancellation unconfirmed")
             if close.account != self.controller._broker_account:
                 raise SyncBrokenStateError("Manual close account changed")
             if close.flat:
@@ -310,12 +336,8 @@ class SyncCoordinator:
                 if manual is None:
                     raise SyncBrokenStateError("Missing pending manual order")
                 self.controller.check_manual_status(manual)
-                if manual.trade in order_sync.errors:
-                    raise SyncBrokenStateError("Pending manual order missing at broker")
         if reason := book.safety.review_reason:
             raise SyncBrokenStateError(reason)
-        if book.safety.pending() and order_sync.recovered_fills:
-            return False
         return not waiting and not self.controller._trading_disabled
 
     def handle_unknown_trades(self, trades: list[ibi.Trade]) -> None:
@@ -327,74 +349,57 @@ class SyncCoordinator:
                 self.controller._unknown_cancellations.append(trade)
                 self.controller.cancel(trade)
 
-    def handle_done_trades(self, trades: list[ibi.Trade]) -> None:
-        """Account cached evidence only for orders already known to Book."""
-        for trade in trades:
-            log.debug(
-                f"Back-reporting trade: {trade.contract.symbol} "
-                f"{trade.order.action} {misc.trade_fill_price(trade)} "
-                f"order id: {trade.order.orderId} {trade.order.permId} "
-                f"active?: {trade.isActive()}"
-            )
-            for fill in trade.fills:
-                self.controller.account_cached_execution(trade, fill)
-            self.controller.onOrderStatusEvent(trade)
-
     def recover_commissions(self) -> None:
-        """Recover late per-execution reports for working and terminal records."""
-        by_perm_id = {
-            info.permId: info
-            for info in self.controller.book.orders.query()
-            if info.permId
-        }
-        for fill in self.controller.ib.fills():
-            report = fill.commissionReport
-            if not report.execId:
-                continue
-            info = by_perm_id.get(fill.execution.permId)
-            if info is None:
-                candidate = self.controller.book.orders.by_id(fill.execution.orderId)
-                if (
-                    candidate is not None
-                    and candidate.trade.order.clientId == fill.execution.clientId
-                    and (
-                        not fill.execution.permId
-                        or candidate.permId in {0, fill.execution.permId}
-                    )
-                ):
-                    info = candidate
-            if info is None:
-                continue
-            self.controller.onCommissionReport(info.trade, fill, report)
-        # A rebind may have supplied terminal status after the last fee.
+        """Check reporting after OrderSync merged resident executions and fees."""
         for info in self.controller.book.orders.query():
             self.controller.check_commission_completion(info)
 
-    def handle_recovered_fills(
-        self, executions: list[tuple[ibi.Trade, ibi.Fill]]
+    def handle_error_trades(
+        self, orders: OrderSync, positions: tuple[ibi.Position, ...]
     ) -> None:
-        """Back-report unseen executions for known still-working broker orders."""
-
-        for trade, fill in executions:
-            log.debug(
-                "Back-reporting fill execId=%s orderId=%s for active trade",
-                fill.execution.execId,
-                trade.order.orderId,
+        """Record absence without changing the last verified broker status."""
+        book = self.controller.book
+        broker = {p.contract.conId: p.position for p in positions}
+        exits: dict[int, list[int]] = {}
+        for key in sorted(orders.open_ids):
+            survivor = book.orders.by_id(key)
+            if survivor and survivor.role in {
+                StandardOrderRole.STOP_LOSS,
+                StandardOrderRole.TAKE_PROFIT,
+            }:
+                exits.setdefault(survivor.trade.contract.conId, []).append(key)
+        logical = book.positions.by_contract()
+        for trade in orders.unresolved:
+            info = book.orders.match_trade(trade)
+            if info is None:
+                raise SyncBrokenStateError(
+                    "Missing resident order during reconciliation"
+                )
+            contract = trade.contract
+            observation = dict(
+                signal_key=info.signal_key,
+                position_id=info.position_id,
+                execution_model_name=info.execution_model_name,
+                role=info.role,
+                orderId=info.orderId,
+                permId=info.permId,
+                contract=misc.tree(contract),
+                side=trade.order.action,
+                requested_quantity=trade.order.totalQuantity,
+                surviving_exit_ids=exits.get(contract.conId, []),
+                book_quantity=logical.get(contract, 0.0) if contract.conId else None,
+                broker_quantity=broker.get(contract.conId, 0.0),
+                reason="Absent from open orders without verified terminal status",
             )
-            self.controller.account_cached_execution(trade, fill)
-
-    def handle_error_trades(self, trades: list[ibi.Trade]) -> None:
-        """
-        Local trades unknown to broker. Local state is corrected, but
-        record of trades is kept for further investigation.
-        """
-        for trade in trades:
-            order_id = trade.order.orderId
-            self.controller.book.prune_order(order_id)
-            log.warning(
-                "Pruned stale local order %s; order was absent at broker.",
-                order_id,
-            )
+            previous = info.discrepancy
+            if previous is None or any(
+                previous.get(k) != v for k, v in observation.items()
+            ):
+                info.discrepancy = dict(
+                    observation, observed_at=datetime.now(timezone.utc)
+                )
+                book.save_order(info)
+                log.warning("Order terminal status unresolved: %s", observation)
 
     def _defer_active_position_errors(
         self,
@@ -473,50 +478,33 @@ class SyncCoordinator:
 
         if self.controller.position_mismatch_policy != "correct":
             raise PositionsOutOfSync("Automatic position correction is disabled")
-        log.error("Will attempt to fix position records")
-        for contract, diff in errors.items():
+        # Check the whole comparison before applying any inferred correction.
+        corrections = {}
+        for contract in errors:
             states = self.controller.book.positions.signal_positions_for_contract(
                 contract
             )
-            corrected_at = datetime.now(timezone.utc)
-            log.debug(
-                "Signals for contract %s: %s",
-                contract.localSymbol,
-                [state.signal_key for state in states],
-            )
-            if len(states) == 1:
-                state = states[0]
-                self.controller.book.correct_signal_position(
-                    state.signal_key, state.filled_quantity - diff, corrected_at
-                )
-                log.error(
-                    "Corrected position records for signal %s by %s",
-                    state.signal_key,
-                    -diff,
-                )
-
-            elif states and broker_positions.get(contract, 0.0) == 0:
-                for state in states:
-                    self.controller.book.correct_signal_position(
-                        state.signal_key, 0.0, corrected_at
-                    )
-                log.error(
-                    "Position records zeroed for %s to reflect broker flat.",
-                    [state.signal_key for state in states],
-                )
-            elif states:
+            if len(states) != 1:
                 raise PositionsOutOfSync(
-                    f"Ambiguous signal attribution for conId={contract.conId}; "
-                    "missing orders do not establish signal exposure"
+                    f"Ambiguous signal attribution for conId={contract.conId}"
                 )
+            state = states[0]
+            quantity = broker_positions.get(contract, 0.0)
+            if quantity and (
+                abs(quantity) < abs(state.filled_quantity)
+                or quantity * state.filled_quantity < 0
+            ):
+                raise PositionsOutOfSync(
+                    "Partial reduction or reversal requires review"
+                )
+            corrections[state.signal_key] = quantity
 
-            else:
-                # too risky to make assumptions about strategy (what about sl?)
-                log.critical(
-                    f"Cannot fix position records for {contract.localSymbol}, "
-                    f"{states=}."
-                )
-                raise PositionsOutOfSync
+        corrected_at = datetime.now(timezone.utc)
+        for signal_key, quantity in corrections.items():
+            self.controller.book.correct_signal_position(
+                signal_key, quantity, corrected_at
+            )
+            log.error("Corrected position for signal %s to %s", signal_key, quantity)
 
 
 async def verify_broker_position_source(
@@ -557,16 +545,16 @@ async def verify_broker_position_source(
         raise SyncBrokenStateError(
             f"Expected one account/subaccount, received {sorted(accounts)}"
         )
-    cached_quantities = {
-        (position.account, position.contract.conId): position.position
-        for position in cached_positions
-        if position.position
-    }
-    requested_quantities = {
-        (position.account, position.contract.conId): position.position
-        for position in requested_positions
-        if position.position
-    }
+
+    def quantities(positions: tuple[ibi.Position, ...]) -> dict[tuple[str, int], float]:
+        totals: dict[tuple[str, int], float] = {}
+        for position in positions:
+            key = position.account, position.contract.conId
+            totals[key] = totals.get(key, 0.0) + position.position
+        return {key: value for key, value in totals.items() if value}
+
+    cached_quantities = quantities(cached_positions)
+    requested_quantities = quantities(requested_positions)
     if cached_quantities != requested_quantities:
         log.debug(
             "Broker position sources disagree: positions=%s req_positions=%s",

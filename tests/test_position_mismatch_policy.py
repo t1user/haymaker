@@ -51,6 +51,7 @@ async def test_fail_preserves_accounting_and_blocks_recovery(
             role=StandardOrderRole.TARGET_ADJUSTMENT,
             execution_model_name="serial",
         )
+        opening.orderStatus.status = ibi.OrderStatus.Filled
         controller.book.apply_fill(opening, fill(opening, quantity=2))
         controller.book.update_target(
             ContractTarget(
@@ -346,3 +347,30 @@ async def test_sync_cycles_serialize_broker_position_requests(controller, monkey
     assert calls == 1
     release.set()
     assert await asyncio.gather(first, second) == [SyncOutcome.OK, SyncOutcome.OK]
+
+
+@pytest.mark.parametrize("quantities,broker", [([3], 2), ([-3], -1), ([2, -1], 0)])
+async def test_correct_refuses_partial_or_ambiguous_reduction(
+    controller, monkeypatch, quantities, broker
+):
+    controller.position_mismatch_policy = "correct"
+    controller._restart_before_correction = False
+    held = contract()
+    for index, quantity in enumerate(quantities):
+        controller.book._update_signal_state(
+            signal_execution_state(
+                signal_key=str(index),
+                execution_model_name="brackets",
+                contract=held,
+                filled_quantity=quantity,
+                target_quantity=quantity,
+            )
+        )
+    positions = [ibi.Position("test", held, broker, 100)]
+    set_broker_state(controller, monkeypatch, positions=tuple(positions))
+    monkeypatch.setattr(
+        controller.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
+    )
+    before = controller.book.mutation_number
+    assert await controller.sync() is SyncOutcome.FAILED
+    assert controller.book.mutation_number == before

@@ -254,6 +254,8 @@ class OrderInfo:
         params: Diagnostic inputs captured at submission.
         fills: Normalized execution evidence already observed.
         pending_commissions: Fee callbacks waiting for independent execution evidence.
+        required_quantity: Largest verified quantity due in normalized executions.
+        discrepancy: Latest unresolved broker absence and its position context.
         report_ready_at: First complete report instant with the local UTC offset.
         trade_log: Observed IB log entries, retained across Trade replacement.
     """
@@ -268,6 +270,8 @@ class OrderInfo:
     fills: Sequence[FillRecord] = field(default_factory=tuple)
     pending_commissions: dict[str, FillRecord] = field(default_factory=dict)
     review_reason: str | None = None
+    required_quantity: float = 0.0
+    discrepancy: dict[str, Any] | None = None
     report_ready_at: datetime | None = None
     report_offered: bool = field(default=False, init=False, repr=False)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
@@ -291,6 +295,10 @@ class OrderInfo:
         self.clientId = order.clientId
         self.permId = order.permId
         self.orderRef = order.orderRef
+        self.required_quantity = max(
+            finite_number(self.required_quantity, "required_quantity"),
+            self.observed_quantity(self.trade),
+        )
         self.role = non_empty_string(self.role, "role")
         aware_datetime(self.submitted_at, "submitted_at")
         self.execution_model_name = non_empty_string(
@@ -307,6 +315,27 @@ class OrderInfo:
         self._applied_fill_keys.update(
             record.deduplication_key for record in self.fills
         )
+
+    @staticmethod
+    def observed_quantity(trade: ibi.Trade) -> float:
+        """Return the minimum execution quantity implied by a broker status."""
+        filled = finite_number(trade.orderStatus.filled, "filled")
+        if trade.orderStatus.status == ibi.OrderStatus.Filled:
+            return max(
+                filled, finite_number(trade.order.totalQuantity, "totalQuantity")
+            )
+        return filled
+
+    def execution_gap(self) -> bool:
+        """Check normalized executions against all verified quantity observations."""
+        if not self.fills:
+            return self.required_quantity > 0
+        trade = self.report_trade()
+        quantity, _ = execution_totals(trade)
+        if isinstance(trade.contract, ibi.Bag) and commission_fills(trade) is None:
+            # Explicit legs must balance even when IB also supplied the BAG.
+            return True
+        return quantity < self.required_quantity
 
     def report_trade(self) -> ibi.Trade:
         """Pair observed status and diagnostics with normalized executions only."""
@@ -539,6 +568,8 @@ class OrderInfo:
             "trade_log": tree(self.trade_log),
             "role": self.role,
             "review_reason": self.review_reason,
+            "required_quantity": self.required_quantity,
+            "discrepancy": self.discrepancy,
             "submitted_at": self.submitted_at,
             "execution_model_name": self.execution_model_name,
             "signal_key": self.signal_key,
@@ -581,6 +612,8 @@ class OrderInfo:
             ),
             role=str(data["role"]),
             review_reason=data["review_reason"],
+            required_quantity=data["required_quantity"],
+            discrepancy=data["discrepancy"],
             submitted_at=decode_tree(data["submitted_at"]),
             execution_model_name=str(data["execution_model_name"]),
             signal_key=data.get("signal_key"),
@@ -643,12 +676,16 @@ class OrderStore:
                 "Cannot replace an existing order record; rebind its Trade"
             )
         info._accept_identity(info.trade.order)
+        info.required_quantity = max(
+            info.required_quantity, info.observed_quantity(info.trade)
+        )
         info._persistence_priority = info.priority
         if (
             info.report_ready_at is None
             and info.trade.isDone()
             and info.fills
             and not info.pending_commissions
+            and not info.execution_gap()
         ):
             if commission_reports(info.report_trade()) is not None:
                 info.report_ready_at = utc_now().astimezone()

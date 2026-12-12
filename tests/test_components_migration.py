@@ -106,6 +106,8 @@ def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
     assert converted["permId"] == 99
     assert converted["orderRef"] == reference
     assert converted["pending_commissions"] == []
+    assert converted["required_quantity"] == trade.order.totalQuantity
+    assert converted["discrepancy"] is None
     assert converted["report_ready_at"] is None
     assert converted["signal_key"] == "alpha"
     assert converted["position_id"] == "position"

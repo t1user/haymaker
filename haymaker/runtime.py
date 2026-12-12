@@ -343,6 +343,10 @@ class LiveRuntime:
         self.context.request_restart = request_restart
         self.context.controller.set_sync_abort_event(connection_unavailable)
 
+    def connection_recovered(self) -> None:
+        """Reconcile a continuing workload after the supervisor verifies recovery."""
+        self.context.controller.request_reconciliation()
+
     async def start(self) -> None:
         """Start controller and strategy jobs after connectivity is verified."""
 

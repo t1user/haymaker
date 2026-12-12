@@ -344,7 +344,12 @@ class ConnectionSupervisor:
     def mark_connection_available(self) -> None:
         """Allow workload sync after the supervisor has a usable connection."""
 
+        recovered = self.connection_unavailable.is_set() and self.has_workload
         self.connection_unavailable.clear()
+        if recovered:
+            notify = getattr(self.workload, "connection_recovered", None)
+            if notify is not None:
+                notify()
 
     def mark_connection_unavailable(self) -> None:
         """Abort workload sync while the supervisor cannot trust the connection."""

@@ -147,9 +147,10 @@ class BracketSyncAction(ABC):
         self.controller = controller
         self.bracket_sync = BracketSync(controller)
 
-    async def run(self) -> None:
-        """Execute the selected policy after construction."""
+    async def run(self) -> bool:
+        """Return False if remediation needs a fresh broker comparison."""
         self.sync()
+        return True
 
     @abstractmethod
     def sync(self) -> None:
@@ -212,8 +213,8 @@ class WarnBracketSyncAction(BracketSyncAction):
 class RemoveBracketSyncAction(BracketSyncAction):
     """Close missing-bracket signals and cancel obsolete brackets."""
 
-    async def run(self) -> None:
-        """Confirm incompatible exit cancellations before submitting a close."""
+    async def run(self) -> bool:
+        """Reconcile again after incompatible exits finish before closing."""
         cancelled: list[ibi.Trade] = []
         for issue in self.bracket_sync.missing_brackets:
             state = issue.state
@@ -254,10 +255,11 @@ class RemoveBracketSyncAction(BracketSyncAction):
                 raise BracketSyncError(
                     "Protective exit cancellation unconfirmed"
                 ) from exc
-            # A protective exit may have filled while cancellation was pending.
-            await asyncio.sleep(0)
-            self.bracket_sync = BracketSync(self.controller)
+            # A fill can race cancellation, including a partial fill before
+            # cancellation of the remainder. Recheck exposure before closing.
+            return False
         self.sync()
+        return True
 
     def sync(self) -> None:
         self.report()

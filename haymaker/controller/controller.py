@@ -34,7 +34,7 @@ from haymaker.trader import Trader
 from .future_roller import FutureRoller
 from .reset import EmergencyReset, Reset
 from .sync_brackets import MissingBracketsPolicy
-from .sync_coordinator import SyncBrokenStateError, SyncCoordinator
+from .sync_coordinator import SyncBrokenStateError, SyncCoordinator, SyncRequests
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ class Controller(Atom):
     zero: bool = False
     nuke: bool = False
     log_order_events: bool = False
-    sync_frequency: int = 0
+    sync_frequency: int = 900
     health_check_frequency: int = 0
     execution_verification_delay: int = 0
     execution_verification_max_retries: int = 5
@@ -102,6 +102,8 @@ class Controller(Atom):
     _unknown_cancellations: list[ibi.Trade] = field(
         default_factory=list, init=False, repr=False
     )
+    _extra_sync: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _roll_after_sync: bool = field(default=False, init=False)
     _sync_timer: ev.Timer | None = field(default=None, repr=False)
     _health_check_timer: ev.Timer | None = field(default=None, repr=False)
     _order_loggers: OrderLoggers | None = field(default=None, repr=False)
@@ -304,9 +306,12 @@ class Controller(Atom):
         """Defer roll discovery until reconciliation completes again."""
         self._broker_ready = False
 
-    def verify_broker_account(self, positions: tuple[ibi.Position, ...]) -> None:
+    def verify_broker_account(
+        self, positions: tuple[ibi.Position, ...], fills: list[ibi.Fill] | None = None
+    ) -> None:
         """Enforce the process's single account across reconnects and order history."""
         accounts = set(self.ib.managedAccounts())
+        accounts.update(fill.execution.acctNumber for fill in fills or ())
         accounts.update(close.account for close in self.book.safety.pending())
         accounts.update(position.account for position in positions)
         accounts.update(trade.order.account for trade in self.ib.openTrades())
@@ -407,17 +412,29 @@ class Controller(Atom):
     def roll_futures(self, *args: object) -> None:
         """Run one scheduled futures-roll discovery pass."""
 
-        self.future_roller.roll()
+        if self.broker_ready:
+            self.request_position_sync()
 
     def request_position_sync(self) -> None:
-        """Schedule reconciliation after roll discovery sees unsettled positions."""
-        asyncio.get_running_loop().create_task(
-            self._sync_before_roll(), name="roll-position-sync"
-        )
+        """Require reconciliation before scheduled roll discovery."""
+        self._roll_after_sync = True
+        self.request_reconciliation()
 
-    async def _sync_before_roll(self) -> None:
-        if await self.sync() is SyncOutcome.OK:
-            self.future_roller.roll()
+    def request_reconciliation(self) -> None:
+        """Coalesce checks after a successful broker probe or suspected execution gap."""
+        if self._extra_sync is None or self._extra_sync.done():
+            self._extra_sync = asyncio.create_task(
+                self._run_extra_sync(), name="controller-extra-sync"
+            )
+
+    async def _run_extra_sync(self) -> None:
+        try:
+            if await self.sync() is SyncOutcome.OK and self._roll_after_sync:
+                self.future_roller.roll()
+        except Exception as exc:
+            self.disable_trading(f"Reconciliation failed: {exc}")
+        finally:
+            self._roll_after_sync = False
 
     def schedule_future_roll(self) -> None:
         """Install the single app-lifetime daily UTC roll callback."""
@@ -457,12 +474,17 @@ class Controller(Atom):
                 return SyncOutcome.ABORTED
             abort_task.cancel()
             await asyncio.gather(abort_task, return_exceptions=True)
-            return await sync_task
+            outcome = await sync_task
         finally:
             for task in (sync_task, abort_task):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(sync_task, abort_task, return_exceptions=True)
+        if outcome is SyncOutcome.OK:
+            interrupted = self.sync_interrupted()
+            if interrupted is not None:
+                return interrupted
+        return outcome
 
     async def _sync(self) -> SyncOutcome:
         # One broker position request and one safety decision at a time. A
@@ -472,18 +494,38 @@ class Controller(Atom):
                 return SyncOutcome.FAILED
             return await self._sync_attempts()
 
+    def sync_interrupted(self) -> SyncOutcome | None:
+        """Return the reason a pass cannot use its broker snapshot."""
+        if self._trading_disabled:
+            return SyncOutcome.FAILED
+        if self._sync_abort_event is not None and self._sync_abort_event.is_set():
+            return SyncOutcome.ABORTED
+        if not self.ib.isConnected():
+            return SyncOutcome.FAILED
+        return None
+
     async def _sync_attempts(self) -> SyncOutcome:
         """Retry transient broker state and latch terminal reconciliation faults."""
         self._broker_ready = False
-        if not self.ib.isConnected():
-            return SyncOutcome.FAILED
-        for attempt in range(1, self.sync_max_attempts + 1):
-            log.debug("Sync attempt %s/%s", attempt, self.sync_max_attempts)
-            coordinator = SyncCoordinator(self, self._restart_before_correction)
+        requests = SyncRequests()
+        remaining = self.sync_max_attempts
+        snapshot_reserved = True
+        attempt = 0
+        while remaining > 0:
+            attempt += 1
+            log.debug("Sync attempt %s/%s", attempt, attempt + remaining - 1)
+            interrupted = self.sync_interrupted()
+            if interrupted is not None:
+                return interrupted
+            remaining -= 1
+            coordinator = SyncCoordinator(
+                self, self._restart_before_correction, requests
+            )
             try:
                 complete = await coordinator.run()
-                if self._trading_disabled:
-                    return SyncOutcome.FAILED
+                interrupted = self.sync_interrupted()
+                if interrupted is not None:
+                    return interrupted
                 if complete:
                     self._restart_before_correction = False
                     self._broker_ready = True
@@ -491,14 +533,16 @@ class Controller(Atom):
             except (SyncBrokenStateError, OrderIdentityError) as exc:
                 self.disable_trading(str(exc))
                 return SyncOutcome.FAILED
-            if self._sync_abort_event is not None and self._sync_abort_event.is_set():
-                return SyncOutcome.ABORTED
             if coordinator.request_restart:
                 return self._request_sync_restart()
-            if attempt < self.sync_max_attempts:
+            # Each reserve is consumed at most once, even on a last-pass gap.
+            if coordinator.refreshed:
+                remaining = max(remaining, 1)
+            elif not remaining and coordinator.needs_snapshot and snapshot_reserved:
+                snapshot_reserved = False
+                remaining = 1
+            if remaining:
                 await asyncio.sleep(self.sync_resync_delay)
-        if self._sync_abort_event is not None and self._sync_abort_event.is_set():
-            return SyncOutcome.ABORTED
         self.disable_trading("sync did not converge")
         return SyncOutcome.FAILED
 
@@ -549,6 +593,14 @@ class Controller(Atom):
             self.book.safety.for_contract(contract)
             or (signal_key and self.book.safety.for_signal(signal_key))
         ):
+            return None
+        if role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT} and any(
+            info.discrepancy is not None and info.position_id == position_id
+            for info in self.book.orders.query(signal_key=signal_key, contract=contract)
+        ):
+            log.warning(
+                "Protection replacement blocked by unresolved order for %s", signal_key
+            )
             return None
         if role == StandardOrderRole.OPEN and self._new_position_lock:
             log.debug("New-position lock suppressed trade for %s", signal_key)
@@ -728,6 +780,8 @@ class Controller(Atom):
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
             self.check_commission_completion(info)
+            if self.broker_ready and info.execution_gap():
+                self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
                 if trade.orderStatus.status == ibi.OrderStatus.Filled:
                     # IB can deliver terminal status before the execution callback.
@@ -899,7 +953,11 @@ class Controller(Atom):
         )
         if terminal and info.report_ready_at is None:
             trade = info.report_trade()
-            if not info.pending_commissions and commission_fills(trade):
+            if (
+                not info.pending_commissions
+                and not info.execution_gap()
+                and commission_fills(trade)
+            ):
                 if commission_reports(trade) is not None:
                     # Converted history has no original report time.
                     return
@@ -916,7 +974,12 @@ class Controller(Atom):
             timer.cancel()
         self._missing_fees.pop(key, None)
         blotter = self.book.blotter
-        if not terminal or blotter is None or info.report_offered:
+        if (
+            not terminal
+            or blotter is None
+            or info.report_offered
+            or info.execution_gap()
+        ):
             return
         info.report_offered = True
         try:

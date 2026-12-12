@@ -82,6 +82,14 @@ class PositionBroker(ibi.IB):
         """Return execution history available to offline-fill reconciliation."""
         return [fill for trade in self.submitted for fill in trade.fills]
 
+    async def reqCompletedOrdersAsync(self, apiOnly: bool) -> list[ibi.Trade]:
+        """Expose terminal evidence separately from session Trades."""
+        return [trade for trade in self.submitted if trade.isDone()]
+
+    async def reqExecutionsAsync(self, execFilter=None) -> list[ibi.Fill]:
+        """Default to the executions already cached by the fake broker."""
+        return self.fills()
+
     async def reqPositionsAsync(self) -> list[ibi.Position]:
         """Provide the authoritative broker snapshot without a network request."""
         return self.positions()

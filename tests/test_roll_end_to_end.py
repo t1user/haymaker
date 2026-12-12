@@ -61,6 +61,7 @@ async def test_daily_roll_defers_unavailable_state_without_persisting_block(
         controller._sync_lock.release()
     assert await controller.sync() is SyncOutcome.OK
     controller.roll_futures()
+    await controller._extra_sync
     assert isinstance(broker.submitted[-1].contract, ibi.Bag)
 
 

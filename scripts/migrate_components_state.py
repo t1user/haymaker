@@ -194,6 +194,8 @@ def convert_order(
         "fills": fills,
         "pending_commissions": [],
         "review_reason": None,
+        "required_quantity": OrderInfo.observed_quantity(trade),
+        "discrepancy": None,
         "report_ready_at": None,
         "applied_fill_keys": [fill["deduplication_key"] for fill in fills],
         "active": bool(document.get("active", trade.isActive())),

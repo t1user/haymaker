@@ -260,7 +260,7 @@ async def test_snapshot_compares_concrete_identity_and_rejects_multiple_accounts
         await verify_broker_position_source(controller.ib, 1)
 
 
-async def test_multisource_correction_fails_explicitly_after_pruning(
+async def test_multisource_correction_blocked_by_missing_close(
     controller, trade, monkeypatch, caplog
 ):
     """Real retry orchestration cannot infer ownership from a vanished close."""
@@ -284,11 +284,11 @@ async def test_multisource_correction_fails_explicitly_after_pruning(
     controller._restart_before_correction = False
     controller.sync_resync_delay = 0
     assert await controller.sync() is SyncOutcome.FAILED
-    assert requested.await_count == 2
-    assert info.trade.isDone()
+    assert requested.await_count == controller.sync_max_attempts
+    assert info.active and info.discrepancy
     assert controller.book.positions._for_signal("alpha").filled_quantity == 3
     assert controller.book.positions._for_signal("beta").filled_quantity == 2
-    assert "Ambiguous signal attribution" in caplog.text
+    assert "Order terminal status unresolved" in caplog.text
 
 
 class FakeTrader:
@@ -369,6 +369,11 @@ def set_broker_state(
 ) -> None:
     """Set direct broker-query results for focused reconciliation tests."""
 
+    monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
+    monkeypatch.setattr(
+        controller.ib, "reqCompletedOrdersAsync", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(controller.ib, "reqExecutionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(controller.ib, "positions", lambda: list(positions))
     monkeypatch.setattr(controller.ib, "openTrades", lambda: list(open_trades))
     monkeypatch.setattr(controller.ib, "trades", lambda: list(trades))
@@ -1426,6 +1431,8 @@ async def test_reset_requires_full_liquidation_fill(
             [ibi.Position("test", contract(), 2, 100)],
             [],
         ]
+    # This sleep mock would also advance the process timer without yielding.
+    controller.sync_frequency = 0
     monkeypatch.setattr("haymaker.controller.reset.asyncio.sleep", AsyncMock())
 
     await assert_reset_fails(controller)
@@ -2450,7 +2457,7 @@ async def test_sync_back_reports_offline_partial_fill_for_open_order(
         AsyncMock(return_value=[broker_position]),
     )
 
-    assert await SyncCoordinator(controller).run()
+    assert not await SyncCoordinator(controller).run()
     assert info.trade is broker_trade
     assert len(info.fills) == 1
     assert controller.book.positions.filled_quantity(target_contract) == broker_quantity
@@ -2580,7 +2587,7 @@ async def test_sync_coordinator_back_reports_done_trade_before_restart_gate(
 
 
 @pytest.mark.asyncio
-async def test_sync_coordinator_prunes_unmatched_local_order_and_retries(
+async def test_sync_preserves_unmatched_local_order_and_retries(
     controller, trade, monkeypatch, caplog
 ):
     old_trade = deepcopy(trade)
@@ -2605,10 +2612,10 @@ async def test_sync_coordinator_prunes_unmatched_local_order_and_retries(
 
     assert not result
     assert controller.book.orders.by_id(info.orderId) is info
-    assert not info.active
-    assert caplog.messages == [
-        f"Pruned stale local order {info.orderId}; order was absent at broker."
-    ]
+    assert info.active and info.discrepancy["orderId"] == info.orderId
+    assert "Order terminal status unresolved" in caplog.text
+    controller.ib.reqCompletedOrdersAsync.assert_awaited_once_with(apiOnly=False)
+    controller.ib.reqExecutionsAsync.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

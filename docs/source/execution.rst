@@ -967,11 +967,25 @@ A **terminal order** has a recorded IB order status of ``Filled``,
 fills, and commission reports can still be pending when an order becomes
 terminal.
 
-When a known terminal order has missing execution evidence, reconciliation
-checks the saved Trade and the existing IB caches before verifying positions.
-A terminal execution quantity that remains unexplained after the normal sync
-retries prevents trading from resuming. A missing commission is handled by the
-separate commission timeout and reporting path.
+Book retains the largest filled quantity reported for each known order.
+A ``Filled`` status requires the entire order size. A later cancellation or a
+lower reported quantity cannot erase that requirement. Only executions supply
+quantity and price. Explicit BAG legs must agree with the leg ratios.
+
+Reconciliation checks saved Trades, session Trades and cached executions.
+For an order missing from the open list without a terminal status, Controller
+also requests completed orders. If any execution or terminal evidence is still
+missing, Controller requests execution history once for all gaps in that sync
+cycle. An empty response cannot establish cancellation. Unresolved gaps block
+trading even when opposite fills would leave the broker net unchanged.
+Missing fees alone follow the commission timeout and reporting rules.
+
+A missing stop keeps its last broker status. Inspect ``discrepancy`` on the
+order for the observation time, owner, broker IDs, contract, side, requested
+size, surviving exit IDs and Book and broker quantities. Controller cannot
+infer a fill, replace the stop or correct the position while the discrepancy
+remains unresolved. Check actual executions and any earlier position repair
+before resuming.
 
 Reconnect with the same TWS username and API client ID. Book keeps the first
 nonzero ``orderId`` and accepts a nonzero ``permId`` when IB assigns it.
@@ -1097,7 +1111,12 @@ recover broker state. Known executions, including offline partial fills, are
 accounted before comparison. Decisions are deferred for Contracts with active
 OPEN, CLOSE, TARGET_ADJUSTMENT, or attributed roll orders. A pending roll plan
 alone does not excuse a mismatch. Standing protective orders do not defer it.
-Complete sync cycles are serialized, including retries and broker requests.
+Startup, reconnect, periodic checks and scheduled roll discovery use the same
+serialized reconciliation. The periodic interval defaults to 900 seconds.
+Controller combines extra checks after connectivity recovery or a suspected
+gap. Callbacks continue during broker requests. If Book changes during a
+request, Controller retries with a fresh position snapshot. Recovered fills
+also require a fresh comparison.
 Broker request unavailability requests supervisor recovery even on the last
 local attempt. A disappeared partially filled order requires terminal broker
 history: partial execution evidence is accounted, but cannot prove cancellation
@@ -1121,8 +1140,9 @@ periodic synchronization:
   This does not cancel broker orders or liquidate holdings. Existing orders can
   still fill, and broker callbacks continue accounting while connected.
 * ``correct``: opt into the existing signal execution correction rules. A sole
-  holding signal absorbs the difference; broker-flat can flatten several
-  signals. Correction aligns targets to the resulting quantities and clears
+  holding signal can absorb an increase or flatten when the broker is flat.
+  Partial reductions, reversals and ambiguous ownership require review.
+  Correction aligns targets to the resulting quantities and clears
   position recovery inputs when flat. It must be followed by a clean fresh
   pass; ambiguous or unrecoverable state still fails. This is not a general
   repair mechanism for contract execution or corporate actions.

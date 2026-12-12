@@ -1068,3 +1068,33 @@ def test_request_restart_returns_true_when_state_supervisor_accepts_request() ->
 
     assert supervisor.request_restart("manual restart") is True
     assert supervisor._restart_requested.is_set()
+
+
+async def test_recovery_notifies_continuing_workload_after_probe():
+    notifications = []
+
+    class Workload(FakeWorkload):
+        def connection_recovered(self) -> None:
+            notifications.append(supervisor.connection_unavailable.is_set())
+
+    broker = FakeIB()
+    workload = Workload()
+    supervisor = make_supervisor(broker, workload, auto_recovery_grace_period=60)
+    task = asyncio.create_task(supervisor.run())
+    try:
+        assert await wait_for_condition(
+            lambda: current_state(supervisor) is ConnectedState
+        )
+        broker.errorEvent.emit(-1, 1100, "Connectivity lost", ibi.Contract())
+        assert await wait_for_condition(
+            lambda: current_state(supervisor) is ConnectionLostState
+        )
+        assert not notifications
+        broker.errorEvent.emit(-1, 1102, "Connectivity restored", ibi.Contract())
+        assert await wait_for_condition(
+            lambda: current_state(supervisor) is ConnectedState
+        )
+        assert notifications == [False]
+        assert workload.starts == 1
+    finally:
+        await stop_and_wait(supervisor, task)

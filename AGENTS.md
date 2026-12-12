@@ -245,7 +245,14 @@ and distinguish pre-existing failures from regressions.
   Enforce one account/subaccount; compare snapshots by account and conId.
   Unknown active orders fail sync unless cancellation is explicitly configured.
   Callback accounting is always active; do not reintroduce a callback hold.
-  Roll discovery requires reconciled connection state; a cache mismatch defers
+  Share history requests across retries. Check completed orders for missing
+  terminal status and refresh executions once per cycle for all known gaps.
+  Rebuild from the IB cache and compare fresh positions after recovery or a
+  concurrent Book mutation. Keep the highest verified required quantity on
+  OrderInfo. Missing orders retain broker status and discrepancy evidence.
+  Never infer cancellation from absence or correct through a gap, partial
+  reduction, reversal or ambiguous ownership. Scheduled roll discovery runs
+  after the same serialized sync. A cache mismatch defers
   discovery to reconciliation rather than persisting a blocked roll.
 - `controller.position_mismatch_policy` is `fail` by default, with `correct`
   opting into inferred signal execution corrections. Enforce failure before order

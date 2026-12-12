@@ -127,6 +127,11 @@ class Book:
         if save_async:
             self._writer.enable_async()
 
+    @property
+    def mutation_number(self) -> int:
+        """Identify the last accepted Book mutation, including queued writes."""
+        return self._writer.sequence
+
     def prepare_live_writes(self) -> None:
         """Require queued writes and prevent cold-start bypass of interrupted work."""
         if not self._restored:
@@ -225,11 +230,28 @@ class Book:
         return info
 
     @_operation
-    def rebind_trade(self, trade: ibi.Trade) -> ibi.Trade | None:
+    def rebind_trade(
+        self, trade: ibi.Trade, *, during_sync: bool = False
+    ) -> ibi.Trade | None:
         """Bind a known live Trade, preserving the identity of its accounted fills.
 
         Return an unmatched Trade unchanged; return None after a known rebind.
         """
+        if during_sync:
+            current = self.orders.match_trade(trade)
+            if current is not None and current._unchanged_trade(current.trade):
+                previous = current.trade
+                if previous is trade:
+                    return None
+                if (
+                    vars(previous.order) == vars(trade.order)
+                    and previous.orderStatus == trade.orderStatus
+                    and previous.contract == trade.contract
+                    and previous.log == trade.log
+                    and previous.fills == trade.fills
+                ):
+                    self.orders._rebind(current, trade)
+                    return None
         info = self._bind_trade(trade)
         if info is None:
             return trade
@@ -278,6 +300,8 @@ class Book:
         """Accept a signal setpoint without changing the held position inputs."""
         current = self.positions._for_signal(target.signal_key)
         if current is not None:
+            if current.target == target:
+                return target
             if (
                 current.target_created_at is not None
                 and target.target_created_at is not None
@@ -590,6 +614,8 @@ class Book:
         if not isinstance(trade.contract, ibi.Bag):
             fill_direction(record)
         if previous is None:
+            if info.discrepancy:
+                self._verify_terminal_replay(info, [record])
             self._check_manual_fills(info, trade, [record])
         if record is previous and info._unchanged_trade(trade):
             return False
@@ -674,6 +700,15 @@ class Book:
             if info.signal_key is not None
             else None
         )
+        if (
+            info.discrepancy
+            and state is not None
+            and state.fill_recovery_cutoff is not None
+            and state.fill_recovery_cutoff >= info.submitted_at
+        ):
+            raise ValueError(
+                f"Reconcile the correction before recovering order {info.orderId}"
+            )
         cutoffs = self.targets.cutoffs
         for evidence in additions:
             executed_at = evidence.execution.time or evidence.time

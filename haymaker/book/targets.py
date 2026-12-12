@@ -155,7 +155,9 @@ class TargetStore:
 
     def _put(self, target: ContractTarget) -> ContractTarget:
         current = self.for_contract(target.contract)
-        if current is not None and target.target_created_at < current.target_created_at:
+        if current is not None and (
+            target == current or target.target_created_at < current.target_created_at
+        ):
             return current
         state = ContractExecutionState(
             target=target,

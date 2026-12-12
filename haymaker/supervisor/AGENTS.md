@@ -68,14 +68,12 @@ requests are checked before state work and again after the race wakes.
   For a completed task, collect its result without a redundant stop callback.
   After `stop()`, cancel and await any remaining workload task. Unexpected
   workload/stop failures escape after terminal cleanup.
-- Live cleanup marks connection unavailable, sets Controller hold through
-  `LiveRuntime.stop()`, cancels workload work, then disconnects. Reconnection
-  must probe successfully before starting work.
-- Startup sync validates broker position freshness and scans orders while
-  held, then releases hold before back-reporting completed fills and performing
-  position/bracket checks. Preserve that boundary.
-- Hold suppresses order-status persistence/logging and commission saves, but
-  not `onExecDetailsEvent`; duplicate executions must remain idempotent.
+- After a successful recovery probe clears the event for a continuing
+  workload, invoke its optional `connection_recovered()` hook. LiveRuntime
+  requests a coalesced Controller sync. New workloads already run startup sync.
+- Live cleanup suspends broker work through `LiveRuntime.stop()`, cancels
+  workload work, then disconnects. Broker accounting callbacks remain active
+  throughout recovery. See the [Book and Controller rules](../../AGENTS.md).
 - Guard intentional socket closure with `_intentional_disconnect` so its
   `disconnectedEvent` does not request another restart.
 - Attach supervisor event handlers once in `__post_init__`, not per reconnect.
