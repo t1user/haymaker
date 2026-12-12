@@ -669,7 +669,11 @@ class BracketExecutionModel(ExecutionModel):
             return
         state = self.book.positions.for_signal(self.signal_key)
         accepted = self.book.targets.for_signal(self.signal_key)
-        if state is None or accepted is None:
+        if (
+            state is None
+            or accepted is None
+            or accepted.execution_model_name != self.name
+        ):
             return
         active_adjustments = tuple(
             info

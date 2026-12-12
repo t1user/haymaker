@@ -717,8 +717,8 @@ async def test_exec_details_applies_fill_once(controller_runtime):
     )
     execution = fill(trade)
 
-    await controller.onExecDetailsEvent(trade, execution)
-    await controller.onExecDetailsEvent(trade, execution)
+    controller.onExecDetailsEvent(trade, execution)
+    controller.onExecDetailsEvent(trade, execution)
 
     assert runtime.book.positions._for_signal("alpha").filled_quantity == 1
     assert len(runtime.book.orders.by_id(trade.order.orderId).fills) == 1
@@ -751,7 +751,7 @@ async def test_offline_zero_order_id_fill_rebinds_by_perm_id(controller_runtime)
         ),
     )
 
-    await controller.onExecDetailsEvent(rebound, fill(rebound))
+    controller.onExecDetailsEvent(rebound, fill(rebound))
 
     assert rebound.order.orderId == original.order.orderId
     assert runtime.book.positions._for_signal("alpha").filled_quantity == 1
@@ -774,7 +774,7 @@ async def test_unmatched_zero_order_id_fill_is_not_persisted(
     execution = fill(trade, exec_id="zero-order-fill")
 
     with caplog.at_level(logging.ERROR):
-        await controller.onExecDetailsEvent(trade, execution)
+        controller.onExecDetailsEvent(trade, execution)
 
     assert runtime.book.orders.by_id(0) is None
     assert runtime.book.orders.by_perm_id(999001) is None
@@ -808,7 +808,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
         ),
     )
 
-    await controller.onExecDetailsEvent(trade, fill(trade))
+    controller.onExecDetailsEvent(trade, fill(trade))
 
     info = runtime.book.orders.by_id(-1)
     assert info.orderRef == reference
@@ -821,14 +821,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
 async def test_commission_report_uses_book_owned_blotter(controller_runtime):
     runtime, controller, _ = controller_runtime
 
-    class Blotter:
-        def __init__(self):
-            self.calls = []
-
-        def log_commission(self, *args, **kwargs):
-            self.calls.append((args, kwargs))
-
-    blotter = Blotter()
+    blotter = Mock()
     runtime.book.blotter = blotter
     trade = controller.trade(
         contract(),
@@ -840,14 +833,16 @@ async def test_commission_report_uses_book_owned_blotter(controller_runtime):
     )
     report = ibi.CommissionReport(execId="exec-1", commission=1)
     execution = fill(trade)
-    await controller.onExecDetailsEvent(trade, execution)
+    controller.onExecDetailsEvent(trade, execution)
     trade.orderStatus.status = ibi.OrderStatus.Filled
 
-    await controller.onCommissionReport(trade, execution, report)
+    controller.onCommissionReport(trade, execution, report)
 
-    assert blotter.calls[0][1]["signal_key"] == "alpha"
-    assert blotter.calls[0][1]["position_id"] == "position"
-    assert blotter.calls[0][1]["role"] == StandardOrderRole.OPEN
+    blotter.log_trade.assert_called_once()
+    info = blotter.log_trade.call_args.args[0]
+    assert info.signal_key == "alpha"
+    assert info.position_id == "position"
+    assert info.role == StandardOrderRole.OPEN
 
 
 @pytest.mark.asyncio
@@ -866,10 +861,10 @@ async def test_commission_report_persists_without_blotter(controller_runtime):
         position_id="position",
     )
     execution = fill(trade)
-    await controller.onExecDetailsEvent(trade, execution)
+    controller.onExecDetailsEvent(trade, execution)
     report = ibi.CommissionReport(execId="exec-1", commission=1.25)
 
-    await controller.onCommissionReport(trade, execution, report)
+    controller.onCommissionReport(trade, execution, report)
 
     info = runtime.book.orders.by_id(trade.order.orderId)
     assert info.fills[0].commission_report == report
@@ -888,7 +883,7 @@ async def test_commission_report_skips_unknown_zero_order_id(
     execution = fill(trade)
 
     with caplog.at_level(logging.DEBUG):
-        await controller.onCommissionReport(trade, execution, report)
+        controller.onCommissionReport(trade, execution, report)
 
     assert runtime.book.orders.by_id(0) is None
     assert runtime.book.blotter is None
@@ -2460,7 +2455,7 @@ async def test_sync_back_reports_offline_partial_fill_for_open_order(
     broker_trade.orderStatus.status = ibi.OrderStatus.Filled
     broker_trade.orderStatus.filled = 3
     broker_trade.orderStatus.remaining = 0
-    await controller.onExecDetailsEvent(broker_trade, live_fill)
+    controller.onExecDetailsEvent(broker_trade, live_fill)
     assert len(info.fills) == 2
     assert controller.book.positions.filled_quantity(target_contract) == (
         0 if role == StandardOrderRole.CLOSE else 3
@@ -2496,7 +2491,7 @@ async def test_sync_rejects_conflicting_fill_history(controller, monkeypatch):
         signal_key="alpha",
         position_id="position",
     )
-    await controller.onExecDetailsEvent(
+    controller.onExecDetailsEvent(
         saved_trade,
         fill(saved_trade, exec_id="offline-1", quantity=1),
     )
@@ -2543,6 +2538,7 @@ async def test_sync_coordinator_back_reports_done_trade_before_restart_gate(
         )
     )
     done_trade = deepcopy(trade)
+    done_trade.fills[0].execution.acctNumber = "DU123"
     done_trade.order.orderId = 0
     done_trade.orderStatus.orderId = 0
     broker_position = ibi.Position(
@@ -2849,7 +2845,7 @@ async def test_callbacks_rebind_accounting_before_recovery(
         execution_model_name="serial",
     )
     execution = fill(opening)
-    await controller.onExecDetailsEvent(opening, execution)
+    controller.onExecDetailsEvent(opening, execution)
     previous_id = opening.order.orderId
     rebound = ibi.Trade(
         contract=opening.contract,
@@ -2862,9 +2858,9 @@ async def test_callbacks_rebind_accounting_before_recovery(
     if event == "status":
         controller.onOrderStatusEvent(rebound)
     elif event == "fill":
-        await controller.onExecDetailsEvent(rebound, execution)
+        controller.onExecDetailsEvent(rebound, execution)
     else:
-        await controller.onCommissionReport(rebound, execution, report)
+        controller.onCommissionReport(rebound, execution, report)
     assert runtime.book.orders.by_id(previous_id).trade is rebound
     for _ in range(2):
         recovered = Book(

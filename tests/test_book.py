@@ -3,13 +3,11 @@ from haymaker.book.targets import ContractExecutionState
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any
 from unittest.mock import Mock
 
 import ib_insync as ibi
 import pytest
 
-from haymaker.blotter import Blotter
 from haymaker.enums import ExecutionMode
 from haymaker.book import (
     Book,
@@ -20,7 +18,6 @@ from haymaker.book import (
     RollState,
     ContractTarget,
 )
-from haymaker.saver import AbstractBaseSaver
 
 
 def contract(con_id: int = 1) -> ibi.Future:
@@ -862,69 +859,6 @@ def test_position_state_rejects_boolean_blocked_direction():
             execution_model_name="brackets",
             blocked_direction=True,
         )
-
-
-def test_blotter_lookup_groups_source_and_position_position(book):
-    class Blotter:
-        def records(self):
-            return (
-                {"signal_key": "alpha", "position_id": "one", "realizedPNL": 2},
-                {"signal_key": "alpha", "position_id": "two", "realizedPNL": 3},
-                {"signal_key": "beta", "position_id": "one", "realizedPNL": 5},
-            )
-
-    book.blotter = Blotter()
-
-    rows = book.blotter_records("alpha", position_id="one")
-
-    assert len(rows) == 1
-    assert rows[0]["realizedPNL"] == 2
-
-
-def test_blotter_lookup_merges_queued_and_persisted_rows(book):
-    class Saver(AbstractBaseSaver):
-        def __init__(self):
-            self.rows = [
-                {
-                    "order_id": 1,
-                    "perm_id": 101,
-                    "signal_key": "alpha",
-                    "position_id": "one",
-                    "realizedPNL": 1,
-                },
-                {
-                    "order_id": 2,
-                    "perm_id": 102,
-                    "signal_key": "alpha",
-                    "position_id": "one",
-                    "realizedPNL": 4,
-                },
-            ]
-
-        def save(self, data: Any, /, *args: Any) -> None:
-            self.rows.append(data)
-
-        def read(self, key=None, /, *args: Any) -> Any:
-            return list(self.rows)
-
-    saver = Saver()
-    blotter = Blotter(saver=saver)
-    blotter.save = saver.save
-    blotter.save_report(
-        {
-            "order_id": 1,
-            "perm_id": 101,
-            "signal_key": "alpha",
-            "position_id": "one",
-            "realizedPNL": 2,
-        }
-    )
-    book.blotter = blotter
-
-    rows = book.blotter_records("alpha", position_id="one")
-
-    assert len(rows) == 2
-    assert {row["realizedPNL"] for row in rows} == {2, 4}
 
 
 def test_clear_state_persists_flat_tombstones_before_restart(

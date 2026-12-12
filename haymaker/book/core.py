@@ -12,16 +12,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from functools import wraps
-from math import isfinite
 from types import MappingProxyType
-from typing import Any, Literal, Concatenate, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Concatenate, ParamSpec, TypeVar
 
 import ib_insync as ibi
 
 from ..misc import valid_trade_fill
 from ..validators import finite_number
 from ..enums import ExecutionMode
-from ..blotter import Blotter
 from ..saver import AbstractBaseSaver, MongoSaver
 from .orders import OrderInfo, FillRecord, OrderStore, _execution_key, fill_direction
 from .positions import (
@@ -41,6 +39,9 @@ from .persistence import (
     utc_now,
     PersistenceWriter,
 )
+
+if TYPE_CHECKING:
+    from ..blotter import Blotter
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -460,22 +461,33 @@ class Book:
 
         if not valid_trade_fill(trade, fill):
             return False
-        info = self._bind_trade(trade)
+        info = self.orders.match_trade(trade)
         if info is None:
             raise KeyError(
                 f"No order record for orderId={trade.order.orderId} "
                 f"permId={trade.order.permId}"
             )
-        record = FillRecord.from_fill(trade, fill)
+        key = _execution_key(trade, fill)
+        previous = next(
+            (item for item in info.fills if item.deduplication_key == key), None
+        )
+        record = info._normalized_fill(trade, fill, previous)
         if not isinstance(trade.contract, ibi.Bag):
             fill_direction(record)
+        if record is previous and info._unchanged_trade(trade):
+            return False
+        self._bind_trade(trade)
+        if previous is not None and record is not previous:
+            info.fills = tuple(
+                record if item is previous else item for item in info.fills
+            )
         received = (
             self.orders.received_fill_keys(info.signal_key)
             if info.signal_key and self.positions._for_signal(info.signal_key) is None
             else frozenset()
         )
         new = info.add_fill(record)
-        # Persist the live Trade even on a replay: its ID/status may have changed.
+        # A replay can still carry a new status, fee, log or broker identity.
         # Evidence must precede the signal checkpoint and net contract position.
         self.save_order(info)
         # A signal first seen after an explicit clear starts beyond previously
@@ -508,26 +520,10 @@ class Book:
             if not valid_trade_fill(info.trade, fill):
                 continue
             key = _execution_key(info.trade, fill)
-            record = records.get(key)
-            if record is None:
-                record = replace(
-                    FillRecord.from_fill(info.trade, fill), commission_report=None
-                )
-                records[key] = record
+            previous = records.get(key)
+            records[key] = info._normalized_fill(info.trade, fill, previous)
+            if previous is None:
                 new_keys.append(key)
-            elif not record._same_execution(fill):
-                raise ValueError(
-                    f"Conflicting execution {key!r} for order {info.orderId}"
-                )
-            report = fill.commissionReport
-            if (
-                record.commission_report is None
-                and report.execId
-                and report.execId == fill.execution.execId
-                and isfinite(report.commission)
-                and isfinite(report.realizedPNL)
-            ):
-                records[key] = replace(record, commission_report=replace(report))
 
         if tuple(records.values()) == info.fills:
             return False
@@ -603,57 +599,46 @@ class Book:
         fill: ibi.Fill,
         report: ibi.CommissionReport,
     ) -> bool:
-        """Persist the live Trade and attach a late report to matching Fill evidence.
+        """Save a verified fee, even if its execution has yet to be accounted.
 
         Returns:
-            ``True`` when matching fill evidence was updated, otherwise
-            ``False`` when the order or execution is unknown.
+            Whether the resident order gained new evidence.
         """
-
+        info = self.orders.match_trade(trade)
+        if info is None or not valid_trade_fill(trade, fill):
+            return False
         if not isinstance(report, ibi.CommissionReport):
             raise TypeError("report must be an ib_insync.CommissionReport")
-        if not valid_trade_fill(trade, fill):
-            return False
         if not report.execId or report.execId != fill.execution.execId:
             raise ValueError("Commission report does not identify its execution")
         finite_number(report.commission, "commission")
         finite_number(report.realizedPNL, "realizedPNL")
-        info = self._bind_trade(trade)
-        if info is None:
-            return False
-        key = _execution_key(trade, fill)
-        records = list(info.fills)
-        for index, record in enumerate(records):
-            if record.deduplication_key == key:
-                records[index] = replace(
-                    record,
-                    commission_report=replace(report),
-                )
-                info.fills = tuple(records)
-                # Historical reports need to update Trade diagnostics too;
-                # the callback's Fill can be a different broker-history object.
-                for trade_fill in trade.fills:
-                    if _execution_key(trade, trade_fill) == key:
-                        ibi.util.dataclassUpdate(trade_fill.commissionReport, report)
-                self.save_order(info)
-                return True
-        # Complete Trade diagnostics still matter when no normalized fill matches.
-        self.save_order(info)
-        return False
-
-    def blotter_records(
-        self, signal_key: str, position_id: str | None = None
-    ) -> tuple[Mapping[str, Any], ...]:
-        """Query available blotter rows by signal and optional position."""
-
-        if self.blotter is None:
-            return ()
-        return tuple(
-            row
-            for row in self.blotter.records()
-            if row.get("signal_key") == signal_key
-            and (position_id is None or row.get("position_id") == position_id)
+        key = report.execId
+        previous = next(
+            (item for item in info.fills if item.deduplication_key == key), None
         )
+        record = info._normalized_fill(trade, fill, previous)
+        saved = previous or info.pending_commissions.get(key)
+        if (
+            saved is not None
+            and saved.commission_report == report
+            and info._unchanged_trade(trade)
+        ):
+            return False
+        # A fee callback alone must never recover quantity from Trade diagnostics.
+        self.orders._rebind(info, trade)
+        updated = replace(record, commission_report=replace(report))
+        if previous is None:
+            info.pending_commissions[key] = updated
+        else:
+            info.fills = tuple(
+                updated if item is previous else item for item in info.fills
+            )
+        for item in trade.fills:
+            if item.execution.execId == key and valid_trade_fill(trade, item):
+                ibi.util.dataclassUpdate(item.commissionReport, report)
+        self.save_order(info)
+        return True
 
     def verify_for_rejections(self, execution_model_name: str) -> bool:
         """Return whether a model is below the configured process rejection limit."""

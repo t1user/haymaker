@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING
 import ib_insync as ibi
 
 from haymaker import misc
+from haymaker.book.orders import OrderIdentityError
 from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncAction, BracketSyncError
@@ -163,7 +164,10 @@ class SyncCoordinator:
             self.handle_recovered_fills(order_sync.recovered_fills)
         if order_sync.done or order_sync.recovered_fills:
             await asyncio.sleep(0)
-        await self.recover_commissions()
+        try:
+            self.recover_commissions()
+        except OrderIdentityError as exc:
+            raise SyncBrokenStateError(str(exc)) from exc
         pending_manual_exits = False
         for info in self.controller.book.orders.query(role=StandardOrderRole.MANUAL):
             pending_manual_exits |= self.controller.cancel_manual_close_protection(info)
@@ -277,7 +281,7 @@ class SyncCoordinator:
             for fill in trade.fills:
                 self.controller.ib.execDetailsEvent.emit(trade, fill)
 
-    async def recover_commissions(self) -> None:
+    def recover_commissions(self) -> None:
         """Recover late per-execution reports for working and terminal records."""
         by_perm_id = {
             info.permId: info
@@ -302,18 +306,8 @@ class SyncCoordinator:
                     info = candidate
             if info is None:
                 continue
-            record = next(
-                (
-                    record
-                    for record in info.fills
-                    if record.execution.execId == report.execId
-                ),
-                None,
-            )
-            if record is not None and record.commission_report != report:
-                await self.controller.onCommissionReport(info.trade, fill, report)
-        # A report may already be durable although the terminal status arrived
-        # later, or the process stopped before optional reporting was queued.
+            self.controller.onCommissionReport(info.trade, fill, report)
+        # A rebind may have supplied terminal status after the last fee.
         for info in self.controller.book.orders.query():
             self.controller.check_commission_completion(info)
 

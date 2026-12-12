@@ -19,8 +19,11 @@ import ib_insync as ibi
 from haymaker import misc
 from haymaker.base import Atom
 from haymaker.book import OrderInfo
-from haymaker.book.orders import OrderIdentityError
-from haymaker.blotter import commission_reports
+from haymaker.book.orders import (
+    OrderIdentityError,
+    commission_fills,
+    commission_reports,
+)
 from haymaker.validators import finite_number
 from haymaker.enums import ExecutionMode
 from haymaker.components.messages import PositionTarget, StandardOrderRole
@@ -122,6 +125,9 @@ class Controller(Atom):
     _commission_waits: dict[int, asyncio.TimerHandle | None] = field(
         default_factory=dict, init=False, repr=False
     )
+    _missing_fees: dict[int, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
     future_roller: FutureRoller = field(init=False, repr=False)
 
     @classmethod
@@ -192,7 +198,10 @@ class Controller(Atom):
         )
 
     def _log_event_error(self, event: ibi.Event, exception: Exception) -> None:
-        if isinstance(exception, OrderIdentityError):
+        if (
+            isinstance(exception, OrderIdentityError)
+            or event is self.ib.execDetailsEvent
+        ):
             self.disable_trading(str(exception))
         super()._log_event_error(event, exception)
 
@@ -664,7 +673,11 @@ class Controller(Atom):
 
         await asyncio.sleep(0)
         if not trade.order.orderId:
-            self.onOrderStatusEvent(trade)
+            try:
+                self.onOrderStatusEvent(trade)
+            except Exception as exc:
+                # Eventkit only routes exceptions raised before a listener yields.
+                self._log_event_error(self.ib.newOrderEvent, exc)
             return
         if trade.order.orderId < 0:
             return
@@ -697,22 +710,12 @@ class Controller(Atom):
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
-        self.book.rebind_trade(trade)
+        self.onOrderStatusEvent(trade)
 
     def register_position(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Apply one execution idempotently to Book projections."""
 
-        if isinstance(trade.contract, ibi.Bag):
-            log.debug("Combo fill retained as order evidence without projection.")
-            self.book.apply_fill(trade, fill)
-            return
-        try:
-            changed = self.book.apply_fill(trade, fill)
-        except OrderIdentityError:
-            raise  # The event error handler disables new broker work.
-        except (KeyError, ValueError):
-            log.exception("Cannot apply fill for orderId=%s", trade.order.orderId)
-            return
+        changed = self.book.apply_fill(trade, fill)
         if not changed:
             log.debug(
                 "Ignored duplicate fill execId=%s orderId=%s",
@@ -720,22 +723,43 @@ class Controller(Atom):
                 trade.order.orderId,
             )
 
-    async def onExecDetailsEvent(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
+    def _verify_execution_account(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
+        accounts = {
+            self._broker_account,
+            trade.order.account,
+            fill.execution.acctNumber,
+        }
+        if len(accounts - {None, ""}) > 1:
+            raise OrderIdentityError(
+                f"Conflicting account for execution {fill.execution.execId}"
+            )
+
+    def onExecDetailsEvent(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Match, persist, and account one broker execution callback."""
 
+        resident = self.book.orders.match_trade(trade)
         if not misc.valid_trade_fill(trade, fill):
             return
+        self._verify_execution_account(trade, fill)
         info = (
-            self.book.orders.match_trade(trade)
+            resident
             or self.assign_manual_trade(trade)
             or self.assign_unknown_trade(trade)
         )
         if info is not None:
             self.register_position(trade, fill)
-            self.cancel_manual_close_protection(info)
             self.check_commission_completion(info)
+            if info.role == StandardOrderRole.MANUAL:
+                asyncio.get_running_loop().call_soon(self._finish_manual_close, info)
 
-    async def onCommissionReport(
+    def _finish_manual_close(self, info: OrderInfo) -> None:
+        try:
+            if self.book.orders.by_id(info.orderId) is info:
+                self.cancel_manual_close_protection(info)
+        except Exception as exc:
+            self.disable_trading(f"Manual close protection cancellation failed: {exc}")
+
+    def onCommissionReport(
         self,
         trade: ibi.Trade,
         fill: ibi.Fill,
@@ -743,19 +767,10 @@ class Controller(Atom):
     ) -> None:
         """Persist final commission evidence and optionally write a blotter row."""
 
-        await asyncio.sleep(0)
         info = self.book.orders.match_trade(trade)
-        if info is None:
-            log.error(
-                "Commission report for unknown orderId=%s clientId=%s permId=%s execId=%s",
-                trade.order.orderId,
-                trade.order.clientId,
-                trade.order.permId,
-                report.execId,
-            )
+        if info is None or not misc.valid_trade_fill(trade, fill):
             return
-        if not misc.valid_trade_fill(trade, fill):
-            return
+        self._verify_execution_account(trade, fill)
         try:
             finite_number(report.commission, "commission")
             finite_number(report.realizedPNL, "realizedPNL")
@@ -770,13 +785,7 @@ class Controller(Atom):
                 report,
             )
             return
-        if not self.book.update_commission(trade, fill, report):
-            log.error(
-                "Commission report has no normalized fill evidence: "
-                "execId=%s orderId=%s",
-                fill.execution.execId,
-                trade.order.orderId,
-            )
+        self.book.update_commission(trade, fill, report)
         self.check_commission_completion(info)
 
     def check_commission_completion(self, info: OrderInfo) -> None:
@@ -785,23 +794,22 @@ class Controller(Atom):
         Wait without blocking accounting. A timeout reports missing evidence once;
         later callbacks and reconciliation can still complete the report.
         """
-        if not info.trade.isDone():
-            return
-        if (
-            not info.fills
-            and not info.trade.orderStatus.filled
-            and (info.trade.orderStatus.status != ibi.OrderStatus.Filled)
-        ):
-            return
-        trade = info.execution_trade()
-        expected = (
-            info.trade.order.totalQuantity
-            if info.trade.orderStatus.status == ibi.OrderStatus.Filled
-            else info.trade.orderStatus.filled
-        )
-        complete = commission_reports(trade, expected_quantity=expected) is not None
         key = id(info)
-        if not complete:
+        terminal = info.trade.isDone() and bool(
+            info.fills
+            or info.pending_commissions
+            or info.trade.orderStatus.filled
+            or info.trade.orderStatus.status == ibi.OrderStatus.Filled
+        )
+        if terminal and info.report_ready_at is None:
+            trade = info.report_trade()
+            if not info.pending_commissions and commission_fills(trade):
+                if commission_reports(trade) is not None:
+                    # Converted history has no original report time.
+                    return
+                self._missing_fees.setdefault(key, asyncio.get_running_loop().time())
+            else:
+                self._missing_fees.pop(key, None)
             if key not in self._commission_waits:
                 self._commission_waits[key] = asyncio.get_running_loop().call_later(
                     self.commission_timeout, self._commission_timeout, info
@@ -810,21 +818,23 @@ class Controller(Atom):
         timer = self._commission_waits.pop(key, None)
         if timer is not None:
             timer.cancel()
+        self._missing_fees.pop(key, None)
         blotter = self.book.blotter
-        if blotter is None:
+        if not terminal or blotter is None or info.report_offered:
             return
-        kwargs = {
-            "signal_key": info.signal_key,
-            "position_id": info.position_id,
-            "role": info.role,
-            "execution_model_name": info.execution_model_name,
-            "params": ibi.util.tree(dict(info.params)),
-        }
+        info.report_offered = True
         try:
-            last = trade.fills[-1]
-            blotter.log_commission(trade, last, last.commissionReport, **kwargs)
+            blotter.log_trade(info)
         except Exception:
             log.exception("Blotter write failed for orderId=%s", info.orderId)
+
+    def outstanding_commissions(self) -> tuple[int, float]:
+        """Return the number of fee-only waits and the oldest age in seconds."""
+        if not self._missing_fees:
+            return 0, 0.0
+        return len(self._missing_fees), asyncio.get_running_loop().time() - min(
+            self._missing_fees.values()
+        )
 
     def _commission_timeout(self, info: OrderInfo) -> None:
         self._commission_waits[id(info)] = None

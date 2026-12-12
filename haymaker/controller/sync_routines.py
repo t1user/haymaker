@@ -10,7 +10,7 @@ from typing import Self
 import ib_insync as ibi
 
 from haymaker.book import Book, FillRecord
-from haymaker.blotter import execution_totals
+from haymaker.book.orders import execution_totals
 from haymaker.components.messages import StandardOrderRole
 
 log = logging.getLogger(__name__)

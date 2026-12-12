@@ -186,11 +186,19 @@ and distinguish pre-existing failures from regressions.
   live and on recovery; reconciliation requires confirmed cancellation. Stay flat
   until a new target. Partial fills retain the target,
   and ambiguous manual fills must not be assigned to an arbitrary signal.
-- Recheck terminal trade reporting on status, fills, commissions and reconciliation.
+- Account synchronously on execution, status, modification and commission events.
+  Eventkit schedules awaitable listeners separately and cannot catch their later
+  exceptions through the event error handler. Keep broker work outside accounting.
+  Validate resident identity and execution economics before rebinding. Disable
+  trading on conflicts. Ignore absent orders' fees. Keep early reports in
+  OrderInfo.pending_commissions until the execution arrives. A fee never moves
+  quantity. Recheck completeness on every callback, rebind and reconciliation.
   Wait for actual commissions with `controller.commission_timeout` (30 seconds);
   timeout logs incomplete evidence once without blocking accounting or trading.
   Late reports remain accepted. Explicit BAG legs supply commissions instead of the
-  aggregate BAG record. Suppress blotter duplicates by permanent order identity.
+  aggregate BAG record. Store the first report-ready instant and local offset
+  even with reporting disabled. Offer one detached row per resident order.
+  Never read blotter history or require a blotter acknowledgement.
 - SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState keeps its ContractTarget and reset cutoff together.
 - Physical collections are `orders`, `state`, `blotter`. State identities:
   `signal_execution:{signal_key}`, `contract_position:{conId}`, `contract_execution:{conId}`, `roll:{series_key}`,

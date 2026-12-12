@@ -391,9 +391,11 @@ def test_large_reset_marker_blocks_incomplete_startup(
 
 
 async def test_two_fills_have_distinct_snapshots_and_ordered_confirmations(
-    order_saver, state_saver, monkeypatch
+    atom_runtime_factory, order_saver, state_saver, monkeypatch
 ):
     book = Book(order_saver=order_saver, state_saver=state_saver)
+    runtime = atom_runtime_factory(book_=book)
+    runtime.bind_controller(Controller(trader=runtime.trader))
     opening = trade()
     save = order_saver.save
     started, release = [Event(), Event()], [Event(), Event()]
@@ -408,10 +410,11 @@ async def test_two_fills_have_distinct_snapshots_and_ordered_confirmations(
     monkeypatch.setattr(order_saver, "save", stall)
     try:
         book.save_order(order_info(opening))
-        book.apply_fill(opening, fill(opening))
+        runtime.ib.execDetailsEvent.emit(opening, fill(opening))
+        assert book.positions.filled_quantity(opening.contract) == 1
         assert await wait_for_condition(started[0].is_set)
         opening.orderStatus.filled = 2
-        book.apply_fill(opening, fill(opening, exec_id="second"))
+        runtime.ib.execDetailsEvent.emit(opening, fill(opening, exec_id="second"))
         assert book.positions.filled_quantity(opening.contract) == 2
         assert not book.order_write_confirmed(1)
         release[0].set()

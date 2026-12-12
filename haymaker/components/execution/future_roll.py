@@ -273,10 +273,16 @@ class FutureRollExecutor(ABC):
     def onRollFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Advance after IB reports a complete roll Fill."""
 
+        self._defer(self._finish_roll_fill, trade, series_key)
+
+    def _finish_roll_fill(self, trade: ibi.Trade, series_key: str) -> None:
         if not self._fully_filled(trade):
             return
         state = self.book.rolls.for_series(series_key)
         if state is None or state.stage is not FutureRollStage.ROLL_ORDER_ACTIVE:
+            return
+        info = self._roll_info(state)
+        if info is None or info.trade is not trade:
             return
         filled = self.book.update_roll(
             replace(
@@ -286,7 +292,7 @@ class FutureRollExecutor(ABC):
                 updated_at=datetime.now(timezone.utc),
             )
         )
-        self._defer(self._after_roll_fill, filled, trade)
+        self._after_roll_fill(filled, trade)
 
     def _defer(self, callback: Callable[..., object], *args: object) -> None:
         """Run state advancement after current broker callbacks settle."""
@@ -297,10 +303,13 @@ class FutureRollExecutor(ABC):
             callback(*args)
             return
 
-        def enqueue_after_broker_callbacks() -> None:
-            loop.call_soon(callback, *args)
+        def advance() -> None:
+            try:
+                callback(*args)
+            except Exception as exc:
+                self.controller.disable_trading(f"Deferred futures roll failed: {exc}")
 
-        loop.call_soon(enqueue_after_broker_callbacks)
+        loop.call_soon(advance)
 
     def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Block automatic repair when a roll terminates before full Fill."""
@@ -499,20 +508,11 @@ class ContractFutureRollExecutor(FutureRollExecutor):
 
     def onAdjustmentFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Continue a waiting roll after accounting for the adjustment."""
-        self._defer_resume(series_key)
+        self._defer(self._resume_series, series_key)
 
     def onAdjustmentCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Continue a waiting roll after endpoint cancellation."""
-        self._defer_resume(series_key)
-
-    def _defer_resume(self, series_key: str) -> None:
-        """Let asynchronous accounting settle; support synchronous drivers too."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._resume_series(series_key)
-        else:
-            loop.call_soon(self._resume_series, series_key)
+        self._defer(self._resume_series, series_key)
 
     def _resume_series(self, series_key: str) -> None:
         state = self.book.rolls.for_series(series_key)
@@ -941,7 +941,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
         state = self.book.rolls.for_series(series_key)
         if state is not None:
-            self._continue_cancellation(state)
+            self._defer(self._continue_cancellation, state)
 
     def _continue_cancellation(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
@@ -1065,7 +1065,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
         state = self.book.rolls.for_series(series_key)
         if state is not None:
-            self._continue_stop_installation(state)
+            self._defer(self._continue_stop_installation, state)
 
     def _continue_stop_installation(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)

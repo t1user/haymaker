@@ -249,12 +249,12 @@ async def test_known_fills_still_account_after_failure(controller, monkeypatch):
     )
     controller.disable_trading("position mismatch")
     execution = fill(working)
-    await controller.onExecDetailsEvent(working, execution)
-    await controller.onExecDetailsEvent(working, execution)
+    controller.onExecDetailsEvent(working, execution)
+    controller.onExecDetailsEvent(working, execution)
     report = ibi.CommissionReport(
         execId=execution.execution.execId, commission=1, currency="USD"
     )
-    await controller.onCommissionReport(working, execution, report)
+    controller.onCommissionReport(working, execution, report)
     assert controller.book.positions.filled_quantity(contract()) == 1
     assert controller.book.orders.by_id(77).fills[0].commission_report.commission == 1
 

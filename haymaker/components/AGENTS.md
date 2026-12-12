@@ -110,7 +110,9 @@ a shared Portfolio or make execution models own contract allocation policy.
 
 - Stateful models validate before saving/submitting, retain the newest target
   for their identity, and derive work from Book rather than replaying intent.
-  Rebind callbacks to current live Trades during recovery.
+  Rebind callbacks to current live Trades during recovery. Defer broker work
+  until Controller finishes synchronous accounting. Recheck current ownership,
+  targets and roll state before acting. Handle deferred failures explicitly.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct

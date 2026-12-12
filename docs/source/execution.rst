@@ -1006,9 +1006,17 @@ waits only for OPEN, CLOSE, and TARGET_ADJUSTMENT work; protective stops and
 take-profits remain active without delaying the check. A superseded target is
 not checked or compared with the broker.
 
-Status, execution and commission callbacks remain active during startup,
-reconnect and workload shutdown. Book deduplicates execution accounting;
-Controller has no callback ``hold`` mode. Reconciliation also recovers late
+Controller processes status, modification, execution and commission callbacks
+synchronously during startup, reconciliation, trading and workload shutdown.
+Each fill updates Book and queues its writes before the next callback runs.
+Broker work such as cancelling protection runs afterward. A conflicting
+execution price, quantity, side or contract under the same execution ID
+disables trading.
+
+Controller ignores fees for absent orders. Book saves a verified early fee
+in ``OrderInfo.pending_commissions`` by execution ID. Only the execution
+updates quantity. Book then moves the fee to the normalized fill, including
+after a restart. Reconciliation also recovers late
 commission reports for known working and terminal orders. Blotter output waits
 for the order to be :ref:`terminal <terminal-order>` and for every actual
 execution's commission report. With explicit BAG legs, their reports supply
@@ -1021,8 +1029,20 @@ logs incomplete evidence once and leaves the report incomplete; it does not stop
 trading or substitute zero commissions. Late reports can still finish the trade.
 Malformed commission callbacks are logged as errors without replacing valid
 commission evidence. Status changes and reconciliation recheck completion even
-when commissions were already saved. Blotter duplicate suppression uses permanent
-order identity, including rows already present in its configured backend.
+when commissions were already saved. ``controller.outstanding_commissions()``
+returns the number of orders waiting only for fees and the oldest wait in
+seconds since this process observed it.
+
+Book records ``report_ready_at`` as an ISO timestamp with the local UTC offset
+when the terminal order first has complete execution and fee evidence. This
+instant supplies both ``sys_time`` in UTC and ``local_time`` in local wall time.
+The last execution supplies ``last_fill_time``. Disabling the blotter leaves
+these accounting records intact.
+
+Controller offers a detached row once per resident order. Live reporting
+never reads past rows. A cold start skips orders already marked ready.
+A crash can lose a queued row or duplicate one if the report reached storage
+before the order write. Use Book evidence for recovery.
 
 Scheduled and custom futures-roll checks defer while disconnected, during
 reconciliation, or before successful reconciliation of the current workload.

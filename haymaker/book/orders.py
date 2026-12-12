@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
-from ..saver import AbstractBaseSaver
-from .metadata import decode_metadata, encode_metadata
-from .persistence import PersistenceWriter
-
 from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal
 
 import ib_insync as ibi
 
-from ..misc import action_to_signal, decode_tree, tree, valid_trade_fill
+from ..saver import AbstractBaseSaver
+from .metadata import decode_metadata, encode_metadata
+from .persistence import PersistenceWriter, utc_now
+from ..misc import (
+    action_to_signal,
+    decode_tree,
+    tree,
+    valid_trade_fill,
+    trade_fill_price,
+)
 from ..validators import (
     aware_datetime,
     finite_number,
@@ -23,6 +30,93 @@ from ..validators import (
     readonly_mapping,
     qualified_contract,
 )
+
+
+def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
+    """Calculate report quantity/price from executions, including leg-only BAGs."""
+    if not isinstance(trade.contract, ibi.Bag):
+        return trade.filled(), trade_fill_price(trade)
+    legs = trade.contract.comboLegs
+    if (
+        not legs
+        or any(
+            not math.isfinite(leg.ratio)
+            or leg.ratio <= 0
+            or int(leg.ratio) != leg.ratio
+            for leg in legs
+        )
+        or len({leg.conId for leg in legs}) != len(legs)
+    ):
+        return 0.0, 0.0
+    aggregate = [fill for fill in trade.fills if fill.contract.secType == "BAG"]
+    if aggregate:
+        clean = replace(trade, fills=aggregate)
+        return clean.filled(), trade_fill_price(clean)
+    quantities = []
+    price = 0.0
+    for leg in trade.contract.comboLegs:
+        fills = [fill for fill in trade.fills if fill.contract.conId == leg.conId]
+        quantity = sum(fill.execution.shares for fill in fills)
+        if not quantity:
+            return 0.0, 0.0
+        quantities.append(quantity / leg.ratio)
+        price += (
+            trade_fill_price(replace(trade, fills=fills))
+            * leg.ratio
+            * (1 if leg.action == "BUY" else -1)
+        )
+    if not quantities or len(set(quantities)) != 1:
+        return 0.0, 0.0
+    return quantities[0], price
+
+
+def commission_fills(trade: ibi.Trade) -> list[ibi.Fill] | None:
+    """Select chargeable executions once the required quantity is accounted.
+
+    Explicit BAG legs carry the commissions when present. The aggregate BAG
+    execution then supplies quantity and price only.
+    """
+    quantity, _ = execution_totals(trade)
+    expected_quantity = trade.orderStatus.filled
+    if trade.orderStatus.status == ibi.OrderStatus.Filled:
+        expected_quantity = max(expected_quantity, trade.order.totalQuantity)
+    if (
+        quantity <= 0
+        or quantity < expected_quantity
+        or quantity > trade.order.totalQuantity
+    ):
+        return None
+    fills = trade.fills
+    if isinstance(trade.contract, ibi.Bag):
+        legs = [fill for fill in fills if fill.contract.secType != "BAG"]
+        if legs:
+            ids = {leg.conId for leg in trade.contract.comboLegs}
+            if any(fill.contract.conId not in ids for fill in legs):
+                return None
+            for leg in trade.contract.comboLegs:
+                leg_quantity = sum(
+                    fill.execution.shares
+                    for fill in legs
+                    if fill.contract.conId == leg.conId
+                )
+                if not leg_quantity or leg_quantity != quantity * leg.ratio:
+                    return None
+            fills = legs
+    return fills
+
+
+def commission_reports(trade: ibi.Trade) -> list[ibi.CommissionReport] | None:
+    """Return all required fees or None while any evidence is missing."""
+    fills = commission_fills(trade)
+    if not fills or any(
+        not fill.execution.execId
+        or fill.commissionReport.execId != fill.execution.execId
+        or not math.isfinite(fill.commissionReport.commission)
+        or not math.isfinite(fill.commissionReport.realizedPNL)
+        for fill in fills
+    ):
+        return None
+    return [fill.commissionReport for fill in fills]
 
 
 class OrderIdentityError(ValueError):
@@ -85,12 +179,13 @@ class FillRecord:
         return cls(
             execution=replace(fill.execution),
             time=aware_datetime(fill.time, "fill.time"),
-            contract=fill.contract,
+            contract=copy(fill.contract),
             commission_report=(
                 replace(fill.commissionReport)
                 if fill.commissionReport.execId
-                or fill.commissionReport.commission
-                or fill.commissionReport.realizedPNL
+                and fill.commissionReport.execId == fill.execution.execId
+                and math.isfinite(fill.commissionReport.commission)
+                and math.isfinite(fill.commissionReport.realizedPNL)
                 else None
             ),
             deduplication_key=_execution_key(trade, fill),
@@ -158,6 +253,8 @@ class OrderInfo:
         position_id: Optional independently managed position identity.
         params: Diagnostic inputs captured at submission.
         fills: Normalized execution evidence already observed.
+        pending_commissions: Fee callbacks waiting for independent execution evidence.
+        report_ready_at: First complete report instant with the local UTC offset.
         trade_log: Observed IB log entries, retained across Trade replacement.
     """
 
@@ -169,6 +266,9 @@ class OrderInfo:
     position_id: str | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
     fills: Sequence[FillRecord] = field(default_factory=tuple)
+    pending_commissions: dict[str, FillRecord] = field(default_factory=dict)
+    report_ready_at: datetime | None = None
+    report_offered: bool = field(default=False, init=False, repr=False)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
     _applied_fill_keys: set[str] = field(default_factory=set, repr=False)
     # IB can mutate the bound Trade before delivering a callback.
@@ -177,6 +277,9 @@ class OrderInfo:
     permId: int = field(init=False)
     orderRef: str = field(init=False)
     _persistence_priority: int = field(default=0, repr=False)
+    _captured_status: ibi.OrderStatus | None = field(
+        default=None, init=False, repr=False
+    )
     _captured_log_length: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -197,10 +300,16 @@ class OrderInfo:
         if self.position_id is not None:
             self.position_id = non_empty_string(self.position_id, "position_id")
         self.params = readonly_mapping(self.params, "params")
+        if self.report_ready_at is not None:
+            aware_datetime(self.report_ready_at, "report_ready_at")
         self.fills = tuple(self.fills)
         self._applied_fill_keys.update(
             record.deduplication_key for record in self.fills
         )
+
+    def report_trade(self) -> ibi.Trade:
+        """Pair observed status and diagnostics with normalized executions only."""
+        return replace(self.trade, fills=[record.to_fill() for record in self.fills])
 
     def _capture_trade_log(self) -> None:
         """Capture the suffix appended to the currently bound Trade."""
@@ -290,11 +399,63 @@ class OrderInfo:
         remaining = max(float(self.trade.order.totalQuantity) - filled, 0.0)
         return remaining * action_to_signal(self.trade.order.action)
 
+    def _unchanged_trade(self, trade: ibi.Trade) -> bool:
+        """Check evidence that may arrive with an otherwise duplicate callback."""
+        return (
+            self.trade is trade
+            and self.permId == trade.order.permId
+            and self.orderRef == trade.order.orderRef
+            and self._captured_status == trade.orderStatus
+            and self._captured_log_length == len(trade.log)
+        )
+
+    def _normalized_fill(
+        self, trade: ibi.Trade, fill: ibi.Fill, previous: FillRecord | None
+    ) -> FillRecord:
+        """Check execution economics before accepting a replay or an early fee."""
+        key = _execution_key(trade, fill)
+        if (
+            not isinstance(self.trade.contract, ibi.Bag)
+            and fill.contract != self.trade.contract
+        ):
+            raise OrderIdentityError(
+                f"Conflicting execution contract for order {self.orderId}"
+            )
+        pending = self.pending_commissions.get(key)
+        accounts = {
+            self.trade.order.account,
+            trade.order.account,
+            fill.execution.acctNumber,
+        }
+        for saved in (previous, pending):
+            if saved is not None:
+                accounts.add(saved.execution.acctNumber)
+                if not saved._same_execution(fill):
+                    raise OrderIdentityError(
+                        f"Conflicting execution {key!r} for order {self.orderId}"
+                    )
+        if len(accounts - {""}) > 1:
+            raise OrderIdentityError(
+                f"Conflicting execution account for order {self.orderId}"
+            )
+        record = FillRecord.from_fill(trade, fill)
+        if previous is not None:
+            if (
+                previous.commission_report is None
+                and record.commission_report is not None
+            ):
+                return replace(previous, commission_report=record.commission_report)
+            return previous
+        if pending is not None:
+            return replace(record, commission_report=pending.commission_report)
+        return record
+
     def add_fill(self, record: FillRecord) -> bool:
         """Append unseen execution evidence and report whether it was new."""
 
         if record.deduplication_key in self._applied_fill_keys:
             return False
+        self.pending_commissions.pop(record.deduplication_key, None)
         self.fills = (*self.fills, record)
         self._applied_fill_keys.add(record.deduplication_key)
         return True
@@ -359,6 +520,7 @@ class OrderInfo:
         """Return the complete order document stored by Book."""
 
         self._capture_trade_log()
+        self._captured_status = replace(self.trade.orderStatus)
         params = dict(self.params)
         if self.role in {"OPEN", "CLOSE"} and isinstance(
             params.get("metadata"), Mapping
@@ -381,6 +543,13 @@ class OrderInfo:
             "position_id": self.position_id,
             "params": params,
             "fills": [record.encode() for record in self.fills],
+            "pending_commissions": [
+                record.encode() for record in self.pending_commissions.values()
+            ],
+            # BSON datetimes discard the local offset and submillisecond precision.
+            "report_ready_at": (
+                self.report_ready_at.isoformat() if self.report_ready_at else None
+            ),
             "applied_fill_keys": sorted(self._applied_fill_keys),
             "active": self.active,
             "priority": self.priority,
@@ -415,6 +584,15 @@ class OrderInfo:
             position_id=data.get("position_id"),
             params=params,
             fills=tuple(FillRecord.decode(fill) for fill in data.get("fills", ())),
+            pending_commissions={
+                record.execution.execId: record
+                for record in map(FillRecord.decode, data["pending_commissions"])
+            },
+            report_ready_at=(
+                datetime.fromisoformat(data["report_ready_at"])
+                if data["report_ready_at"]
+                else None
+            ),
             _applied_fill_keys=set(data.get("applied_fill_keys", ())),
             _persistence_priority=int(data.get("priority", 0)),
         )
@@ -425,6 +603,9 @@ class OrderInfo:
             data["orderRef"],
         ):
             raise OrderIdentityError("Stored order identity disagrees with Trade")
+        # Do not resubmit all completed history after a cold start.
+        info.report_offered = info.report_ready_at is not None
+        info._captured_status = replace(trade.orderStatus)
         info._captured_log_length = len(trade.log)
         return info
 
@@ -460,6 +641,14 @@ class OrderStore:
             )
         info._accept_identity(info.trade.order)
         info._persistence_priority = info.priority
+        if (
+            info.report_ready_at is None
+            and info.trade.isDone()
+            and info.fills
+            and not info.pending_commissions
+        ):
+            if commission_reports(info.report_trade()) is not None:
+                info.report_ready_at = utc_now().astimezone()
         self._writer.save(self._saver, info.encode())
         self._index_order(info)
 

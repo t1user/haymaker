@@ -179,8 +179,12 @@ an identical retry. Confirm each replacement and each deletion of a matching
 marker before returning. Raise on conflicts and unacknowledged writes.
 Do not queue work inside the saver.
 
-The optional Blotter is a reporting service. Disabling it does not disable
-order, normalized Fill or CommissionReport persistence. See
+The optional Blotter writes completed reports through a separate best-effort
+queue. A failed write, a full queue or shutdown can drop a row. Live reporting
+keeps no row history. Query the configured backend offline for past reports.
+For buffered CSV export, construct ``Blotter(save_immediately=False, saver=saver)``,
+call ``log_trade(info)`` for each report-ready order and call ``save_many()``
+once. Book persists orders, normalized fills and fees independently. See
 :ref:`execution:Book and Controller ownership` for the accounting query API and
 recovery guarantees.
 

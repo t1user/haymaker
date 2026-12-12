@@ -1,99 +1,22 @@
 from __future__ import annotations
 
 import logging
-import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from datetime import datetime, timezone
+from collections.abc import Callable, Mapping
+from datetime import timezone
 from typing import Any
 
 import ib_insync as ibi
 from pymongo import MongoClient  # type: ignore
 
-from . import misc
-from .saver import AbstractBaseSaver, AsyncSaveManager, CsvSaver, MongoSaver
+from .async_wrappers import QueueShutdownPolicy, SyncQueueRunner
+from .book.orders import OrderInfo, execution_totals, commission_reports
+from .saver import AbstractBaseSaver, CsvSaver, MongoSaver
 
 log = logging.getLogger(__name__)
 
 
-def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
-    """Calculate report quantity/price from executions, including leg-only BAGs."""
-    if not isinstance(trade.contract, ibi.Bag):
-        return trade.filled(), misc.trade_fill_price(trade)
-    aggregate = [fill for fill in trade.fills if fill.contract.secType == "BAG"]
-    if aggregate:
-        clean = replace(trade, fills=aggregate)
-        return clean.filled(), misc.trade_fill_price(clean)
-    quantities = []
-    price = 0.0
-    for leg in trade.contract.comboLegs:
-        fills = [fill for fill in trade.fills if fill.contract.conId == leg.conId]
-        quantity = sum(fill.execution.shares for fill in fills)
-        if not quantity or leg.ratio <= 0:
-            return 0.0, 0.0
-        quantities.append(quantity / leg.ratio)
-        price += (
-            misc.trade_fill_price(replace(trade, fills=fills))
-            * leg.ratio
-            * (1 if leg.action == "BUY" else -1)
-        )
-    if not quantities or len(set(quantities)) != 1:
-        return 0.0, 0.0
-    return quantities[0], price
-
-
-def commission_reports(
-    trade: ibi.Trade, *, expected_quantity: float | None = None
-) -> list[ibi.CommissionReport] | None:
-    """Return complete execution commissions, or None while evidence is missing.
-
-    Explicit BAG legs carry the commissions when present. The aggregate BAG
-    execution is then quantity/price evidence, not an additional charge.
-    """
-    quantity, _ = execution_totals(trade)
-    if expected_quantity is None:
-        expected_quantity = (
-            trade.order.totalQuantity
-            if trade.orderStatus.status == ibi.OrderStatus.Filled
-            else trade.orderStatus.filled
-        )
-    if quantity < expected_quantity or quantity > trade.order.totalQuantity:
-        return None
-    fills = trade.fills
-    if isinstance(trade.contract, ibi.Bag):
-        legs = [fill for fill in fills if fill.contract.secType != "BAG"]
-        if legs:
-            for leg in trade.contract.comboLegs:
-                leg_quantity = sum(
-                    fill.execution.shares
-                    for fill in legs
-                    if fill.contract.conId == leg.conId
-                )
-                if not leg_quantity or leg_quantity != quantity * leg.ratio:
-                    return None
-            fills = legs
-    if not fills or any(
-        not fill.execution.execId
-        or fill.commissionReport.execId != fill.execution.execId
-        or not math.isfinite(fill.commissionReport.commission)
-        or not math.isfinite(fill.commissionReport.realizedPNL)
-        for fill in fills
-    ):
-        return None
-    return [fill.commissionReport for fill in fills]
-
-
-def _report_identity(perm_id: Any, order_id: Any) -> tuple[Any, Any]:
-    # Rebinding can change orderId; resetting numbering can reuse it.
-    return (perm_id, None) if perm_id else (None, order_id)
-
-
 class Blotter:
-    """Collect optional trade reports after their commissions arrive.
-
-    Controller supplies each commission callback and signal/position attribution.
-    Reporting is independent of Book's authoritative order and Fill persistence;
-    disabling the blotter never disables accounting or commission recovery.
+    """Write optional reports without reading or retaining live history.
 
     Args:
         save_immediately: Queue each completed trade report when True (the
@@ -111,34 +34,28 @@ class Blotter:
     ) -> None:
         self.save_immediately = save_immediately  # False for backtester, True otherwise
         self.blotter: list[dict] = []
-        self._current_records: list[dict[str, Any]] = []
-        self.unsaved_trades: dict = {}
-        self.com_reports: dict = {}
-        self.done_trades: set[tuple[Any, Any]] = set()
-        self._loaded_done_trades = False
         if saver is None:
             saver = CsvSaver(name="blotter", folder="blotter", use_timestamp=False)
         self.saver = saver
-        # ensure async saving
-        self.save = AsyncSaveManager(saver).save
-        log.debug(f"Blotter initiated: {self}")
+        self._queue = SyncQueueRunner(
+            "blotter", maxsize=1024, shutdown_policy=QueueShutdownPolicy.DISCARD
+        )
 
-    def log_trade(
-        self, trade: ibi.Trade, comms: list[ibi.CommissionReport], **kwargs
-    ) -> None:
-        if not self._loaded_done_trades:
-            self.done_trades.update(
-                _report_identity(row.get("perm_id"), row.get("order_id"))
-                for row in self.records()
-            )
-            self._loaded_done_trades = True
-        identity = _report_identity(trade.order.permId, trade.order.orderId)
-        if identity in self.done_trades:
+    def log_trade(self, info: OrderInfo) -> None:
+        """Offer a detached row for a completed order with verified fees."""
+        ready = info.report_ready_at
+        if ready is None:
+            return
+        trade = info.report_trade()
+        comms = commission_reports(trade)
+        if comms is None:
             return
         quantity, price = execution_totals(trade)
+        # Match the order type restored by the Trade codec.
+        trade.order = ibi.Order(**ibi.util.dataclassAsDict(trade.order))
         row = {
-            "local_time": datetime.now(),
-            "sys_time": datetime.now(timezone.utc),  # system time
+            "local_time": ready.replace(tzinfo=None),
+            "sys_time": ready.astimezone(timezone.utc),
             "last_fill_time": max(fill.time for fill in trade.fills),
             "contract": (
                 trade.contract.localSymbol
@@ -157,80 +74,18 @@ class Blotter:
             "realizedPNL": sum([comm.realizedPNL for comm in comms]),
             "fills": [fill.execution.dict() for fill in trade.fills],  # type: ignore
         }
-        row["trade"] = ibi.util.tree(trade)
-        if kwargs:
-            row.update(kwargs)
-        self.save_report(row)
-        self.done_trades.add(identity)
-
-    def log_commission(
-        self,
-        trade: ibi.Trade,
-        fill: ibi.Fill,
-        comm_report: ibi.CommissionReport,
-        **kwargs,
-    ) -> None:
-        """
-        Get trades that have all CommissionReport filled and log them.
-        """
-
-        clean = replace(
-            trade,
-            fills=[fill for fill in trade.fills if misc.valid_trade_fill(trade, fill)],
+        row.update(
+            trade=ibi.util.tree(trade),
+            signal_key=info.signal_key,
+            position_id=info.position_id,
+            role=info.role,
+            execution_model_name=info.execution_model_name,
+            params=ibi.util.tree(dict(info.params)),
         )
-        comms = commission_reports(clean)
-        if clean.isDone() and comms is not None:
-            self.log_trade(clean, comms, **kwargs)
-
-    def save_report(self, report: dict[str, Any]) -> None:
-        """Record one completed trade and apply the configured save policy.
-
-        The in-memory copy makes a newly completed trade queryable while an
-        asynchronous immediate save is still queued. Backtests retain the same
-        rows until :meth:`save_many` is called.
-        """
-        self._current_records.append(report)
         if self.save_immediately:
-            self.save(report)
+            self._queue.enqueue(self.saver.save, row)
         else:
-            self.blotter.append(report)
-
-    def records(self) -> tuple[Mapping[str, Any], ...]:
-        """Return persisted and current-process blotter rows without duplicates.
-
-        Returns:
-            Completed trade reports. Rows with the same broker permanent or
-            local order identity are returned once, preferring the in-memory
-            copy produced by the current process.
-        """
-
-        persisted: Sequence[Any] = ()
-        try:
-            if isinstance(self.saver, CsvSaver):
-                persisted = self.saver.read(self.saver.name)
-            else:
-                result = self.saver.read()
-                if isinstance(result, Sequence):
-                    persisted = result
-        except FileNotFoundError:
-            pass
-
-        rows: list[Mapping[str, Any]] = []
-        positions: dict[tuple[Any, Any], int] = {}
-        for candidate in (*persisted, *self._current_records):
-            if not isinstance(candidate, Mapping):
-                continue
-            row = dict(candidate)
-            identity = _report_identity(row.get("perm_id"), row.get("order_id"))
-            if identity == (None, None):
-                rows.append(row)
-                continue
-            if identity in positions:
-                rows[positions[identity]] = row
-            else:
-                positions[identity] = len(rows)
-                rows.append(row)
-        return tuple(rows)
+            self.blotter.append(row)
 
     def save_many(self) -> None:
         """

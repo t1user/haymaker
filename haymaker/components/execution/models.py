@@ -118,9 +118,20 @@ class ExecutionModel(Atom, ABC):
         """Run convergence after current broker-event callbacks settle."""
 
         try:
-            asyncio.get_running_loop().call_soon(callback, *args)
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             callback(*args)
+            return
+
+        def converge() -> None:
+            try:
+                callback(*args)
+            except Exception as exc:
+                self.controller.disable_trading(
+                    f"Deferred execution failed for {self.name}: {exc}"
+                )
+
+        loop.call_soon(converge)
 
     def _notify_target_reached(self, target: PositionTarget) -> None:
         """Emit once per live accepted setpoint, after its Book projection settles."""

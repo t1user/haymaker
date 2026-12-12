@@ -8,11 +8,13 @@ from unittest.mock import Mock
 import ib_insync as ibi
 import pytest
 
+from helpers import wait_for_condition
 from runtime_helpers import signal_execution_state
 from test_book import fill, order_info, trade
 from test_controller import controller_runtime  # noqa: F401
 
 from haymaker.blotter import Blotter
+from haymaker.saver import CsvSaver
 from haymaker.book import Book, OrderInfo
 from haymaker.controller.sync_coordinator import SyncCoordinator
 from haymaker.controller.sync_routines import OrderSync
@@ -24,13 +26,13 @@ def reporting(runtime):
     return blotter
 
 
-async def execution(controller, current, exec_id, quantity=1):
+def execution(controller, current, exec_id, quantity=1):
     item = fill(current, exec_id=exec_id, quantity=quantity)
     item.commissionReport.execId = ""
     item.commissionReport.commission = 0
     item.commissionReport.realizedPNL = 0
     current.fills.append(item)
-    await controller.onExecDetailsEvent(current, item)
+    controller.onExecDetailsEvent(current, item)
     return item
 
 
@@ -42,16 +44,16 @@ async def test_all_commissions_and_terminal_status_required(
     blotter = reporting(runtime)
     current = trade()
     runtime.book.save_order(order_info(current))
-    first = await execution(controller, current, "first")
-    second = await execution(controller, current, "second")
+    first = execution(controller, current, "first")
+    second = execution(controller, current, "second")
     if terminal_first:
         current.orderStatus.status = ibi.OrderStatus.Filled
         controller.onOrderStatusEvent(current)
-    await controller.onCommissionReport(
+    controller.onCommissionReport(
         current, first, ibi.CommissionReport(execId="first", commission=1)
     )
     assert blotter.blotter == []
-    await controller.onCommissionReport(
+    controller.onCommissionReport(
         current, second, ibi.CommissionReport(execId="second", commission=2)
     )
     if not terminal_first:
@@ -59,7 +61,7 @@ async def test_all_commissions_and_terminal_status_required(
         current.orderStatus.status = ibi.OrderStatus.Filled
         controller.onOrderStatusEvent(current)
     controller.onOrderStatusEvent(current)
-    await controller.onCommissionReport(current, first, first.commissionReport)
+    controller.onCommissionReport(current, first, first.commissionReport)
     assert len(blotter.blotter) == 1
     assert blotter.blotter[0]["commission"] == 3
     assert blotter.blotter[0]["amount"] == 2
@@ -73,22 +75,25 @@ async def test_timeout_logs_once_and_late_report_still_completes(
     blotter = reporting(runtime)
     current = trade(quantity=1)
     runtime.book.save_order(order_info(current))
-    item = await execution(controller, current, "late")
+    item = execution(controller, current, "late")
     current.orderStatus.status = ibi.OrderStatus.Filled
     controller.onOrderStatusEvent(current)
     controller.onOrderStatusEvent(current)
     await asyncio.sleep(0.01)
     controller.onOrderStatusEvent(current)
     await asyncio.sleep(0.01)
+    count, age = controller.outstanding_commissions()
+    assert count == 1 and age > 0
     assert caplog.text.count("Incomplete trade after commission timeout") == 1
     assert blotter.blotter == []
     assert not controller._trading_disabled
     assert runtime.book.positions.filled_quantity(current.contract) == 1
-    await controller.onCommissionReport(
+    controller.onCommissionReport(
         current, item, ibi.CommissionReport(execId="late", commission=1.25)
     )
     assert len(blotter.blotter) == 1
     assert not controller._commission_waits
+    assert controller.outstanding_commissions() == (0, 0)
 
 
 async def test_report_recovery_uses_durable_commissions_without_new_ib_reports(
@@ -97,11 +102,10 @@ async def test_report_recovery_uses_durable_commissions_without_new_ib_reports(
     runtime, controller, _ = controller_runtime
     current = trade(quantity=1)
     runtime.book.save_order(order_info(current))
-    item = await execution(controller, current, "saved")
-    await controller.onCommissionReport(
+    item = execution(controller, current, "saved")
+    controller.onCommissionReport(
         current, item, ibi.CommissionReport(execId="saved", commission=1.25)
     )
-    current.orderStatus.status = ibi.OrderStatus.Filled
     runtime.book.rebind_trade(current)
     runtime.book = Book(
         order_saver=order_saver,
@@ -111,9 +115,11 @@ async def test_report_recovery_uses_durable_commissions_without_new_ib_reports(
     )
     blotter = reporting(runtime)
     monkeypatch.setattr(controller.ib, "fills", lambda: [])
+    current.orderStatus.status = ibi.OrderStatus.Filled
+    runtime.book.rebind_trade(current)
     coordinator = SyncCoordinator(controller)
-    await coordinator.recover_commissions()
-    await coordinator.recover_commissions()
+    coordinator.recover_commissions()
+    coordinator.recover_commissions()
     assert len(blotter.blotter) == 1
     assert blotter.blotter[0]["commission"] == 1.25
 
@@ -133,8 +139,8 @@ async def test_invalid_report_does_not_replace_valid_commission(
     current = trade(quantity=1)
     runtime.book.save_order(order_info(current))
     item = fill(current)
-    await controller.onExecDetailsEvent(current, item)
-    await controller.onCommissionReport(current, item, bad_report)
+    controller.onExecDetailsEvent(current, item)
+    controller.onCommissionReport(current, item, bad_report)
     assert "Invalid commission report" in caplog.text
     assert runtime.book.orders.by_id(1).fills[0].commission_report.execId == "exec-1"
 
@@ -148,13 +154,13 @@ async def test_mutated_ib_report_does_not_change_accepted_commission(
     current = trade(quantity=1)
     runtime.book.save_order(order_info(current))
     item = fill(current)
-    await controller.onExecDetailsEvent(current, item)
-    await controller.onCommissionReport(current, item, item.commissionReport)
+    controller.onExecDetailsEvent(current, item)
+    controller.onCommissionReport(current, item, item.commissionReport)
     if reconstruct:
         item = runtime.book.orders.by_id(1).execution_trade().fills[0]
     item.commissionReport.execId = ""
     item.commissionReport.commission = 999
-    await controller.onCommissionReport(current, item, item.commissionReport)
+    controller.onCommissionReport(current, item, item.commissionReport)
     saved = runtime.book.orders.by_id(1).fills[0].commission_report
     assert saved.execId == "exec-1"
     assert saved.commission == 1
@@ -183,10 +189,13 @@ async def test_unmatched_zero_id_is_logged_and_never_stored(
     elif event == "status":
         controller.onOrderStatusEvent(current)
     elif event == "fill":
-        await controller.onExecDetailsEvent(current, item)
+        controller.onExecDetailsEvent(current, item)
     else:
-        await controller.onCommissionReport(current, item, item.commissionReport)
+        controller.onCommissionReport(current, item, item.commissionReport)
     assert runtime.book.orders.query() == ()
+    if event == "commission":
+        assert not caplog.records
+        return
     assert any(record.levelname == "ERROR" for record in caplog.records)
     assert "orderId=0" in caplog.text
 
@@ -288,7 +297,10 @@ def test_reset_numbering_cannot_overwrite_persisted_identity(
     assert restored.positions.filled_quantity(original.contract) == 1
 
 
-def test_blotter_filters_placeholder_and_foreign_fill_from_all_calculations(caplog):
+async def test_blotter_filters_placeholder_and_foreign_fill_from_all_calculations(
+    controller_runtime, caplog
+):
+    runtime, controller, _ = controller_runtime
     blotter = Blotter(save_immediately=False, saver=Mock())
     current = trade(quantity=1)
     own = fill(current)
@@ -299,7 +311,10 @@ def test_blotter_filters_placeholder_and_foreign_fill_from_all_calculations(capl
     current.fills = [own, foreign, empty]
     current.orderStatus.status = ibi.OrderStatus.Filled
     current.orderStatus.avgFillPrice = 999  # Also untrustworthy after contamination.
-    blotter.log_commission(current, own, own.commissionReport)
+    runtime.book.blotter = blotter
+    runtime.book.save_order(order_info(current))
+    for item in current.fills:
+        controller.onExecDetailsEvent(current, item)
     row = blotter.blotter[0]
     assert row["amount"] == 1
     assert row["commission"] == 1
@@ -310,9 +325,11 @@ def test_blotter_filters_placeholder_and_foreign_fill_from_all_calculations(capl
 
 
 @pytest.mark.parametrize("include_aggregate", [False, True])
-def test_bag_waits_for_each_leg_commission_and_ignores_empty_aggregate_report(
+async def test_bag_waits_for_each_leg_commission_and_ignores_empty_aggregate_report(
     include_aggregate,
+    controller_runtime,
 ):
+    runtime, controller, _ = controller_runtime
     blotter = Blotter(save_immediately=False, saver=Mock())
     current = trade(quantity=1)
     aggregate = fill(current, quantity=1)
@@ -329,16 +346,27 @@ def test_bag_waits_for_each_leg_commission_and_ignores_empty_aggregate_report(
     )
     first = fill(trade(con_id=1), exec_id="leg-1")
     second = fill(trade(con_id=2), exec_id="leg-2")
+    second.execution.side = "SLD"
     second.commissionReport.execId = ""
     current.orderStatus.status = ibi.OrderStatus.Filled
     current.fills = [aggregate, first] if include_aggregate else [first]
-    blotter.log_commission(current, first, first.commissionReport)
+    runtime.book.blotter = blotter
+    runtime.book.save_order(
+        order_info(
+            current,
+            role="ROLL",
+            signal_key=None,
+            params={"old_contract": second.contract, "new_contract": first.contract},
+        )
+    )
+    for item in current.fills:
+        controller.onExecDetailsEvent(current, item)
     assert blotter.blotter == []  # Second leg has not arrived at all.
     current.fills.append(second)
-    blotter.log_commission(current, first, first.commissionReport)
+    controller.onExecDetailsEvent(current, second)
     assert blotter.blotter == []  # Second execution exists, but has no commission.
     second.commissionReport.execId = "leg-2"
-    blotter.log_commission(current, second, second.commissionReport)
+    controller.onCommissionReport(current, second, second.commissionReport)
     assert len(blotter.blotter) == 1
     assert blotter.blotter[0]["amount"] == 1
     assert blotter.blotter[0]["commission"] == 2
@@ -350,9 +378,9 @@ async def test_foreign_commission_cannot_modify_normalized_evidence(
     runtime, controller, _ = controller_runtime
     current = trade()
     runtime.book.save_order(order_info(current))
-    own = await execution(controller, current, "shared-id")
+    own = execution(controller, current, "shared-id")
     foreign = fill(trade(perm_id=999), exec_id="shared-id")
-    await controller.onCommissionReport(current, foreign, foreign.commissionReport)
+    controller.onCommissionReport(current, foreign, foreign.commissionReport)
     assert runtime.book.orders.by_id(1).fills[0].commission_report is None
     assert not own.commissionReport.execId
     assert "foreign execution" in caplog.text
@@ -371,7 +399,7 @@ async def test_ambiguous_manual_close_does_not_guess_a_signal(controller_runtime
                 target_quantity=1,
             )
         )
-    await controller.onExecDetailsEvent(current, fill(current, quantity=2))
+    controller.onExecDetailsEvent(current, fill(current, quantity=2))
     assert runtime.book.orders.by_id(-1).signal_key is None
     assert trader.cancelled == []
     for signal_key in ("alpha", "beta"):
@@ -379,18 +407,35 @@ async def test_ambiguous_manual_close_does_not_guess_a_signal(controller_runtime
         assert runtime.book.targets.for_signal(signal_key).target_quantity == 1
 
 
-def test_blotter_uses_permanent_identity_across_restart_rebind_and_reused_number():
+@pytest.mark.parametrize("fail_enqueue", [True, False])
+async def test_blotter_never_reads_or_retains_live_rows(
+    controller_runtime, monkeypatch, fail_enqueue
+):
+    runtime, controller, _ = controller_runtime
     saver = Mock()
-    saver.read.return_value = [{"order_id": 1, "perm_id": 111}]
-    blotter = Blotter(save_immediately=False, saver=saver)
-    for order_id, perm_id in ((22, 111), (1, 222), (1, 222)):
-        current = trade(order_id=order_id, perm_id=perm_id, quantity=1)
-        item = fill(current)
-        current.fills = [item]
-        current.orderStatus.status = ibi.OrderStatus.Filled
-        blotter.log_commission(current, item, item.commissionReport)
-    assert len(blotter.blotter) == 1
-    assert blotter.blotter[0]["perm_id"] == 222
+    saver.read.side_effect = AssertionError("live blotter read")
+    runtime.book.blotter = blotter = Blotter(saver=saver)
+    offer = Mock(side_effect=RuntimeError("optional output failed"))
+    if fail_enqueue:
+        monkeypatch.setattr(blotter._queue, "enqueue", offer)
+    else:
+        saver.save = offer
+    current = trade(quantity=1)
+    info = runtime.book.save_order(order_info(current))
+    current.orderStatus.status = ibi.OrderStatus.Filled
+    item = fill(current)
+    runtime.ib.execDetailsEvent.emit(current, item)
+    controller.onOrderStatusEvent(current)
+    controller.onCommissionReport(current, item, item.commissionReport)
+    if not fail_enqueue:
+        assert await wait_for_condition(lambda: offer.called)
+    await blotter._queue.close()
+    saver.read.assert_not_called()
+    offer.assert_called_once()
+    assert not blotter.blotter
+    assert not controller._trading_disabled
+    assert info.fills[0].commission_report == item.commissionReport
+    assert runtime.book.positions.filled_quantity(current.contract) == 1
 
 
 @pytest.mark.parametrize(
@@ -406,7 +451,7 @@ async def test_successive_snapshots_retain_partial_final_and_commission_evidence
     current.orderStatus.status = ibi.OrderStatus.PreSubmitted
     controller.onOrderStatusEvent(current)
     snapshots.append(deepcopy(order_saver.read({})[0]))
-    first = await execution(controller, current, "first")
+    first = execution(controller, current, "first")
     current.orderStatus.filled = 1
     current.orderStatus.remaining = 1
     controller.onOrderStatusEvent(current)
@@ -422,13 +467,13 @@ async def test_successive_snapshots_retain_partial_final_and_commission_evidence
     recovered.on_persistence_failure(controller.disable_trading)
     assert not recovered.apply_fill(current, first)
     if terminal == ibi.OrderStatus.Filled:
-        await execution(controller, current, "second")
+        execution(controller, current, "second")
         current.orderStatus.filled = 2
         current.orderStatus.remaining = 0
     current.orderStatus.status = terminal
     controller.onOrderStatusEvent(current)
     for item in current.fills:
-        await controller.onCommissionReport(
+        controller.onCommissionReport(
             current,
             item,
             ibi.CommissionReport(execId=item.execution.execId, commission=1.25),
@@ -468,7 +513,7 @@ async def test_manual_full_close_clears_target_but_partial_close_does_not(
     protective = trade(order_id=2, perm_id=102, side="SELL")
     runtime.book.save_order(order_info(protective, role="STOP_LOSS"))
     item = fill(current, quantity=quantity)
-    await controller.onExecDetailsEvent(current, item)
+    controller.onExecDetailsEvent(current, item)
     state = runtime.book.positions._for_signal("alpha")
     assert state.filled_quantity == 2 - quantity
     if quantity == 1:
@@ -478,6 +523,8 @@ async def test_manual_full_close_clears_target_but_partial_close_does_not(
     assert state.target_quantity == 0
     assert state.position_id is None
     assert state.protection_inputs == {}
+    assert trader.cancelled == []
+    await asyncio.sleep(0)
     assert trader.cancelled == [protective]
     runtime.book = Book(
         order_saver=order_saver,
@@ -485,7 +532,7 @@ async def test_manual_full_close_clears_target_but_partial_close_does_not(
         save_async=False,
         restore=True,
     )
-    await controller.onExecDetailsEvent(current, item)
+    controller.onExecDetailsEvent(current, item)
     assert runtime.book.positions._for_signal("alpha").target_quantity == 0
     assert runtime.book.positions.filled_quantity(current.contract) == 0
 
@@ -555,3 +602,135 @@ def test_sync_conflict_leaves_cached_and_saved_trades_untouched(
     assert not info.fills
     assert candidate.fills is fills
     assert getattr(candidate.order, field) == value
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_fee_first_survives_restart_without_implying_quantity(
+    controller_runtime, order_saver, state_saver, recover
+):
+    runtime, controller, _ = controller_runtime
+    current = trade(quantity=1)
+    info = runtime.book.save_order(order_info(current))
+    item = fill(current)._replace(commissionReport=ibi.CommissionReport())
+    report = ibi.CommissionReport(
+        execId=item.execution.execId, commission=0, currency="USD"
+    )
+    runtime.ib.commissionReportEvent.emit(current, item, report)
+    assert info.pending_commissions[report.execId].commission_report == report
+    revision = order_saver.read({})[0]["revision"]
+    runtime.ib.commissionReportEvent.emit(current, item, report)
+    assert order_saver.read({})[0]["revision"] == revision
+    report.commission = 99
+    runtime.book = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    info = runtime.book.orders.by_id(1)
+    assert not info.fills and not runtime.book.positions.by_contract()
+    assert info.pending_commissions["exec-1"].commission_report.commission == 0
+    current = info.trade
+    current.orderStatus.status = ibi.OrderStatus.Filled
+    if recover:
+        runtime.book.recover_terminal_executions(info, [item])
+    else:
+        runtime.ib.execDetailsEvent.emit(current, item)
+    assert not info.pending_commissions
+    assert runtime.book.positions.filled_quantity(current.contract) == 1
+    saved = OrderInfo.decode(order_saver.read({})[0])
+    assert not saved.pending_commissions
+    assert saved.fills[0].commission_report.commission == 0
+    assert saved.report_ready_at is not None
+    assert runtime.book.blotter is None
+
+
+@pytest.mark.parametrize("event", ["execDetailsEvent", "commissionReportEvent"])
+@pytest.mark.parametrize("conflict", ["account", "price", "identity"])
+async def test_conflict_disables_trading_before_rebind(
+    controller_runtime, event, conflict
+):
+    runtime, controller, _ = controller_runtime
+    current = trade()
+    controller._broker_account = "one"
+    info = runtime.book.save_order(order_info(current))
+    item = fill(current)._replace(commissionReport=ibi.CommissionReport())
+    runtime.ib.execDetailsEvent.emit(current, item)
+    rebound = deepcopy(current)
+    if conflict == "price":
+        item.execution.price += 1
+    elif conflict == "account":
+        item.execution.acctNumber = "other"
+    else:
+        rebound.order.clientId += 1
+    args = [rebound, item]
+    if event == "commissionReportEvent":
+        args.append(ibi.CommissionReport(execId=item.execution.execId, commission=3))
+    getattr(runtime.ib, event).emit(*args)
+    assert controller._trading_disabled
+    assert info.trade is current
+    assert info.fills[0].commission_report is None
+    assert info.fills[0].execution.price == 5000
+    assert runtime.book.positions.filled_quantity(current.contract) == 1
+
+
+async def test_report_round_trip_and_detached_row(
+    controller_runtime, monkeypatch, order_saver, tmp_path
+):
+    runtime, controller, _ = controller_runtime
+    ready = datetime(2026, 6, 1, 13, 30, 12, 123456, tzinfo=timezone.utc)
+    monkeypatch.setattr("haymaker.book.orders.utc_now", lambda: ready)
+    blotter = reporting(runtime)
+    current = trade(quantity=3)
+    current.order = ibi.LimitOrder("BUY", 3, 5005, orderId=1, permId=101, auxPrice=0)
+    current.log.append(ibi.TradeLogEntry(ready, "Submitted", "test"))
+    info = runtime.book.save_order(
+        order_info(current, params={"metadata": {"levels": [1, 2]}})
+    )
+    first = fill(current, quantity=2)
+    last = fill(current, exec_id="last")
+    last.execution.price += 3
+    for item in (first, last):
+        current.fills.append(item)
+        runtime.ib.execDetailsEvent.emit(current, item)
+    assert not blotter.blotter
+    current.orderStatus.status = ibi.OrderStatus.Filled
+    runtime.ib.orderStatusEvent.emit(current)
+    (row,) = blotter.blotter
+    saved = OrderInfo.decode(order_saver.read({})[0])
+    assert row["local_time"] == ready.astimezone().replace(tzinfo=None)
+    assert row["sys_time"] == ready
+    assert row["last_fill_time"] == last.time
+    assert row["amount"] == 3 and row["price"] == 5001
+    assert row["commission"] == 2 and row["realizedPNL"] == 4
+    assert row["order_price"] == 5005
+    info.params["metadata"]["levels"].clear()
+    last.execution.price = 0
+    current.log.clear()
+    current.order.lmtPrice = 0
+    controller.check_commission_completion(saved)
+    assert len(blotter.blotter) == 1
+    saver = CsvSaver("reports", base_directory=str(tmp_path), use_timestamp=False)
+    offline = Blotter(save_immediately=False, saver=saver)
+    offline.log_trade(saved)
+    assert offline.blotter == [row]
+    offline.save_many()
+    assert saver.read("reports")[0]["perm_id"] == str(saved.permId)
+
+
+async def test_duplicate_execution_can_add_a_fee_without_moving_quantity(
+    controller_runtime, order_saver
+):
+    runtime, controller, _ = controller_runtime
+    current = trade(quantity=1)
+    info = runtime.book.save_order(order_info(current))
+    item = execution(controller, current, "once")
+    current.orderStatus.status = ibi.OrderStatus.Filled
+    runtime.ib.orderStatusEvent.emit(current)
+    assert controller.outstanding_commissions()[0] == 1
+    item.commissionReport.execId = "once"
+    runtime.ib.execDetailsEvent.emit(current, item)
+    assert controller.outstanding_commissions() == (0, 0)
+    saved = order_saver.read({})[0]
+    assert OrderInfo.decode(saved).fills[0].commission_report == item.commissionReport
+    runtime.ib.execDetailsEvent.emit(current, item)
+    assert order_saver.read({})[0]["revision"] == saved["revision"]
+    assert len(info.fills) == 1
+    assert runtime.book.positions.filled_quantity(current.contract) == 1
