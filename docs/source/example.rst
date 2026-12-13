@@ -90,7 +90,7 @@ unsuitable.
 preserves it in the PositionTarget, and ``FixedStop`` consumes it after the
 entry is completely filled. Book assigns a fresh ``position_id`` to the
 position, while Controller carries signal and position attribution to every
-order and blotter row.
+order and any optional blotter row.
 
 An EVENT model uses ``SignalType.EVENT``. Its zero values are ignored by the
 processor instead of requesting a flat position. Repeating a non-zero EVENT

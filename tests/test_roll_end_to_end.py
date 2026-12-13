@@ -238,6 +238,13 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     controller.future_roller.recover()
     model.recover()
     assert len(broker.submitted) == count
+    for submitted in broker.submitted:
+        for item in submitted.fills:
+            await broker.commission(submitted, item)
+        assert not len(submitted.filledEvent)
+        assert not len(submitted.cancelledEvent)
+    assert not book.orders.query()
+    assert not book.orders._bound
 
 
 @pytest.mark.parametrize("reverse_during_roll", [False, True])

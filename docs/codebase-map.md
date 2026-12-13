@@ -134,8 +134,14 @@ The research package is intentionally separate from live execution. It works dir
   Each named module owns its records, codecs, queries and persistence semantics:
   `orders.py`, `positions.py`, `targets.py`, `rolls.py`, `portfolio.py`.
   `persistence.py` owns the single shared fail-stop writer, not domain CRUD.
-  `core.py` coordinates accounting mutations, one-pass restoration and
-  ownership validation. Callers query the named Book owners; accounting mutations remain Book
+  `core.py` coordinates accounting mutations, replay of prepared writes,
+  restoration of current state and unfinished orders, and ownership checks.
+  `flex_recovery.py` validates exact report groups before accounting.
+  Controller requests a report through `haymaker/flex.py` only after broker
+  history leaves a known gap. The read-only audit in
+  `scripts/audit_flex_executions.py` shares the CSV parser in `haymaker/flex_csv.py`.
+  See [Recovery verification](recovery-verification.md) for offline checks.
+  Callers query the named Book owners. Accounting mutations remain Book
   operations. SyncCoordinator chooses safe corrections and SignalExecutionState defines
   their field changes. Book performs no broker calls or allocation.
 - `haymaker/validators.py`: shared primitive normalization for aware datetimes,
@@ -342,18 +348,17 @@ reference and never suppresses the Signal.
    unexplained mismatches disable trading before order shortcuts or recovery
    can mutate disputed state. If unresolved order mismatches remain, or position
    mismatches are eligible for `correct`, the coordinator can ask the controller
-   to request one supervised workload restart before local order pruning,
-   broker order cancellation, or position correction is allowed on a later
-   pass. Applied signal execution correction also aligns the persisted target to the
+   to request one supervised workload restart before broker cancellation
+   or position correction. Missing orders retain discrepancy evidence until
+   the broker outcome is known. A signal execution correction aligns the target to the
    authoritative quantity and clears position recovery inputs when flat, so a
    supervised recovery cannot reopen the corrected position from a stale
    setpoint. Once orders and positions are reconciled, Controller resumes
    persisted rolls and invokes signal-registered model protection hooks before
    missing-bracket remediation.
-   BracketExecutionModel shares live and recovery installation, using saved held
-   inputs and normalized quantity-weighted entry executions. Existing stops
-   are not reinstalled, including historical terminal stops; previously active
-   trailing state is outside initial protection recovery.
+   BracketExecutionModel uses saved entry size, weighted price and protection
+   inputs for initial installation. The installation flag prevents repeats
+   after a cancelled stop leaves Book. Missing brackets have a separate policy.
    Non-retryable unsafe states raise `SyncBrokenStateError`, which disables
    trading immediately. An aborted or failed controller run skips startup jobs
    for that workload generation. LiveRuntime also observes the process-lifetime
@@ -399,9 +404,9 @@ reference and never suppresses the Signal.
 12. The app-lifetime futures-roll timer asks FutureRoller to evaluate policies.
     Default PastToActiveRollPolicy selects only selector past_contracts; custom
     triggers/destinations use the full date-refreshed chain. A durable RollState is
-    written before a mode-specific executor submits BAG work. Startup sync
-    back-reports Fill evidence and resumes incomplete roll stages before
-    comparing Book with the broker snapshot. Completed schedule occurrence
+    queued before a mode-specific executor submits BAG work. Startup sync
+    accounts for available executions, compares Book with a fresh broker
+    snapshot and then resumes incomplete rolls. Completed schedule occurrence
     markers prevent repeated fixed-schedule rolls, including after restart.
     Bracket execution waits for OPEN/CLOSE work across all unprocessed signals,
     then refreshes quantities and net allocation before submission. Flat signals

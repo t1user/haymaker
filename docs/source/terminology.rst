@@ -59,6 +59,17 @@ registered declaration's ``contract_spec_key``. Signal execution holds at most o
 Contract per signal. The aggregate for a concrete Contract sums signed holdings
 and accounts for confirmed movements during unfinished signal rolls.
 
+Order evidence
+--------------
+
+A **resident order** is available through ``book.orders``. It can still be
+working, awaiting evidence or waiting for durable confirmation. A broker
+terminal status can arrive before executions and fees. The separate
+``terminated`` flag records completed accounting. After confirmation Book
+releases the order. The archived document remains available for offline
+audit. A saved Trade describes the last observed broker status even when
+full execution evidence resolves a disappearance.
+
 Target intent
 -------------
 

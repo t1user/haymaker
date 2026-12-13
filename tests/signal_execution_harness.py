@@ -31,6 +31,8 @@ class PositionBroker(ibi.IB):
         self.references: list[str] = []
         self.quantities: dict[ibi.Contract, float] = {}
         self._execution_number = 0
+        self.position_requests = 0
+        self.history_requests = 0
         self.contracts: dict[int, ibi.Contract] = {}
 
     def managedAccounts(self) -> list[str]:
@@ -88,10 +90,12 @@ class PositionBroker(ibi.IB):
 
     async def reqExecutionsAsync(self, execFilter=None) -> list[ibi.Fill]:
         """Default to the executions already cached by the fake broker."""
+        self.history_requests += 1
         return self.fills()
 
     async def reqPositionsAsync(self) -> list[ibi.Position]:
         """Provide the authoritative broker snapshot without a network request."""
+        self.position_requests += 1
         return self.positions()
 
     def positions(self, account: str = "") -> list[ibi.Position]:

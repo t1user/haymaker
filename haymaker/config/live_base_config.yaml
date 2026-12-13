@@ -44,7 +44,7 @@ controller: # Trading reconciliation, startup actions, and scheduling.
   missing_brackets: ignore # Action for missing protection: ignore, warn, or remove.
 
 flex: # Optional execution-level Trade Confirmation CSV query.
-  enabled: false # Allow explicit Flex requests.
+  enabled: false # Allow one recovery request after IB history leaves known gaps.
   query_id: null # Numeric template ID for the recent trading window.
   report_timezone: null # IANA time zone used by the report.
   request_timeout: 10 # Maximum seconds per HTTPS request.

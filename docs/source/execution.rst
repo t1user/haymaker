@@ -909,7 +909,7 @@ to zero without losing their individual attribution.
    order = self.book.orders.by_id(order_id)  # permId fallback: by_perm_id(...)
    roll = self.book.rolls.for_series(series_key)
 
-``signal_positions_for_contract(contract)`` returns non-flat attributed positions
+``book.positions.signal_positions_for_contract(contract)`` returns non-flat attributed positions
 for one concrete Contract. Futures expiries remain separate in aggregate queries;
 stocks use the same contract queries. ``Book.effective_quantity(signal_key)``
 adds relevant working orders to that signal's filled quantity.
@@ -994,10 +994,11 @@ See :ref:`storage:Accounting persistence` for reset markers and recovery.
 
 .. _terminal-order:
 
-A **terminal order** has a recorded IB order status of ``Filled``,
+A **broker terminal order** has a recorded IB order status of ``Filled``,
 ``Cancelled``, or ``ApiCancelled``. A cancelled order may have partial
 fills, and commission reports can still be pending when an order becomes
-terminal.
+terminal. Book can also resolve a missing order by full execution evidence
+under :ref:`flex-recovery`. Its saved Trade retains the observed IB status.
 
 Book queries return resident orders only. The stored ``active`` flag describes
 broker work. A separate ``terminated`` flag records completion of accounting.
@@ -1150,7 +1151,8 @@ returns the number of orders waiting only for fees and the oldest wait in
 seconds since this process observed it.
 
 Book records ``report_ready_at`` as an ISO timestamp with the local UTC offset
-when the terminal order first has complete execution and fee evidence. This
+when a broker terminal order first has the execution and commission reports
+needed for blotter output. This
 instant supplies both ``sys_time`` in UTC and ``local_time`` in local wall time.
 The last execution supplies ``last_fill_time``. Disabling the blotter leaves
 these accounting records intact.
@@ -1378,6 +1380,8 @@ select Arctic libraries. Keeping the old database and libraries preserves
 history, but the old snapshot becomes stale after new trading and cannot serve
 as an immediate rollback state.
 
+.. _offline-flex-audit:
+
 Offline Flex audit
 ==================
 
@@ -1448,3 +1452,38 @@ whether an earlier correction or reset already changed exposure. Test any
 proposed repair with an isolated Book and verify holdings and protection.
 A repair needs separate authorization. Require fresh broker reconciliation
 on restart. Never reopen an archived order automatically.
+
+Cutover and rollback
+=====================
+
+1. Verify the intended TWS username, API client ID, account, execution mode
+   and selector membership for every held or working Contract. Check the
+   strategy's signal keys and model names. Back up the source. Reserve a
+   fresh target. Keep Flex recovery disabled until representative generated
+   references have survived a round trip through the intended report profile.
+   Check its execution coverage and time zone.
+2. Reconcile the old runtime. Finish entries, exits and rolls. Verify standing
+   protection, flush queued changes and stop the process. Confirm the final
+   flush and ensure there is no other writer. Repeat the dry-run against
+   the actual legacy snapshot collection. Resolve discrepancies before a
+   separately authorized conversion. See :ref:`state-conversion`.
+3. Require verified readback, the current schema and a successful isolated
+   restore. Check outstanding orders, pending writes, manual closes and roll
+   state. On the first startup leave restoration enabled. Do not use
+   ``--cold-start`` to bypass restoration. Verify the broker's open orders,
+   fresh positions and protection against Book before allowing strategy work.
+   Reconcile any fill during downtime. Never run both writers.
+4. If verification fails before any new trading, stop the new runtime,
+   preserve both databases and check the broker again before considering
+   the old runtime. After any new order or fill, the old snapshot is stale.
+   Disable trading, preserve evidence and reconcile the intervening activity
+   before deciding how to roll back. Never point the old runtime at the
+   new schema.
+
+For a growing ``book.outstanding_orders()`` count, inspect the oldest orders
+by reason. Compare ``required_quantity`` with normalized fills and examine
+``discrepancy`` before assuming a missing order was cancelled. A commission
+wait calls for fee evidence. A storage wait calls for checking writer
+confirmations and any rejected revision. A position wait after Flex needs a
+fresh comparison. Preserve review evidence and investigate any competing
+exits. Elapsed time alone never authorizes retirement.

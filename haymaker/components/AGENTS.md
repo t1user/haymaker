@@ -118,7 +118,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   targets and roll state before acting. Handle deferred failures explicitly.
   Attach Trade listeners with `book.bind_order_events`. Book disconnects them
   on rebind and confirmed termination. Use current state for deferred work
-  when a completed order has already left Book.
+  when a completed order has already left Book. A recovered Flex execution
+  does not emit a Trade event. Recover protection and convergence from
+  reconciled Book state even when the original Trade still says Submitted.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct

@@ -75,6 +75,9 @@ and distinguish pre-existing failures from regressions.
   Do not scatter ad hoc Atom runtime monkeypatches.
 - Avoid importing `haymaker.app` in focused tests unless testing that entrypoint.
   Prefer lower-level components to avoid logging/runtime side effects.
+- See [recovery verification](docs/recovery-verification.md) for the bounded
+  restore tests and the opt-in benchmark. Use synthetic data in the disposable
+  server only. See the execution guide for cutover and rollback checks.
 - Independent broker-boundary coverage uses `tests/signal_execution_harness.py`,
   `test_signal_execution_end_to_end.py`, `test_contract_execution_end_to_end.py`,
   `test_roll_end_to_end.py`, and `test_bracket_recovery.py`.

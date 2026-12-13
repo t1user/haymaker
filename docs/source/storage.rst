@@ -191,6 +191,10 @@ use memory. The archive stays in ``orders`` for offline inspection. A rejected
 insert or revision conflict requires operator review. Preserve the archive
 and check broker identity before resuming.
 
+Each normalized fill includes ``execution_time`` as a BSON date for the
+:ref:`offline-flex-audit`. The callback receipt time can differ. The audit
+indexes belong on the offline copy. Live recovery needs no archive scan.
+
 Custom order savers must filter before decoding. Implement ``has_orders()``
 as a bounded existence check for startup with an empty state collection.
 Custom Book savers implement synchronous ``read``, ``replace_book`` and
