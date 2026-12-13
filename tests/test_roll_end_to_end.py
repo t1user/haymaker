@@ -242,7 +242,7 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
 
 @pytest.mark.parametrize("reverse_during_roll", [False, True])
 async def test_signal_roll_preserves_position_and_pending_reversal(
-    rolling, reverse_during_roll
+    rolling, reverse_during_roll, order_saver
 ):
     """Replacement protection precedes continuation; pending OPEN stays distinct."""
     runtime, broker, controller, (old, active, next_) = rolling
@@ -311,6 +311,6 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
     assert len(set(broker.references)) == len(broker.submitted)
     assert all(broker.references)
     assert broker.references == [
-        runtime.book.orders.by_id(trade.order.orderId).orderRef
+        order_saver.read({"orderId": trade.order.orderId})[0]["orderRef"]
         for trade in broker.submitted
     ]

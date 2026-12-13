@@ -163,6 +163,7 @@ class Controller(Atom):
     def __post_init__(self) -> None:
         Atom.__init__(self)
         self.book.on_persistence_failure(self.disable_trading)
+        self.book.on_order_eviction(self.check_commission_completion)
         self._broker_account = self.book.account
         if reason := self.book.safety.review_reason:
             self.disable_trading(reason)
@@ -310,7 +311,7 @@ class Controller(Atom):
     def verify_broker_account(
         self, positions: tuple[ibi.Position, ...], fills: list[ibi.Fill] | None = None
     ) -> None:
-        """Enforce the process's single account across reconnects and order history."""
+        """Enforce the process's single account across reconnects and resident orders."""
         accounts = set(self.ib.managedAccounts())
         accounts.update(fill.execution.acctNumber for fill in fills or ())
         accounts.update(close.account for close in self.book.safety.pending())
@@ -666,16 +667,21 @@ class Controller(Atom):
             raise OrderIdentityError("Broker returned a conflicting orderRef")
         self.register_order(
             trade,
+            generated_reference=True,
             role=metadata.role,
             execution_model_name=metadata.execution_model_name,
             signal_key=metadata.signal_key,
             position_id=metadata.position_id,
             params=metadata.params,
         )
-        trade.filledEvent += partial(
-            self.log_trade,
-            reason=str(role),
-            signal_key=signal_key or execution_model_name,
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            filledEvent=partial(
+                self.log_trade,
+                reason=str(role),
+                signal_key=signal_key or execution_model_name,
+            ),
         )
         return trade
 
@@ -688,10 +694,12 @@ class Controller(Atom):
         signal_key: str | None = None,
         position_id: str | None = None,
         params: Mapping[str, Any] | None = None,
+        generated_reference: bool = False,
     ) -> OrderInfo:
         """Persist complete submission evidence before later broker callbacks."""
 
         info = OrderInfo(
+            generated_reference=generated_reference,
             trade=trade,
             role=role,
             submitted_at=datetime.datetime.now(datetime.timezone.utc),
@@ -788,7 +796,9 @@ class Controller(Atom):
             if info.role == StandardOrderRole.MANUAL:
                 if trade.orderStatus.status == ibi.OrderStatus.Filled:
                     # IB can deliver terminal status before the execution callback.
-                    asyncio.get_running_loop().call_soon(self.check_manual_status, info)
+                    asyncio.get_running_loop().call_soon(
+                        self._check_manual_order, info.orderId
+                    )
                 else:
                     self.check_manual_status(info)
 
@@ -863,14 +873,8 @@ class Controller(Atom):
                 # The incoming Trade may itself be the mutated resident object.
                 # Preserve the last accepted order document in that case.
                 info = None
-            elif info is None and trade.order.orderId:
-                info = OrderInfo(
-                    trade=trade,
-                    role=StandardOrderRole.UNKNOWN,
-                    execution_model_name="unknown",
-                    submitted_at=datetime.datetime.now(datetime.UTC),
-                    params={"observed_fill": misc.tree(fill)},
-                )
+            # An absent ID may already identify an archived order. Keep
+            # unmatched evidence in execution_safety without an unsafe insert.
             if not trade.order.orderId:
                 log.error(
                     "Cannot persist unknown orderId=0 trade; execution requires review"
@@ -892,7 +896,9 @@ class Controller(Atom):
                 info.trade.isDone()
                 or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
             ):
-                asyncio.get_running_loop().call_soon(self.check_manual_status, info)
+                asyncio.get_running_loop().call_soon(
+                    self._check_manual_order, info.orderId
+                )
 
     def _finish_manual_close(self, close: ManualClose) -> None:
         try:
@@ -1204,6 +1210,10 @@ class Controller(Atom):
         )
         self.book.admit_manual_close(info, close, fill)
         return info
+
+    def _check_manual_order(self, order_id: int) -> None:
+        if info := self.book.orders.by_id(order_id):
+            self.check_manual_status(info)
 
     def check_manual_status(self, info: OrderInfo) -> None:
         """Latch cancelled remainders without reversing already accepted fills."""

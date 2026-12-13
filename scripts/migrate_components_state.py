@@ -28,7 +28,8 @@ from haymaker.book import (
     OrderInfo,
 )
 from haymaker.misc import decode_tree, tree
-from haymaker.saver import AbstractBaseSaver
+from haymaker.saver import AbstractBaseSaver, create_order_indexes
+from haymaker.book.persistence import book_metadata
 
 MIGRATION_ID = "dev-to-book"
 COLLECTION_IDENTITIES = {
@@ -184,6 +185,8 @@ def convert_order(
         "clientId": trade.order.clientId,
         "permId": trade.order.permId,
         "orderRef": trade.order.orderRef,
+        "generated_reference": False,
+        "terminated": False,
         "trade": tree(trade),
         "trade_log": tree(trade.log),
         "role": role,
@@ -207,7 +210,7 @@ def convert_order(
     }
     if "accounted_exec_ids" in document:
         result["legacy_accounted_exec_ids"] = list(document["accounted_exec_ids"])
-    OrderInfo.decode(result)
+    result["terminated"] = OrderInfo.decode(result)._incomplete_reason() is None
     return result
 
 
@@ -470,6 +473,9 @@ class _ValidationSaver(AbstractBaseSaver):
         }
         self.identity = identity
 
+    def has_orders(self) -> bool:
+        return bool(self.documents)
+
     def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
         previous = self.documents.get(document[self.identity])
         if (previous is None and expected is not None) or (
@@ -505,15 +511,11 @@ def _validate_restoration(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Restore real Book accounting using isolated savers and inspect identities."""
     state_saver = _ValidationSaver(states, "state_key")
-    book = Book(
-        order_saver=_ValidationSaver(orders, "orderId"),
-        state_saver=state_saver,
-        save_async=False,
-        restore=True,
-    )
+    _require_unique([row for row in orders if row["permId"]], "permId")
     fill_keys: set[str] = set()
     accounts: set[str] = set()
-    for info in book.orders.query():
+    for document in orders:
+        info = OrderInfo.decode(document)
         if info.trade.order.account:
             accounts.add(info.trade.order.account)
         for record in info.fills:
@@ -526,6 +528,18 @@ def _validate_restoration(
                 accounts.add(record.execution.acctNumber)
     if len(accounts) > 1:
         raise ValueError("Source contains more than one account/subaccount")
+    metadata = book_metadata(
+        mode=ExecutionMode.SIGNAL.value, account=next(iter(accounts), None)
+    )
+    state_saver.save({**metadata, "revision": "validation"})
+    book = Book(
+        order_saver=_ValidationSaver(
+            [row for row in orders if not row["terminated"]], "orderId"
+        ),
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
+    )
     for document in states:
         expected = SignalExecutionState.decode(document)
         restored = book.positions._for_signal(expected.signal_key)
@@ -534,7 +548,6 @@ def _validate_restoration(
                 f"Book restoration changes legacy signal {expected.signal_key!r}"
             )
     _validate_legacy_protection(book)
-    book.publish_identity(mode=ExecutionMode.SIGNAL, account=next(iter(accounts), None))
     restored_states = list(state_saver.read())
     return {
         "validated": True,
@@ -836,7 +849,7 @@ def migrate(
         "blotter": len(original["blotter"]),
     }
     if apply:
-        target["orders"].create_index("orderId", unique=True)
+        create_order_indexes(target["orders"])
         target["orders"].create_index("migration_key", unique=True, sparse=True)
         target["state"].create_index("state_key", unique=True)
         target["state"].create_index("migration_key", unique=True, sparse=True)
@@ -847,14 +860,15 @@ def migrate(
             identity_field="orderId",
         )
         _upsert_documents(
-            target["state"],
-            states,
-            identity_field="state_key",
-        )
-        _upsert_documents(
             target["blotter"],
             blotter,
             identity_field="migration_key",
+        )
+        # Publish book:current last so an interrupted copy cannot look empty.
+        _upsert_documents(
+            target["state"],
+            sorted(states, key=lambda row: row["state_key"] == "book:current"),
+            identity_field="state_key",
         )
         _verify_written_target(target, converted)
         report["target_verified"] = True

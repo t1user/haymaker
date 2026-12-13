@@ -79,6 +79,7 @@ class OrderSync:
 
     def run(self) -> Self:
         """Rebind verified Trades and account only resident executions."""
+        self.book.compare_session()
         for info in self.book.orders.query():
             self._observe(info.trade)
             if info.trade.isDone():
@@ -87,6 +88,7 @@ class OrderSync:
             self._rebind(trade)
         self.handle_inactive_trades()
         self.recover_terminal_orders()
+        self.book.session_compared()
         return self
 
     def handle_inactive_trades(self) -> None:
@@ -116,6 +118,7 @@ class OrderSync:
 
     def resolve_completed_trades(self, completed: list[ibi.Trade]) -> None:
         """Validate completed orders before binding any replacement Trade."""
+        self.book.compare_session()
         known = {}
         for trade in completed:
             if trade.isDone() and (info := self._observe(trade)) is not None:
@@ -129,6 +132,7 @@ class OrderSync:
                 self._bind_terminal(info, terminal)
                 self.unresolved.remove(trade)
         self.recover_terminal_orders()
+        self.book.session_compared()
 
     def recover_terminal_orders(self) -> None:
         """Keep the highest verified expectation even across status regressions."""

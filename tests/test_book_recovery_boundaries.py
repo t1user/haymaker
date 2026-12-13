@@ -13,9 +13,10 @@ from runtime_helpers import replace_signal_state, signal_execution_state
 from test_book import fill, order_info, trade
 
 from haymaker.async_wrappers import QueueDrainTimeoutError, QueueProcessingError
-from haymaker.book import Book, persistence
+from haymaker.book import Book, OrderInfo, persistence
 from haymaker.book.manual import ManualClose
 from haymaker.controller import Controller
+from haymaker.controller.sync_routines import OrderSync
 from haymaker.saver import MongoSaver
 
 
@@ -243,7 +244,7 @@ async def test_failed_evidence_write_stops_dependent_projections(
     book.apply_fill(opening, fill(opening))
     with pytest.raises(QueueProcessingError):
         await book.close()
-    writes.assert_not_called()
+    assert [call.args[0]["state_type"] for call in writes.call_args_list] == ["book"]
 
 
 @pytest.mark.parametrize(
@@ -298,7 +299,7 @@ def test_fill_commit_boundaries(book, order_saver, state_saver, monkeypatch, sto
     assert events == steps[: steps.index(stop) + 1]
     assert not book.order_write_confirmed(1)
     if stop == "before":
-        assert state_saver.read({}) == []
+        assert list(state_saver.store["state"]) == ["book:current"]
         assert not order_saver.read({})[0]["fills"]
         recovered = restore(order_saver, state_saver)
         assert recovered.apply_fill(opening, record)
@@ -332,7 +333,7 @@ def test_invalid_replay_preserves_pending_evidence(
         patch.setattr(order_saver, "save", Mock(side_effect=RuntimeError("crash")))
         with pytest.raises(RuntimeError, match="crash"):
             book.apply_fill(opening, fill(opening))
-    (slot,) = state_saver.read({})
+    (slot,) = state_saver.read({"state_key": "pending_write_targets"})
     if damage == "revision":
         order_saver.read({})[0]["revision"] = "foreign"
     elif damage == "payload":
@@ -341,7 +342,7 @@ def test_invalid_replay_preserves_pending_evidence(
         slot["targets"][-1][damage] = "unrelated"
     with pytest.raises((ValueError, RuntimeError)):
         restore(order_saver, state_saver)
-    assert state_saver.read({}) == [slot]
+    assert state_saver.read({"state_key": "pending_write_targets"}) == [slot]
     assert not order_saver.read({})[0]["fills"]
 
 
@@ -354,7 +355,7 @@ def test_oversized_fill_never_prepares_or_splits(
     with pytest.raises(ValueError, match="BSON limit"):
         book.apply_fill(opening, fill(opening))
     assert not order_saver.read({})[0]["fills"]
-    assert not state_saver.read({})
+    assert list(state_saver.store["state"]) == ["book:current"]
     assert not book.order_write_confirmed(1)
     with pytest.raises(QueueProcessingError):
         book.check_writable()
@@ -387,8 +388,9 @@ def test_large_reset_marker_blocks_incomplete_startup(
             ).prepare_live_writes()
     else:
         book.clear_state()
-        assert len(state_saver.read({})) == 3
-        assert all(not row["state"] for row in state_saver.read({}))
+        rows = state_saver.read({"state_type": "portfolio"})
+        assert len(rows) == 3
+        assert all(not row["state"] for row in rows)
         restore(order_saver, state_saver)
 
 
@@ -458,6 +460,7 @@ async def test_failure_disables_controller_before_shutdown(
     controller = runtime.bind_controller(Controller(trader=runtime.trader))
     opening = trade()
     book.save_order(order_info(opening))
+    assert await wait_for_condition(lambda: book.order_write_confirmed(1))
     monkeypatch.setattr(state_saver, "save", Mock(side_effect=RuntimeError("failed")))
     book.apply_fill(opening, fill(opening))
     book.apply_fill(opening, fill(opening, exec_id="second"))
@@ -512,3 +515,143 @@ def test_mongo_replays_bson_slot_after_targets_before_clear(monkeypatch):
     assert recovered.positions.filled_quantity(opening.contract) == 1
     assert not state.read({"state_key": "pending_write_targets"})
     assert orders.read({})[0]["submitted_at"].utcoffset().total_seconds() == 0
+
+
+@pytest.mark.parametrize("late", ["commission", "quantity"])
+async def test_termination_waits_for_current_revision(
+    order_saver, state_saver, monkeypatch, late
+):
+    """Stop the owner write and both markers on the worker side of confirmation."""
+    book = Book(order_saver=order_saver, state_saver=state_saver)
+    current = trade()
+    info = book.save_order(order_info(current))
+    assert await wait_for_condition(lambda: book.order_write_confirmed(1))
+    entered = [Event() for _ in range(3)]
+    release = [Event() for _ in range(3)]
+    write_order = order_saver.replace_book
+    write_state = state_saver.replace_book
+    markers = []
+
+    def pause(index):
+        entered[index].set()
+        assert release[index].wait(5)
+
+    def state(document, expected):
+        if document.get("state_type") == "signal_execution" and not entered[0].is_set():
+            pause(0)
+        write_state(document, expected)
+
+    def order(document, expected):
+        if document["terminated"]:
+            markers.append(expected)
+            pause(len(markers))
+        write_order(document, expected)
+
+    monkeypatch.setattr(order_saver, "replace_book", order)
+    monkeypatch.setattr(state_saver, "replace_book", state)
+    current.orderStatus.status = "Cancelled"
+    current.orderStatus.filled = 1
+    item = fill(current)
+    try:
+        book.apply_fill(current, item)
+        assert await wait_for_condition(entered[0].is_set)
+        assert not markers and not book.order_write_confirmed(1)
+        assert book.orders.by_perm_id(101) is info
+        release[0].set()
+        assert await wait_for_condition(entered[1].is_set)
+        assert restore(order_saver, state_saver).orders.by_id(1) is not None
+        assert book.orders.by_id(1) is info
+        if late == "commission":
+            report = ibi.CommissionReport(execId=item.execution.execId, commission=3)
+            assert book.update_commission(current, item, report)
+            assert not book.update_commission(current, item, report)
+        else:
+            current.orderStatus.filled = 2
+            book.rebind_trade(current)
+        release[1].set()
+        if late == "quantity":
+            assert await wait_for_condition(lambda: book.order_write_confirmed(1))
+            assert book.orders.by_id(1) is info
+            assert not order_saver.read({"orderId": 1})[0]["terminated"]
+            assert info.execution_gap()
+            book.apply_fill(current, fill(current, exec_id="extra"))
+        assert await wait_for_condition(entered[2].is_set)
+        assert book.orders.by_id(1) is info
+        assert book.orders.by_perm_id(101) is info
+        assert not book.order_write_confirmed(1)
+        assert not order_saver.read({"orderId": 1})[0]["terminated"]
+    finally:
+        for event in release:
+            event.set()
+        await book.close()
+    assert len(set(markers)) == 2
+    assert info.terminated
+    assert not book.orders.query() and not book.orders._bound
+    assert book.orders.by_perm_id(101) is None
+    assert not book._writer.required and ("orders", 1) not in book._writer._revisions
+    fresh = restore(order_saver, state_saver)
+    assert not fresh.orders.query()
+    assert fresh.positions.filled_quantity(current.contract) == (
+        2 if late == "quantity" else 1
+    )
+    (archived,) = order_saver.read({"terminated": True})
+    if late == "commission":
+        assert OrderInfo.decode(archived).fills[0].commission_report == report
+
+
+async def test_failed_termination_keeps_order_and_disables_trading(
+    atom_runtime_factory, order_saver, state_saver, monkeypatch
+):
+    book = Book(order_saver=order_saver, state_saver=state_saver)
+    runtime = atom_runtime_factory(book_=book)
+    controller = runtime.bind_controller(Controller(trader=runtime.trader))
+    write = order_saver.replace_book
+
+    def fail_marker(document, expected):
+        if document["terminated"]:
+            raise RuntimeError("marker failed")
+        write(document, expected)
+
+    monkeypatch.setattr(order_saver, "replace_book", fail_marker)
+    current = trade()
+    current.orderStatus.status = "ApiCancelled"
+    info = book.save_order(order_info(current))
+    with pytest.raises(QueueProcessingError):
+        await book.close()
+    assert controller._trading_disabled
+    assert book.orders.by_id(1) is info and not info.terminated
+    fresh = restore(order_saver, state_saver)
+    assert fresh.outstanding_orders()["session"][0] == 1
+    monkeypatch.setattr(order_saver, "replace_book", write)
+    OrderSync(ibi.IB(), fresh).run()
+    assert not fresh.orders.query()
+    assert not restore(order_saver, state_saver).orders.query()
+
+
+def test_empty_store_can_start_without_schema_marker(order_saver, state_saver):
+    assert not restore(order_saver, state_saver).orders.query()
+
+
+@pytest.mark.parametrize("damage", ["missing", "old", "incomplete"])
+def test_archive_requires_current_schema_marker(book, order_saver, state_saver, damage):
+    current = trade()
+    current.orderStatus.status = "Cancelled"
+    book.save_order(order_info(current))
+    assert order_saver.read({"terminated": True})
+    metadata = state_saver.store["state"]["book:current"]
+    if damage == "missing":
+        state_saver.store["state"].clear()
+    elif damage == "old":
+        metadata["schema_version"] = 1
+    else:
+        metadata["schema_version"] = None
+    with pytest.raises(ValueError, match="schema"):
+        restore(order_saver, state_saver)
+
+
+@pytest.mark.parametrize("fields", [{}, {"terminated": 0}, {"terminated": "false"}])
+def test_writer_requires_boolean_termination_flag(order_saver, state_saver, fields):
+    writer = persistence.PersistenceWriter(order_saver, state_saver)
+    with pytest.raises(ValueError, match="Invalid Book termination flag"):
+        writer.save(order_saver, {"orderId": 1, **fields})
+    assert not order_saver.has_orders()

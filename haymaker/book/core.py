@@ -44,6 +44,8 @@ from .persistence import (
     DEFAULT_ORDER_COLLECTION_NAME,
     DEFAULT_STATE_COLLECTION_NAME,
     utc_now,
+    BOOK_SCHEMA_VERSION,
+    book_metadata,
     PersistenceWriter,
 )
 
@@ -131,10 +133,22 @@ class Book:
         self.portfolios = PortfolioStateStore(state_saver, self._writer)
         self.blotter = blotter
         self.max_rejected_orders = max_rejected_orders
+        self._writer.on_confirm = self._confirmed
+        self._order_saver = order_saver
+        self._on_eviction: Callable[[OrderInfo], None] | None = None
         self._restored = restore
         if restore:
             self._writer.recover()
-            self._restore_documents(order_saver.read({}), state_saver.read({}))
+            states = state_saver.read({})
+            markers = [row for row in states if row.get("state_key") == "book:current"]
+            if len(markers) != 1 and (states or order_saver.has_orders()):
+                raise ValueError("Missing or ambiguous Book schema marker")
+            if markers and (
+                markers[0].get("schema_version") != BOOK_SCHEMA_VERSION
+                or markers[0].get("state_type") != "book"
+            ):
+                raise ValueError("Unsupported Book schema")
+            self._restore_documents(order_saver.read({"terminated": False}), states)
         if save_async:
             self._writer.enable_async()
 
@@ -185,8 +199,6 @@ class Book:
     ) -> None:
         """Dispatch each physical document once, before cross-state verification."""
         self.orders._restore(order_documents)
-        for document in order_documents:
-            self._writer.remember("orders", document)
         loaders: dict[str, Callable[[Mapping[str, Any]], None]] = {
             "execution_safety": self.safety._restore,
             "signal_execution": self.positions._restore_signal,
@@ -216,8 +228,6 @@ class Book:
             self.portfolios._clear(cleared_at)
 
     def _restore_metadata(self, data: Mapping[str, Any]) -> None:
-        if data["schema_version"] != 1:
-            raise ValueError("Unsupported Book schema")
         self._reset_at = data["reset_at"]
         if self._reset_at is not None:
             aware_datetime(self._reset_at, "reset_at")
@@ -260,17 +270,11 @@ class Book:
     def _save_metadata(self) -> None:
         self._writer.save(
             self._state_saver,
-            {
-                "state_type": "book",
-                "state_key": "book:current",
-                "scope": "current",
-                "schema_version": 1,
-                "execution_mode": (
-                    self.execution_mode.value if self.execution_mode else None
-                ),
-                "account": self.account,
-                "reset_at": self._reset_at,
-            },
+            book_metadata(
+                mode=self.execution_mode.value if self.execution_mode else None,
+                account=self.account,
+                reset_at=self._reset_at,
+            ),
         )
 
     def _member_key(self, contract: ibi.Contract) -> str:
@@ -343,11 +347,7 @@ class Book:
             if signal.target_quantity and signal.target_contract:
                 self._member_key(signal.target_contract)
         for info in self.orders.query():
-            if info.trade.isDone() and not (
-                info.discrepancy
-                or info.review_reason
-                or (info.report_ready_at is None and info.required_quantity)
-            ):
+            if info._incomplete_reason() is None:
                 continue
             if info.signal_key:
                 if isinstance(info.trade.contract, ibi.Bag):
@@ -471,17 +471,125 @@ class Book:
         info = self.orders.match_trade(trade)
         if info is None:
             return None
-        if info.trade is not trade and info.trade.isDone() and info.trade.fills:
+        if (
+            info.trade is not trade
+            and info.trade.fills
+            and (info.trade.isDone() or trade.isDone())
+        ):
             self.recover_terminal_executions(info)
         self.orders._rebind(info, trade)
         return info
 
-    def prune_order(self, order_id: int) -> None:
-        """Retire working status while preserving evidence and accounted quantity."""
-        info = self.orders.by_id(order_id)
-        if info is not None:
-            info.trade.orderStatus.status = ibi.OrderStatus.Cancelled
-            self.save_order(info)
+    def bind_order_events(
+        self, trade: ibi.Trade, owner: object, **callbacks: Any
+    ) -> None:
+        """Attach listeners to the current Trade until rebind or eviction.
+
+        Args:
+            trade: Current broker object for a resident order.
+            owner: Hashable key identifying one set of listeners.
+            **callbacks: Trade event names mapped to their callbacks.
+        """
+        info = self.orders.match_trade(trade)
+        if info is None or info.trade is not trade or owner in info._bindings:
+            return
+        bindings = info._bindings[owner] = []
+        for name, callback in callbacks.items():
+            event = getattr(trade, name)
+            event.connect(callback)
+            bindings.append((event, callback))
+
+    def on_order_eviction(self, callback: Callable[[OrderInfo], None]) -> None:
+        """Register Controller cleanup for confirmed terminations."""
+        self._on_eviction = callback
+
+    def _outstanding_reason(self, info: OrderInfo) -> str | None:
+        if info._awaiting_session:
+            return "session"
+        if reason := info._incomplete_reason():
+            return reason
+        if not info._unchanged_trade(info.trade):
+            return "unconfirmed"
+        for close in self.safety.pending():
+            if info.orderId in close.exit_ids or (
+                close.order_id == info.orderId and not close.flat
+            ):
+                return "manual"
+        for roll in self.rolls.all(active_only=True):
+            if info.orderId in roll.old_protection_order_ids:
+                return "roll"
+            if (
+                info.orderId == roll.roll_order_id
+                and roll.stage == FutureRollStage.ROLL_ORDER_ACTIVE
+            ):
+                return "roll"
+            if (
+                info.orderId
+                in (
+                    roll.replacement_stop_order_id,
+                    roll.replacement_take_profit_order_id,
+                )
+                and not roll.replacement_filled
+            ):
+                return "roll"
+        if (
+            not self._writer.order_confirmed(info.orderId)
+            or self._writer.recovery_sequence > self._writer.acknowledged
+        ):
+            return "storage"
+        return None
+
+    def outstanding_orders(self) -> dict[str, tuple[int, float]]:
+        """Summarize orders still in memory.
+
+        Returns:
+            Each reason mapped to its count and oldest submission age in seconds.
+            A commission wait has complete execution quantities but lacks a fee.
+        """
+        result: dict[str, tuple[int, float]] = {}
+        now = utc_now()
+        for info in self.orders.query():
+            reason = self._outstanding_reason(info) or "storage"
+            count, oldest = result.get(reason, (0, 0.0))
+            result[reason] = count + 1, max(
+                oldest, (now - info.submitted_at).total_seconds()
+            )
+        return result
+
+    def compare_session(self) -> None:
+        """Keep session candidates resident until cached fills have been checked."""
+        for info in self.orders.query():
+            info._awaiting_session = True
+
+    def session_compared(self) -> None:
+        """Release restored orders after checking session executions and quantities."""
+        for info in self.orders.query():
+            if info._awaiting_session:
+                info._awaiting_session = False
+                self._finalize(info)
+
+    def _finalize(self, info: OrderInfo) -> None:
+        if self._outstanding_reason(info) is None:
+            self._writer.save(self._order_saver, {**info.encode(), "terminated": True})
+
+    def _confirmed(self, sequence: int, orders: dict[int, bool]) -> None:
+        """Ignore superseded acknowledgements, including stale final markers."""
+        for key, terminated in orders.items():
+            if self._writer.required.get(key) != sequence:
+                continue
+            info = self.orders.by_id(key)
+            assert info is not None
+            if terminated:
+                info.terminated = True
+                self.orders._evict(info)
+                self._writer.forget_order(info.orderId)
+                if self._on_eviction:
+                    self._on_eviction(info)
+            else:
+                self._finalize(info)
+        if sequence == self._writer.recovery_sequence:
+            for info in self.orders.query():
+                self._finalize(info)
 
     def update_position(self, position: SignalPosition) -> SignalPosition:
         """Update filled exposure while preserving its target and protection."""

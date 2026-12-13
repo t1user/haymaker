@@ -15,7 +15,7 @@ from signal_execution_harness import (
 )
 
 from haymaker.base import Pipe
-from haymaker.book import Book
+from haymaker.book import Book, OrderInfo
 from haymaker.blotter import Blotter
 from haymaker.components import (
     BinarySignalProcessor,
@@ -204,7 +204,7 @@ async def test_manual_close_stays_flat_until_new_target_after_restart(
 
 @pytest.mark.parametrize("terminal", [False, True])
 async def test_commissions_survive_suspended_broker_work_and_restart(
-    entry_path, restart_entry, terminal
+    entry_path, restart_entry, order_saver, terminal
 ):
     """Every fill's late report persists while rolling/recovery is suspended."""
     runtime, broker, _, _ = entry_path
@@ -216,12 +216,15 @@ async def test_commissions_survive_suspended_broker_work_and_restart(
     await broker.commission(trade, second)
     fresh, _, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
-    records = fresh.book.orders.by_id(trade.order.orderId).fills
+    assert (fresh.book.orders.by_id(trade.order.orderId) is None) == terminal
+    records = OrderInfo.decode(
+        order_saver.read({"orderId": trade.order.orderId})[0]
+    ).fills
     assert [record.commission_report.commission for record in records] == [1.25, 1.25]
 
 
 async def test_terminal_commissions_recovered_from_history_without_callbacks(
-    entry_path, restart_entry
+    entry_path, restart_entry, order_saver
 ):
     """A completed known order is still swept for late per-fill commissions."""
     runtime, broker, _, _ = entry_path
@@ -238,7 +241,7 @@ async def test_terminal_commissions_recovered_from_history_without_callbacks(
     assert await controller.run() is SyncOutcome.OK
     assert [
         record.commission_report.commission
-        for record in fresh.book.orders.by_id(1).fills
+        for record in OrderInfo.decode(order_saver.read({"orderId": 1})[0]).fills
     ] == [1.25, 1.25]
     assert await controller.sync() is SyncOutcome.OK
     assert len(blotter.blotter) == 1
@@ -271,7 +274,10 @@ async def test_terminal_fill_recovery_uses_available_evidence(
         return
     assert await controller.run() is SyncOutcome.OK
     for book in (fresh.book, restart_entry(fresh, replacement)[0].book):
-        (record,) = book.orders.by_id(opening.order.orderId).fills
+        assert book.orders.by_id(opening.order.orderId) is None
+        (record,) = OrderInfo.decode(
+            order_saver.read({"orderId": opening.order.orderId})[0]
+        ).fills
         assert record.execution.execId == execution.execution.execId
         assert record.commission_report.commission == 1.25
         assert book.positions.filled_quantity(opening.contract) == 3
@@ -386,7 +392,10 @@ async def test_recovery_between_leg_submissions(
         signal_key="alpha",
         position_id=state.position_id,
     )
-    del order_saver.store["orders"][1]
+    for item in broker.submitted[0].fills:
+        await broker.commission(broker.submitted[0], item)
+    assert order_saver.store["orders"][1]["terminated"]
+    assert runtime.book.orders.by_id(1) is None
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     expected_count = 2 if surviving_role == StandardOrderRole.STOP_LOSS else 3
@@ -466,8 +475,11 @@ async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_s
     await broker.fill(broker.submitted[0])
     broker.cancelOrder(broker.submitted[1].order)
     await settle_events()
-    del order_saver.store["orders"][1]
-    del order_saver.store["orders"][2]
+    for item in broker.submitted[0].fills:
+        await broker.commission(broker.submitted[0], item)
+    assert order_saver.store["orders"][1]["terminated"]
+    assert runtime.book.orders.by_id(1) is None
+    assert order_saver.store["orders"][2]["terminated"]
     fresh, replacement, controller, model = restart_entry(runtime, broker)
     controller.missing_brackets = "warn"
     assert await controller.run() is SyncOutcome.OK
@@ -633,7 +645,10 @@ async def test_initial_brackets_without_resident_entry(
     await broker.fill(entry, 1, price=100)
     assert runtime.book.protection.for_signal("alpha").entry_price is None
     await broker.fill(entry, 2, price=106, notify_filled=False)
-    del order_saver.store["orders"][1]
+    for item in broker.submitted[0].fills:
+        await broker.commission(broker.submitted[0], item)
+    assert order_saver.store["orders"][1]["terminated"]
+    assert runtime.book.orders.by_id(1) is None
     fresh, replacement, controller, model = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     assert fresh.book.orders.by_id(1) is None
@@ -659,7 +674,10 @@ async def test_custom_trade_extraction_requires_resident_entry(
 
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0], notify_filled=False)
-    del order_saver.store["orders"][1]
+    for item in broker.submitted[0].fills:
+        await broker.commission(broker.submitted[0], item)
+    assert order_saver.store["orders"][1]["terminated"]
+    assert runtime.book.orders.by_id(1) is None
     _, replacement, _, model = restart_entry(runtime, broker)
     model.stop = CustomStop(2)
     with pytest.raises(RuntimeError, match="requires a resident entry Trade"):

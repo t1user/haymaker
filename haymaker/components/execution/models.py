@@ -67,7 +67,6 @@ class ExecutionModel(Atom, ABC):
         self.controller = runtime.controller
         self.controller.register_execution_mode(self.mode)
         self._started_generation = -1
-        self._bound_trades: dict[int, ibi.Trade] = {}
         self.targetReachedEvent = ibi.Event("targetReachedEvent")
         self.targetReachedEvent += self.feedbackEvent.emit
         self._reached: dict[str | int, tuple[datetime, float]] = {}
@@ -150,11 +149,9 @@ class ExecutionModel(Atom, ABC):
     ) -> None:
         """Bind callbacks once for the current live Trade object."""
 
-        if self._bound_trades.get(trade.order.orderId) is trade:
-            return
-        self._bound_trades[trade.order.orderId] = trade
-        trade.filledEvent += filled
-        trade.cancelledEvent += cancelled
+        self.book.bind_order_events(
+            trade, id(self), filledEvent=filled, cancelledEvent=cancelled
+        )
 
 
 class SerialTargetExecutionModel(ExecutionModel):

@@ -85,6 +85,7 @@ async def test_timeout_logs_once_and_late_report_still_completes(
     await asyncio.sleep(0.01)
     count, age = controller.outstanding_commissions()
     assert count == 1 and age > 0
+    assert runtime.book.outstanding_orders()["commission"][0] == 1
     assert caplog.text.count("Incomplete trade after commission timeout") == 1
     assert blotter.blotter == []
     assert not controller._trading_disabled
@@ -95,6 +96,7 @@ async def test_timeout_logs_once_and_late_report_still_completes(
     assert len(blotter.blotter) == 1
     assert not controller._commission_waits
     assert controller.outstanding_commissions() == (0, 0)
+    assert runtime.book.orders.by_id(current.order.orderId) is None
 
 
 async def test_report_recovery_uses_durable_commissions_without_new_ib_reports(
@@ -268,11 +270,12 @@ def test_terminal_fallback_recovers_offsetting_executions_even_when_net_matches(
     saves = Mock(wraps=order_saver.save)
     monkeypatch.setattr(order_saver, "save", saves)
     assert OrderSync(broker, book).run().recovered_terminal_fills
-    assert all(info.fills for info in book.orders.query())
+    assert not book.orders.query()
+    assert len(order_saver.read({"terminated": True})) == 2
     assert book.positions.by_contract() == {}
-    assert saves.call_count == 2
+    assert saves.call_count == 4
     assert not OrderSync(broker, book).run().recovered_terminal_fills
-    assert saves.call_count == 2
+    assert saves.call_count == 4
 
 
 @pytest.mark.parametrize("in_place", [False, True])
@@ -405,8 +408,8 @@ async def test_ambiguous_manual_close_does_not_guess_a_signal(controller_runtime
     item.execution.acctNumber = "test"
     controller.onExecDetailsEvent(current, item)
     assert controller._trading_disabled
-    assert runtime.book.orders.by_id(-1).review_reason
-    assert runtime.book.orders.by_id(-1).signal_key is None
+    assert runtime.book.safety.review_reason
+    assert runtime.book.orders.by_id(-1) is None
     assert trader.cancelled == []
     for signal_key in ("alpha", "beta"):
         assert runtime.book.positions._for_signal(signal_key).filled_quantity == 1
@@ -576,12 +579,14 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     assert terminal.order.orderId == 81586
     assert terminal.order.orderRef == "saved"
     assert sync.recovered_terminal_fills
-    assert not book.apply_fill(terminal, terminal.fills[0])
+    assert book.orders.by_id(81586) is None
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     assert not OrderSync(broker, restored).run().recovered_terminal_fills
-    info = restored.orders.by_id(81586)
+    assert restored.orders.by_id(81586) is None
+    info = OrderInfo.decode(order_saver.read({"orderId": 81586})[0])
+    assert info.terminated
     assert info.orderRef == "saved"
     assert [record.execution for record in info.fills] == [expected]
     assert restored.positions.filled_quantity(original.contract) == 1
@@ -739,6 +744,7 @@ async def test_duplicate_execution_can_add_a_fee_without_moving_quantity(
     item.commissionReport.execId = "once"
     runtime.ib.execDetailsEvent.emit(current, item)
     assert controller.outstanding_commissions() == (0, 0)
+    assert runtime.book.orders.by_id(current.order.orderId) is None
     saved = order_saver.read({})[0]
     assert OrderInfo.decode(saved).fills[0].commission_report == item.commissionReport
     runtime.ib.execDetailsEvent.emit(current, item)
@@ -804,12 +810,22 @@ async def test_resident_offsetting_gaps_share_one_refresh(
     cache = []
     for key, side in enumerate(("BUY", "SELL"), 1):
         saved = trade(order_id=key, side=side)
-        saved.orderStatus.status = "Cancelled"
         runtime.book.save_order(order_info(saved, signal_key=None))
+        # Crash after saving the cancellation but before its termination marker.
+        saved.orderStatus.status = "Cancelled"
+        row = order_saver.store["orders"][key]
+        row.update(
+            order_info(
+                saved, signal_key=None, contract_spec_key=row["contract_spec_key"]
+            ).encode()
+        )
         observed = deepcopy(saved)
         observed.orderStatus.filled = 1
         session.append(observed)
         executions.append(fill(observed, exec_id=str(key)))
+    runtime.book = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
     set_broker_state(controller, monkeypatch, trades=tuple(session))
     ib = runtime.ib
     monkeypatch.setattr(ib, "fills", lambda: cache)
@@ -834,11 +850,14 @@ async def test_resident_offsetting_gaps_share_one_refresh(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     for book in (runtime.book, restored):
-        assert [info.required_quantity for info in book.orders.query()] == [1, 1]
-        assert [len(info.fills) for info in book.orders.query()] == [
-            int(returned >= 1),
-            int(returned == 2),
-        ]
+        assert [info.orderId for info in book.orders.query()] == list(
+            range(returned + 1, 3)
+        )
+        assert all(
+            info.required_quantity == 1 and not info.fills
+            for info in book.orders.query()
+        )
+        assert len(order_saver.read({"terminated": True})) == returned
         assert book.positions.filled_quantity(saved.contract) == int(returned == 1)
     if returned == 2:
         before = runtime.book.mutation_number
@@ -849,7 +868,7 @@ async def test_resident_offsetting_gaps_share_one_refresh(
 
 @pytest.mark.parametrize("second", [False, True])
 async def test_cancelled_bag_requires_balanced_leg_ratios(
-    controller_runtime, monkeypatch, second
+    controller_runtime, monkeypatch, second, order_saver, state_saver
 ):
     runtime, controller, _ = controller_runtime
     current = trade()
@@ -860,9 +879,17 @@ async def test_cancelled_bag_requires_balanced_leg_ratios(
         ]
     )
     current.orderStatus.status = "Cancelled"
-    info = runtime.book.save_order(
-        order_info(current, signal_key=None, role="LIQUIDATION")
+    order_saver.save(
+        {
+            **order_info(current, signal_key=None, role="LIQUIDATION").encode(),
+            "revision": "prior",
+        }
     )
+    runtime.book.publish_identity(account="test")
+    runtime.book = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    info = runtime.book.orders.by_id(1)
     session = deepcopy(current)
     session.orderStatus.filled = 1
     cache = [fill(trade(), quantity=2)]
@@ -1098,6 +1125,55 @@ async def test_sync_zero_id_then_fee_only_wait(
     monkeypatch.setattr(ib, "fills", lambda: [item])
     assert await controller.sync() is SyncOutcome.OK
     assert controller.outstanding_commissions() == (0, 0)
+    assert runtime.book.orders.by_id(info.orderId) is None
     assert runtime.book.positions.filled_quantity(saved.contract) == 1
     assert len(info.fills) == 1
     ib.reqExecutionsAsync.assert_not_called()
+
+
+async def test_retired_offsets_never_reopen_on_sync(
+    controller_runtime, order_saver, state_saver, monkeypatch
+):
+    runtime, controller, _ = controller_runtime
+    session = []
+    for key, side in enumerate(("BUY", "SELL"), 1):
+        saved = trade(order_id=key, side=side)
+        saved.orderStatus.status = "Cancelled"
+        runtime.book.save_order(order_info(saved, signal_key=None))
+        saved.orderStatus.filled = 1
+        saved.fills.append(fill(saved, exec_id=str(key)))
+        session.append(saved)
+    assert not runtime.book.orders.query()
+    read = order_saver.read
+
+    def filtered(query):
+        assert query == {"terminated": False}
+        return read(query)
+
+    monkeypatch.setattr(order_saver, "read", filtered)
+    runtime.book = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    for saver in (order_saver, state_saver):
+        monkeypatch.setattr(
+            saver, "read", Mock(side_effect=AssertionError("runtime read"))
+        )
+    set_broker_state(
+        controller,
+        monkeypatch,
+        trades=tuple(session),
+        fills=tuple(t.fills[0] for t in session),
+    )
+    monkeypatch.setattr(runtime.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
+    for _ in range(2):
+        assert await controller.sync() is SyncOutcome.OK
+        assert not runtime.book.orders.query()
+    runtime.ib.reqExecutionsAsync.assert_not_awaited()
+    controller.onCommissionReport(
+        session[0], session[0].fills[0], session[0].fills[0].commissionReport
+    )
+    assert not controller._trading_disabled
+    controller.onExecDetailsEvent(session[0], session[0].fills[0])
+    assert controller._trading_disabled and runtime.book.safety.review_reason
+    assert not runtime.book.orders.query()
+    assert len(read({"terminated": True})) == 2

@@ -101,7 +101,12 @@ class QueueRunner(Generic[T]):
     def _ensure_accepting_work(self) -> None:
         """Raise when this queue can no longer accept work."""
 
-        if self._closed:
+        # A DRAIN acknowledgement may enqueue its dependent final write.
+        if self._closed and not (
+            self.shutdown_policy is QueueShutdownPolicy.DRAIN
+            and self._worker_task is not None
+            and asyncio.current_task() is self._worker_task
+        ):
             raise RuntimeError(f"{self!s} is closed")
         if (
             self.shutdown_policy is QueueShutdownPolicy.DRAIN
@@ -157,6 +162,8 @@ class QueueRunner(Generic[T]):
                         self._discard_pending()
                         break  # Kill the worker task
                 finally:
+                    # An idle worker must release the last completed payload.
+                    del data
                     self._queue.task_done()
         except asyncio.CancelledError:
             log.debug(f"{self!s} cancelled.")

@@ -3060,11 +3060,10 @@ async def test_orphan_cache_vs_live_execution(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     assert restored.safety.review_reason
-    if order_id:
-        assert restored.orders.by_id(order_id).review_reason
-        assert restored.orders.by_id(order_id).signal_key is None
-    else:
-        assert restored.orders.by_id(0) is None
+    assert restored.orders.by_id(order_id) is None
+    assert state_saver.read({"state_key": "execution_safety:current"})[0]["review"][
+        "fill"
+    ]
     runtime.book = restored
     restarted = Controller(trader=trader, position_mismatch_policy="correct")
     assert await restarted.sync() is SyncOutcome.FAILED

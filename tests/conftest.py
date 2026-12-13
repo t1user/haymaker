@@ -112,6 +112,9 @@ class FakeMongoSaver(AbstractBaseSaver):
         else:
             self.store[self.collection] = []
 
+    def has_orders(self):
+        return bool(self.store[self.collection])
+
     def replace_book(self, document, expected):
         store = self.store[self.collection]
         key = document[self.query_key]

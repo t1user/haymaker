@@ -958,9 +958,11 @@ exits. Book keeps their IDs and the position ID in
 ``execution_safety:current`` until cancellation is confirmed and a fresh broker
 position comparison succeeds. The holding stays flat until a new target.
 
-Inspect ``review_reason`` on the order and the observed evidence in
-``execution_safety:current`` before offline repair. Neither restarting nor
-``position_mismatch_policy: correct`` clears a review. Known orders continue
+Inspect the observed evidence in ``execution_safety:current`` and any
+``review_reason`` on a resident order before offline repair. An unmatched
+execution stays in the safety record because its ID may already be archived.
+Neither restarting nor ``position_mismatch_policy: correct`` clears a review.
+Known orders continue
 to receive fills and fees while trading is disabled. A cached fill or completed
 Trade alone cannot establish a new order. Reconciliation checks active orders
 and net positions independently.
@@ -996,6 +998,26 @@ A **terminal order** has a recorded IB order status of ``Filled``,
 ``Cancelled``, or ``ApiCancelled``. A cancelled order may have partial
 fills, and commission reports can still be pending when an order becomes
 terminal.
+
+Book queries return resident orders only. The stored ``active`` flag describes
+broker work. A separate ``terminated`` flag records completion of accounting.
+Book checks restored orders against the broker session before retirement.
+A confirmed cancellation without executions due needs no fee. A partial
+cancellation requires all executed quantity and the corresponding fees.
+Book waits for any dependent recovery state and the latest evidence write
+before submitting the final marker. Only confirmation of that revision
+releases the order. A newer observation supersedes a pending marker.
+
+Use ``book.outstanding_orders()`` for counts by reason and the oldest age
+in seconds since submission. Each unresolved order consumes memory and
+adds startup work, including orders waiting only for fees. No timeout
+removes them. Investigate persistent gaps and review rejected writes before
+resuming trading.
+
+A crash can lose evidence that has yet to reach storage. Reconciliation
+does not reopen archived orders. Offsetting historical executions can leave
+the broker net unchanged and escape operational checks. Review those cases
+offline. An unexplained live execution still stops trading.
 
 Book retains the largest filled quantity reported for each known order.
 A ``Filled`` status requires the entire order size. A later cancellation or a

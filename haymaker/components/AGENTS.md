@@ -116,6 +116,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   Rebind callbacks to current live Trades during recovery. Defer broker work
   until Controller finishes synchronous accounting. Recheck current ownership,
   targets and roll state before acting. Handle deferred failures explicitly.
+  Attach Trade listeners with `book.bind_order_events`. Book disconnects them
+  on rebind and confirmed termination. Use current state for deferred work
+  when a completed order has already left Book.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct

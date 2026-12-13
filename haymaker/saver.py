@@ -30,6 +30,10 @@ class AbstractBaseSaver(ABC):
     @abstractmethod
     def read(self, key=None, /, *args: Any) -> Any: ...
 
+    def has_orders(self) -> bool:
+        """Check for any order without loading history when metadata is missing."""
+        raise NotImplementedError
+
     def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
         """Replace one Book document at the expected revision or retry its own revision.
 
@@ -143,6 +147,24 @@ class CsvSaver(AbstractBaseFileSaver):
             return list(reader)
 
 
+def create_order_indexes(collection: Any) -> None:
+    """Provision Book indexes before trading or writing converted orders."""
+    collection.create_index([("orderId", 1)], unique=True)
+    collection.create_index(
+        [("terminated", 1)], partialFilterExpression={"terminated": False}
+    )
+    reference_filter = {"generated_reference": True, "orderRef": {"$gt": ""}}
+    indexes = collection.index_information()
+    existing = indexes.get("orderRef_1", {})
+    if (
+        not existing.get("unique")
+        or existing.get("partialFilterExpression") != reference_filter
+    ):
+        collection.create_index(
+            [("orderRef", 1)], unique=True, partialFilterExpression=reference_filter
+        )
+
+
 class MongoSaver(AbstractBaseSaver):
     def __init__(
         self,
@@ -176,12 +198,17 @@ class MongoSaver(AbstractBaseSaver):
             )
         self.query_key = query_key
 
-        if self.query_key:
+        if self.query_key == "orderId" and tz_aware:
+            create_order_indexes(self.collection)
+        elif self.query_key:
             # `query_key` has to be unique, subsequent writes to the same key
             # have to be updates
             self.collection.create_index([(self.query_key, 1)], unique=True)
         else:
             self.collection.create_index([("timestamp", -1)])
+
+    def has_orders(self) -> bool:
+        return self.collection.find_one({}, {"_id": 1}) is not None
 
     def replace_book(self, document: dict[str, Any], expected: str | None) -> None:
         """Apply a guarded absolute replacement, bypassing best-effort save."""

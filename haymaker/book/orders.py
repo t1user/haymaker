@@ -259,6 +259,7 @@ class OrderInfo:
         required_quantity: Largest verified quantity due in normalized executions.
         discrepancy: Latest unresolved broker absence and its position context.
         report_ready_at: First complete report instant with the local UTC offset.
+        generated_reference: Whether Controller assigned the reference on submission.
         trade_log: Observed IB log entries, retained across Trade replacement.
     """
 
@@ -277,6 +278,12 @@ class OrderInfo:
     required_quantity: float = 0.0
     discrepancy: dict[str, Any] | None = None
     report_ready_at: datetime | None = None
+    generated_reference: bool = False
+    terminated: bool = field(default=False, init=False)
+    _awaiting_session: bool = field(default=False, init=False, repr=False)
+    _bindings: dict[object, list[tuple[Any, Any]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     report_offered: bool = field(default=False, init=False, repr=False)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
     _applied_fill_keys: set[str] = field(default_factory=set, repr=False)
@@ -340,6 +347,53 @@ class OrderInfo:
             # Explicit legs must balance even when IB also supplied the BAG.
             return True
         return quantity < self.required_quantity
+
+    def _incomplete_reason(self) -> str | None:
+        """Classify normalized evidence identically during conversion and trading."""
+        if self.review_reason or self.discrepancy or self.role == "UNKNOWN":
+            return "review"
+        if not self.trade.isDone():
+            return "working" if self.active else "unconfirmed"
+        if self.pending_commissions or self.execution_gap():
+            return "execution"
+        records = {record.deduplication_key: record for record in self.fills}
+        if (
+            len(records) != len(self.fills)
+            or self._applied_fill_keys != records.keys()
+            or not self.legacy_accounted_exec_ids.issubset(records)
+        ):
+            return "execution"
+        if any(
+            not valid_trade_fill(self.trade, record.to_fill())
+            or not math.isfinite(record.execution.shares)
+            or record.execution.shares <= 0
+            or not math.isfinite(record.execution.price)
+            for record in self.fills
+        ):
+            return "execution"
+        for fill in self.trade.fills:
+            if valid_trade_fill(self.trade, fill):
+                record = records.get(_execution_key(self.trade, fill))
+                if record is None or not record._same_execution(fill):
+                    return "execution"
+        if not self.fills:
+            return (
+                "execution"
+                if self.trade.orderStatus.status == ibi.OrderStatus.Filled
+                else None
+            )
+        trade = self.report_trade()
+        if not commission_fills(trade):
+            return "execution"
+        if commission_reports(trade) is None:
+            return "commission"
+        return None
+
+    def _disconnect(self) -> None:
+        for bindings in self._bindings.values():
+            for event, callback in bindings:
+                event.disconnect(callback)
+        self._bindings.clear()
 
     def report_trade(self) -> ibi.Trade:
         """Pair observed status and diagnostics with normalized executions only."""
@@ -437,6 +491,8 @@ class OrderInfo:
         """Check evidence that may arrive with an otherwise duplicate callback."""
         return (
             self.trade is trade
+            and self.orderId == trade.order.orderId
+            and self.clientId == trade.order.clientId
             and self.permId == trade.order.permId
             and self.orderRef == trade.order.orderRef
             and self._captured_status == trade.orderStatus
@@ -564,6 +620,8 @@ class OrderInfo:
         else:
             params = tree(params)
         return {
+            "terminated": self.terminated,
+            "generated_reference": self.generated_reference,
             "orderId": self.orderId,
             "clientId": self.clientId,
             "orderRef": self.orderRef,
@@ -602,6 +660,11 @@ class OrderInfo:
             raise ValueError(
                 "Book order lacks signal attribution; standalone conversion required"
             )
+        if (
+            type(data.get("terminated")) is not bool
+            or type(data.get("generated_reference")) is not bool
+        ):
+            raise ValueError("Invalid Book order schema")
         trade = decode_tree(data["trade"])
         params = dict(data.get("params", {}))
         if data["role"] in {"OPEN", "CLOSE"} and isinstance(
@@ -617,6 +680,7 @@ class OrderInfo:
                 decode_tree(data["trade_log"]) if "trade_log" in data else trade.log
             ),
             role=str(data["role"]),
+            generated_reference=data["generated_reference"],
             review_reason=data["review_reason"],
             required_quantity=data["required_quantity"],
             discrepancy=data["discrepancy"],
@@ -649,6 +713,7 @@ class OrderInfo:
             data["orderRef"],
         ):
             raise OrderIdentityError("Stored order identity disagrees with Trade")
+        info.terminated = data["terminated"]
         # Do not resubmit all completed history after a cold start.
         info.report_offered = info.report_ready_at is not None
         info._captured_status = replace(trade.orderStatus)
@@ -674,6 +739,8 @@ class OrderStore:
 
     def _put(self, info: OrderInfo) -> None:
         """Persist order evidence before the coordinator updates holdings."""
+        if info.terminated:
+            raise ValueError("Cannot reopen a terminated order")
         if not info.orderId:
             raise ValueError("Cannot persist an order with orderId 0")
         previous = self.match_trade(info.trade)
@@ -701,6 +768,13 @@ class OrderStore:
         self._writer.save(self._saver, info.encode())
         self._index_order(info)
 
+    def _evict(self, info: OrderInfo) -> None:
+        info._disconnect()
+        del self._items[info.orderId]
+        del self._bound[id(info.trade)]
+        if info.permId:
+            del self._by_perm_id[info.permId]
+
     def _index_order(self, info: OrderInfo) -> None:
         self._items[info.orderId] = info
         self._bound[id(info.trade)] = info
@@ -710,12 +784,16 @@ class OrderStore:
     def _restore(self, order_documents: Sequence[Mapping[str, Any]]) -> None:
         """Reject ambiguous records before restoring execution state."""
         for document in order_documents:
+            if document.get("terminated") is not False:
+                raise ValueError("Order saver did not filter unfinished orders")
             info = OrderInfo.decode(document)
+            info._awaiting_session = True
             if not info.orderId:
                 raise ValueError("Persisted order must have a non-zero orderId")
             if self.match_trade(info.trade) is not None:
                 raise OrderIdentityError(f"Duplicate orderId={info.orderId}")
             self._index_order(info)
+            self._writer.remember("orders", document)
 
     def match_trade(self, trade: ibi.Trade) -> OrderInfo | None:
         """Find a resident order by broker IDs without changing either Trade.
@@ -759,6 +837,7 @@ class OrderStore:
         # lose MongoSaver's priority comparison against the prior document.
         info._persistence_priority = info.priority
         if info.trade is not trade:
+            info._disconnect()
             info._capture_rebound_log(trade)
             del self._bound[id(info.trade)]
             info.trade = trade
@@ -786,7 +865,7 @@ class OrderStore:
         execution_model_name: str | None = None,
         active_only: bool = False,
     ) -> tuple[OrderInfo, ...]:
-        """Query persisted orders using any supported attribution fields."""
+        """Query resident orders using any supported attribution fields."""
 
         con_id = contract.conId if contract is not None else None
         return tuple(

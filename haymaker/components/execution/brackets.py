@@ -884,12 +884,21 @@ class BracketExecutionModel(ExecutionModel):
 
         if trade.filled() < trade.order.totalQuantity:
             return
-        self._defer(self._complete_entry, trade)
+        info = self.book.orders.match_trade(trade)
+        if info is not None and info.trade is trade:
+            self._defer(self._complete_entry, info.orderId, info.position_id)
 
-    def _complete_entry(self, trade: ibi.Trade) -> None:
+    def _complete_entry(self, order_id: int, position_id: str | None) -> None:
         """Install protection before resuming a newer close or reversal target."""
+        state = self.book.positions.for_signal(self.signal_key)
+        if state is None or state.position_id != position_id:
+            return
         try:
-            self.ensure_entry_brackets(trade)
+            info = self.book.orders.by_id(order_id)
+            if info is None:
+                self.recover_protection()
+            else:
+                self.ensure_entry_brackets(info.trade)
         except Exception as exc:
             self.controller.disable_trading(
                 f"Initial bracket installation failed for {self.signal_key!r}: {exc}"

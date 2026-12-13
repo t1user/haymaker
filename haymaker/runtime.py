@@ -297,6 +297,8 @@ class LiveRuntime:
 
         assert self.mongo_service is not None
         options = dict(settings)
+        # Only an explicit cold start may skip the filtered startup read.
+        options.setdefault("restore", True)
         if options.get("save_async", True) is not True:
             raise ValueError("Live book.save_async must be true")
         order_collection_name = options.pop(

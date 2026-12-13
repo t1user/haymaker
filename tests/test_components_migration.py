@@ -105,6 +105,8 @@ def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
     assert converted["clientId"] == 2
     assert converted["permId"] == 99
     assert converted["orderRef"] == reference
+    assert converted["terminated"] is True
+    assert not converted["generated_reference"]
     assert converted["pending_commissions"] == []
     assert converted["required_quantity"] == trade.order.totalQuantity
     assert converted["discrepancy"] is None
@@ -252,6 +254,9 @@ class FakeCollection:
 
     def count_documents(self, query):
         return len(self.find(query))
+
+    def index_information(self):
+        return {}
 
     def create_index(self, *args, **kwargs):
         return None
@@ -510,7 +515,8 @@ def test_models_collection_copy_preserves_source_and_restores_existing_protectio
     assert book.protection.for_signal("alpha").entry_price is None
     assert book.positions._for_signal("alpha").protection_inputs["range"] == 17
     assert book.positions.blocked_direction("locked") == -1
-    assert not book.apply_fill(book.orders.by_id(7).trade, legacy_trade().fills[0])
+    assert book.orders.by_id(7) is None
+    assert order_saver.read({"orderId": 7})[0]["terminated"]
     stop = book.orders.by_id(8).trade
     stop.orderStatus.status = ibi.OrderStatus.Filled
     stop.orderStatus.filled = 1
@@ -847,6 +853,9 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
         source_stopped=True,
         apply=True,
     )
+    index = client["fresh"]["orders"].index_information()["terminated_1"]
+    assert index["key"] == [("terminated", 1)]
+    assert index["partialFilterExpression"] == {"terminated": False}
     book = Book(
         order_saver=MongoSaver(
             "orders",
@@ -865,7 +874,8 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
         restore=True,
         save_async=False,
     )
-    book.save_order(book.orders.by_id(7))
+    assert book.orders.by_id(7) is None
+    book.save_order(book.orders.by_id(8))
     with pytest.raises(RuntimeError, match="runtime-written"):
         migrate(client, source_database="legacy", target_database="fresh")
     for source in ("new-a", "new-b"):
@@ -873,7 +883,7 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
             signal_execution_state(signal_key=source, execution_model_name="new")
         )
     for order_id in (20, 21):
-        client["fresh"]["orders"].insert_one({"orderId": order_id})
+        client["fresh"]["orders"].insert_one({"orderId": order_id, "terminated": False})
         client["fresh"]["blotter"].insert_one({"order_id": order_id})
     assert client["fresh"]["state"].count_documents({}) == 4
     assert {
@@ -890,3 +900,14 @@ def test_conversion_rejects_conflicting_order_identity(field):
         convert_order(
             {"trade": tree(legacy_trade()), field: "conflict"}, source_database="legacy"
         )
+
+
+def test_conversion_keeps_missing_fees_resident():
+    trade = legacy_trade()
+    trade.fills[0].commissionReport.execId = ""
+    document = convert_order(
+        {"strategy": "alpha", "action": "OPEN", "trade": tree(trade)},
+        source_database="legacy",
+    )
+    assert not document["active"] and document["terminated"] is False
+    assert not document["generated_reference"]

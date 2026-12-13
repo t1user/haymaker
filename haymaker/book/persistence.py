@@ -35,6 +35,27 @@ Document = dict[str, Any]
 Destination = tuple[str, str | int]
 
 
+BOOK_SCHEMA_VERSION = 2
+
+
+def book_metadata(
+    *,
+    mode: str | None = None,
+    account: str | None = None,
+    reset_at: datetime | None = None,
+) -> Document:
+    """Identify a current Book even before strategy composition or account verification."""
+    return {
+        "state_type": "book",
+        "state_key": "book:current",
+        "scope": "current",
+        "schema_version": BOOK_SCHEMA_VERSION,
+        "execution_mode": mode,
+        "account": account,
+        "reset_at": reset_at,
+    }
+
+
 def utc_now() -> datetime:
     """Return an aware timestamp for an accounting state mutation."""
     return datetime.now(timezone.utc)
@@ -43,6 +64,8 @@ def utc_now() -> datetime:
 def _destination(collection: str, document: Mapping[str, Any]) -> Destination:
     if collection == "orders":
         key = document.get("orderId")
+        if type(document.get("terminated")) is not bool:
+            raise ValueError("Invalid Book termination flag")
         if type(key) is not int or not key:
             raise ValueError("Invalid Book orderId")
         return collection, key
@@ -86,6 +109,8 @@ class PersistenceWriter:
         self._changes: dict[Destination, Document] | None = None
         self._revisions: dict[Destination, str] = {}
         self._provenance: dict[Destination, Document] = {}
+        self.on_confirm: Callable[[int, dict[int, bool]], None] | None = None
+        self.recovery_sequence = 0
         self.sequence = 0
         self.acknowledged = 0
         self.required: dict[int, int] = {}
@@ -109,6 +134,12 @@ class PersistenceWriter:
                 )
                 if name in document
             }
+
+    def forget_order(self, key: int) -> None:
+        """Release guards only after the final revision has committed."""
+        self.required.pop(key, None)
+        self._revisions.pop(("orders", key), None)
+        self._provenance.pop(("orders", key), None)
 
     def recover(self, *, replay: bool = True) -> None:
         """Finish a prepared operation before any owner reads its collection."""
@@ -201,9 +232,12 @@ class PersistenceWriter:
         try:
             yield
             if self._changes:
-                self._submit(self._changes, reset)
+                changes = self._changes
+                # Synchronous confirmations can submit a separate final marker.
+                self._changes = None
+                self._submit(changes, reset)
         except Exception as exc:
-            if self._changes:
+            if self._changes or self._changes is None:
                 self._fail(exc)
             raise
         finally:
@@ -217,6 +251,9 @@ class PersistenceWriter:
             self._changes[_destination(collection, document)] = document
 
     def _submit(self, changes: dict[Destination, Document], reset: bool) -> None:
+        metadata: Destination = ("state", "book:current")
+        if metadata not in self._revisions and metadata not in changes:
+            changes[metadata] = book_metadata()
         revision = uuid4().hex
         targets = []
         total_bytes = 0
@@ -256,16 +293,27 @@ class PersistenceWriter:
                 marker = {"state_key": _RESET, "revision": revision}
         self.sequence += 1
         sequence = self.sequence
+        orders: dict[int, bool] = {}
         for destination in changes:
             self._revisions[destination] = revision
             if destination[0] == "orders":
-                self.required[int(destination[1])] = sequence
+                order_id = int(destination[1])
+                orders[order_id] = changes[destination]["terminated"]
+                self.required[order_id] = sequence
+            elif str(destination[1]).startswith(("roll:", "execution_safety:")):
+                self.recovery_sequence = sequence
 
         def complete(error: Exception | None) -> None:
             if error is not None:
                 self._fail(error)
             else:
                 self.acknowledged = sequence
+                if self.on_confirm and self._failure is None:
+                    try:
+                        self.on_confirm(sequence, orders)
+                    except Exception as exc:
+                        self._fail(exc)
+                        raise
 
         if self._queue is None:
             self._commit(targets, revision, marker)

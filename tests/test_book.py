@@ -312,7 +312,9 @@ def test_restart_needs_no_completed_orders(
     opening = trade()
     book.save_order(order_info(opening, signal_key=signal_key))
     book.apply_fill(opening, fill(opening))
-    order_saver.store["orders"].clear()
+    opening.orderStatus.status = "Cancelled"
+    book.rebind_trade(opening)
+    assert not book.orders.query()
     monkeypatch.setattr(
         state_saver, "save", Mock(side_effect=AssertionError("unexpected repair"))
     )
@@ -320,7 +322,9 @@ def test_restart_needs_no_completed_orders(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )
     assert recovered.positions.by_contract() == {opening.contract: 1}
-    (document,) = state_saver.read()
+    (document,) = state_saver.read(
+        {"state_type": "signal_execution" if signal_key else "contract_execution"}
+    )
     assert "applied_fill_keys" not in document and "filled_quantity" not in document
     assert document["positions"][0]["filled_quantity"] == 1
 
@@ -458,9 +462,9 @@ async def test_contract_position_saves_follow_evidence_on_critical_queue(
     await book.close()
     kinds = [kind for kind, document in writes]
     assert kinds == (
-        ["order", "contract_execution", "order", "contract_execution"]
+        ["order", "contract_execution", "book", "order", "contract_execution"]
         if signal_key is None
-        else ["order", "order", "signal_execution"]
+        else ["order", "book", "order", "signal_execution"]
     )
     assert writes[-2][1]["fills"][0]["deduplication_key"] == "exec-1"
     assert writes[-1][1]["positions"][0]["filled_quantity"] == 1
@@ -1035,7 +1039,9 @@ def test_flat_identity_and_correction_survive_restart(book, order_saver, state_s
     assert read_positions(state_saver) == {1: 1}
     with pytest.raises(ValueError, match="predates"):
         book.apply_fill(opening, late)
-    order_saver.store["orders"].clear()
+    opening.orderStatus.status = "Cancelled"
+    book.rebind_trade(opening)
+    assert not book.orders.query()
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )
@@ -1091,7 +1097,7 @@ def test_contract_execution_rejects_duplicate_and_overlapping_holdings(
     opening = trade()
     book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening))
-    [owner] = state_saver.read()
+    [owner] = state_saver.read({"state_type": "contract_execution"})
     with pytest.raises(ValueError, match="duplicate position"):
         ContractExecutionState.decode({**owner, "positions": owner["positions"] * 2})
 

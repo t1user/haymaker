@@ -134,7 +134,7 @@ def execution_fill(trade, quantity, exec_id):
             price=100,
             time=datetime.now(timezone.utc),
         ),
-        commissionReport=ibi.CommissionReport(execId=exec_id),
+        commissionReport=ibi.CommissionReport(),
         time=datetime.now(timezone.utc),
     )
 

@@ -152,8 +152,15 @@ and distinguish pre-existing failures from regressions.
   called by components or Controller. All owners share `PersistenceWriter`;
   never give them separate queues. Before the normal collection reads, check
   `reset_in_progress` and replay the single `pending_write_targets` slot in
-  `state`. Then read each collection once, restore execution owners and validate
-  membership after qualification. Reconnect keeps the running Book.
+  `state`. Load current state, verify schema 2 and use one filtered order
+  read with `{"terminated": false}`. If state is empty, use `has_orders()`
+  to distinguish a new installation from a missing schema marker. Haymaker
+  is the sole writer. Validate boolean `terminated` on writes and in offline
+  conversion. Do not inspect archived flags at startup. Keep the full unique
+  `orderId` index, a single-field partial index on `terminated` filtered to
+  false and the partial unique index on generated nonempty `orderRef` values.
+  Validate ownership after qualification. Reconnect and periodic sync use
+  the running Book without accounting reads.
   SyncCoordinator chooses safe broker corrections; SignalExecutionState defines their
   field changes and Book persists their accounting effects.
 - Persist complete Trade diagnostics and authoritative normalized
@@ -218,7 +225,17 @@ and distinguish pre-existing failures from regressions.
   apply absolute replacements and clear the matching slot last. Confirm on the
   loop before drain completes. Only the latest required sequence confirms an
   order. The first failure disables trading and stops dependent writes.
-  Oversized resets use a durable marker and individually confirmed replacements.
+- Broker terminal status alone cannot retire an order. Compare restored orders
+  with session evidence first. Check the highest verified quantity, normalized
+  executions, actual fees and outstanding manual or roll dependencies. Queue
+  `terminated: true` only after the latest required write succeeds. A newer
+  change writes false and supersedes the pending marker. Release resident
+  indexes, listeners, timers and write guards only on current confirmation.
+  Keep rejection counts and IB session data. Never retain historical identities,
+  age out missing fees or reopen the archive. A rejected write requires review.
+  Preserve unmatched live evidence in `execution_safety:current`. An absent
+  ID may already belong to an archived order.
+- Oversized resets use a durable marker and individually confirmed replacements.
   An interrupted oversized reset blocks startup pending offline completion and
   fresh broker flatness verification. Never split a fill.
   Deduplicate fills on the resident order and save the resulting absolute owner

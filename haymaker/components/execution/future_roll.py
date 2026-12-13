@@ -97,7 +97,6 @@ class FutureRollExecutor(ABC):
         )
         self.completedEvent = ev.Event("futureRollCompleted")
         self._controller: Controller | None = None
-        self._bound_trades: dict[int, ibi.Trade] = {}
 
     def __str__(self) -> str:
         """Return stable executor name and implementation class."""
@@ -208,12 +207,11 @@ class FutureRollExecutor(ABC):
             self.onRollFilledEvent(trade, state.series_key)
 
     def _bind_roll(self, trade: ibi.Trade, series_key: str) -> None:
-        if self._bound_trades.get(trade.order.orderId) is trade:
-            return
-        self._bound_trades[trade.order.orderId] = trade
-        trade.filledEvent += partial(self.onRollFilledEvent, series_key=series_key)
-        trade.cancelledEvent += partial(
-            self.onRollCancelledEvent, series_key=series_key
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            filledEvent=partial(self.onRollFilledEvent, series_key=series_key),
+            cancelledEvent=partial(self.onRollCancelledEvent, series_key=series_key),
         )
 
     def _roll_info(self, state: RollState) -> OrderInfo | None:
@@ -245,13 +243,13 @@ class FutureRollExecutor(ABC):
     def onRollFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Advance after IB reports a complete roll Fill."""
 
-        self._defer(self._finish_roll_fill, trade, series_key)
+        self._defer(self._finish_roll_fill, trade.order.orderId, series_key)
 
-    def _finish_roll_fill(self, trade: ibi.Trade, series_key: str) -> None:
+    def _finish_roll_fill(self, order_id: int, series_key: str) -> None:
         state = self.book.rolls.for_series(series_key)
         if state is None or state.stage is not FutureRollStage.ROLL_FILLED:
             return
-        if state.roll_order_id == trade.order.orderId:
+        if state.roll_order_id == order_id:
             self.advance(state)
 
     def _defer(self, callback: Callable[..., object], *args: object) -> None:
@@ -455,15 +453,13 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         self._submit_roll(planned, participant)
 
     def _bind_adjustment(self, trade: ibi.Trade, series_key: str) -> None:
-        key = -trade.order.orderId
-        if self._bound_trades.get(key) is trade:
-            return
-        self._bound_trades[key] = trade
-        trade.filledEvent += partial(
-            self.onAdjustmentFilledEvent, series_key=series_key
-        )
-        trade.cancelledEvent += partial(
-            self.onAdjustmentCancelledEvent, series_key=series_key
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            filledEvent=partial(self.onAdjustmentFilledEvent, series_key=series_key),
+            cancelledEvent=partial(
+                self.onAdjustmentCancelledEvent, series_key=series_key
+            ),
         )
 
     def onAdjustmentFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
@@ -727,15 +723,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         )
 
     def _bind_adjustment(self, trade: ibi.Trade, series_key: str) -> None:
-        key = -trade.order.orderId
-        if self._bound_trades.get(key) is trade:
-            return
-        self._bound_trades[key] = trade
-        trade.filledEvent += partial(
-            self.onAdjustmentFilledEvent, series_key=series_key
-        )
-        trade.cancelledEvent += partial(
-            self.onAdjustmentCancelledEvent, series_key=series_key
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            filledEvent=partial(self.onAdjustmentFilledEvent, series_key=series_key),
+            cancelledEvent=partial(
+                self.onAdjustmentCancelledEvent, series_key=series_key
+            ),
         )
 
     def onAdjustmentFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
@@ -873,12 +867,14 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
         if not info.active:
             return
-        if self._bound_trades.get(info.orderId) is not info.trade:
-            self._bound_trades[info.orderId] = info.trade
-            info.trade.cancelledEvent += partial(
-                self.onProtectionCancelledEvent,
-                series_key=series_key,
-            )
+        self.book.bind_order_events(
+            info.trade,
+            (id(self), "cancel"),
+            cancelledEvent=partial(
+                self.onProtectionCancelledEvent, series_key=series_key
+            ),
+        )
+
         self.controller.cancel(info.trade)
 
     def onProtectionCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
@@ -904,7 +900,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     return
                 self._cancel_protection(info, state.series_key)
                 # A synchronous cancellation can already have advanced the roll.
-                if self.book.rolls.for_series(state.series_key) is not state:
+                current = self.book.rolls.for_series(state.series_key)
+                if current is not state:
+                    if (
+                        current
+                        and current.stage == FutureRollStage.CANCELLING_PROTECTION
+                    ):
+                        self._defer(self._continue_cancellation, current)
                     return
             return
         self._install_stop(state)
@@ -968,20 +970,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         self._continue_stop_installation(installed)
 
     def _bind_stop(self, trade: ibi.Trade, state: RollState) -> None:
-        if self._bound_trades.get(-trade.order.orderId) is trade:
-            return
-        self._bound_trades[-trade.order.orderId] = trade
-        trade.statusEvent += partial(
-            self.onReplacementStopStatusEvent,
-            series_key=state.series_key,
+        callback = partial(
+            self.onReplacementStopStatusEvent, series_key=state.series_key
         )
-        trade.filledEvent += partial(
-            self.onReplacementStopStatusEvent,
-            series_key=state.series_key,
-        )
-        trade.cancelledEvent += partial(
-            self.onReplacementStopStatusEvent,
-            series_key=state.series_key,
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            statusEvent=callback,
+            filledEvent=callback,
+            cancelledEvent=callback,
         )
 
     def _replacement_info(

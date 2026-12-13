@@ -178,8 +178,10 @@ class FakeController:
 
         self.cancelled.append(trade)
         trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        self.book.rebind_trade(trade)
-        trade.cancelledEvent.emit(trade)
+        # Keep both broker events in the same turn before acknowledgement.
+        with self.book._writer.operation():
+            self.book.rebind_trade(trade)
+            trade.cancelledEvent.emit(trade)
         return trade
 
 
@@ -237,9 +239,14 @@ def apply_fill(book, trade: ibi.Trade, quantity: float, exec_id: str) -> None:
     if trade.orderStatus.remaining == 0:
         trade.orderStatus.status = ibi.OrderStatus.Filled
         trade.orderStatus.avgFillPrice = fill.execution.price
+    # Deliver the fee after Trade listeners, as in the live callback sequence.
+    report = fill.commissionReport
+    fill = fill._replace(commissionReport=ibi.CommissionReport())
+    trade.fills[-1] = fill
     book.apply_fill(trade, fill)
     if trade.orderStatus.status == ibi.OrderStatus.Filled:
         trade.filledEvent.emit(trade)
+    book.update_commission(trade, fill, report)
 
 
 def test_cached_roll_mismatch_requests_reconciliation_without_blocking(book):
@@ -276,7 +283,7 @@ def persist_contract_position(
     order = ibi.MarketOrder(
         "BUY" if quantity > 0 else "SELL",
         abs(quantity),
-        orderId=1 + len(book.orders.query()),
+        orderId=contract.conId,
     )
     order.permId = order.orderId + 1000
     trade = ibi.Trade(
@@ -1017,11 +1024,7 @@ def test_contract_execution_series_can_hold_an_existing_destination_position(boo
 
 
 def restore_unfinished(book, order_saver, state_saver):
-    """Simulate retirement using only the fake saver's unfinished documents."""
-    orders = order_saver.store["orders"]
-    for info in book.orders.query():
-        if info.trade.isDone() and not info.execution_gap():
-            orders.pop(info.orderId)
+    """Restore directly from the archive and current state."""
     fresh = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
@@ -1208,7 +1211,7 @@ def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_sa
     combo = controller.trades[-1]
     combo.filledEvent.clear()
     apply_fill(book, combo, 2, "contract-bag")
-    order_saver.store["orders"].clear()
+    assert not book.orders.query()
     fresh = Book(
         contract_registry=book.contract_registry,
         order_saver=order_saver,

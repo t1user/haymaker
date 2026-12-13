@@ -170,9 +170,32 @@ Keep the process stopped, preserve the evidence, verify and finish the
 remaining reset work offline, and obtain fresh broker confirmation that the
 account is flat before clearing the marker under operator review.
 
+Book schema 2 requires ``book:current`` in ``state`` and a boolean
+``terminated`` on every order. A new installation may start with both
+collections empty. Book writes the marker with its first change. A missing
+marker on a populated store or an unsupported version blocks restoration.
+Haymaker is the sole writer. The persistence writer and offline converter
+validate ``terminated``. Startup skips archived orders and relies on that
+validation.
+
+Build the indexes offline during conversion before deployment. Keep full
+unique indexes on ``orderId`` and ``state_key`` in their respective collections.
+The single-field partial index on ``terminated`` uses
+``partialFilterExpression={"terminated": False}``. It contains one entry per
+unfinished order. A partial unique index on ``orderRef`` covers generated
+nonempty references. Imported references may repeat.
+
+After pending replay Book reads current state and requests only
+``{"terminated": false}`` from the order saver. Reconnect and periodic sync
+use memory. The archive stays in ``orders`` for offline inspection. A rejected
+insert or revision conflict requires operator review. Preserve the archive
+and check broker identity before resuming.
+
+Custom order savers must filter before decoding. Implement ``has_orders()``
+as a bounded existence check for startup with an empty state collection.
 Custom Book savers implement synchronous ``read``, ``replace_book`` and
-``clear_book_marker``. Use unique ``orderId`` and ``state_key`` indexes and
-preserve aware UTC dates. With ``MongoSaver``, set ``tz_aware=True``.
+``clear_book_marker``. Preserve aware UTC dates. With ``MongoSaver``, set
+``tz_aware=True``.
 A replacement must match the expected revision or the same operation's
 revision on replay. A missing expected revision permits only a new insert or
 an identical retry. Confirm each replacement and each deletion of a matching
@@ -198,7 +221,7 @@ Reading current positions from MongoDB
 Read only the ``state`` collection. These are persisted Book quantities. Queued
 writes can lag the running Book and IB's live net can differ from both.
 
-#. Read ``book:current`` and check ``schema_version`` (1), ``account`` and
+#. Read ``book:current`` and check ``schema_version`` (2), ``account`` and
    ``execution_mode``. Missing metadata or a missing mode means unknown. A known
    mode with no holdings has an empty balance. A null account is unverified.
 #. Select ``state_type`` equal to ``contract_execution`` for ``CONTRACT`` or
