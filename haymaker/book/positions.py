@@ -120,13 +120,59 @@ class ProtectionState:
         signal_key: Signal owning the current position.
         position_id: Position identity to which these inputs belong.
         protection_inputs: Saved inputs used to build that position's protection.
+        entry_contract: Concrete Contract of the complete entry.
+        entry_quantity: Signed entry size, zero until verified.
+        entry_price: Quantity-weighted entry execution price.
+        stop_installed: Whether initial stop registration has occurred.
     """
 
     signal_key: str
     position_id: str | None
     protection_inputs: Mapping[str, Any] = field(default_factory=dict)
+    entry_contract: ibi.Contract | None = None
+    entry_quantity: float = 0
+    entry_price: float | None = None
+    stop_installed: bool = False
+
+    def _with_entry(self, info: OrderInfo, position: SignalPosition) -> ProtectionState:
+        """Only a complete normalized OPEN can supply initial bracket inputs."""
+        quantity = position.filled_quantity
+        if (
+            not quantity
+            or not position.position_id
+            or info.position_id != position.position_id
+            or info.execution_model_name != position.execution_model_name
+            or info.trade.contract != position.contract
+            or not info.trade.contract.conId
+            or info.trade.order.action != ("BUY" if quantity > 0 else "SELL")
+            or info.trade.order.totalQuantity != abs(quantity)
+            or any(
+                r.contract != position.contract or fill_direction(r) * quantity <= 0
+                for r in info.fills
+            )
+        ):
+            return self
+        status = info.execution_trade().orderStatus
+        if status.filled != abs(quantity):
+            return self
+        return replace(
+            self,
+            entry_contract=position.contract,
+            entry_quantity=quantity,
+            entry_price=finite_number(status.avgFillPrice, "entry_price"),
+        )
 
     def __post_init__(self) -> None:
+        if not isinstance(self.stop_installed, bool):
+            raise TypeError("stop_installed must be a bool")
+        finite_number(self.entry_quantity, "entry_quantity")
+        if self.entry_quantity:
+            if not self.position_id:
+                raise ValueError("Entry protection requires a position identity")
+            qualified_contract(self.entry_contract, "entry_contract")
+            finite_number(self.entry_price, "entry_price")
+        elif self.entry_price is not None or self.entry_contract is not None:
+            raise ValueError("Incomplete protection entry")
         non_empty_string(self.signal_key, "signal_key")
         object.__setattr__(
             self,
@@ -252,15 +298,11 @@ class SignalExecutionState:
             position_id=None if closed else self.position_id,
             updated_at=utc_now(),
         )
-        protection = replace(
-            self.protection,
-            position_id=position.position_id,
-            protection_inputs=(
-                {}
-                if closed and (target is None or not target.target_quantity)
-                else self.protection_inputs
-            ),
-        )
+        protection = self.protection
+        if closed:
+            protection = ProtectionState(signal_key=self.signal_key, position_id=None)
+        elif info.role == "OPEN" and self.contract == info.trade.contract:
+            protection = protection._with_entry(info, position)
         return replace(
             self,
             position=position,
@@ -281,10 +323,10 @@ class SignalExecutionState:
             position_id=None if flat else self.position_id,
             updated_at=corrected_at,
         )
-        protection = replace(
-            self.protection,
-            position_id=position.position_id,
-            protection_inputs={} if flat else self.protection_inputs,
+        protection = (
+            ProtectionState(signal_key=self.signal_key, position_id=None)
+            if flat
+            else self.protection
         )
         target = SignalTarget(
             signal_key=self.signal_key,
@@ -322,6 +364,14 @@ class SignalExecutionState:
             "position_id": self.position_id,
             "blocked_direction": self.blocked_direction,
             "protection_inputs": tree(dict(self.protection_inputs)),
+            "entry_contract": (
+                tree(self.protection.entry_contract)
+                if self.protection.entry_contract
+                else None
+            ),
+            "entry_quantity": self.protection.entry_quantity,
+            "entry_price": self.protection.entry_price,
+            "stop_installed": self.protection.stop_installed,
             "updated_at": self.updated_at,
             "applied_fill_keys": sorted(self._applied_fill_keys),
             "fill_recovery_cutoff": self.fill_recovery_cutoff,
@@ -364,6 +414,10 @@ class SignalExecutionState:
                 signal_key=position.signal_key,
                 position_id=position.position_id,
                 protection_inputs=decode_tree(data.get("protection_inputs", {})),
+                entry_contract=decode_tree(data["entry_contract"]),
+                entry_quantity=data["entry_quantity"],
+                entry_price=data["entry_price"],
+                stop_installed=data["stop_installed"],
             ),
             blocked_direction=data.get("blocked_direction"),
             _applied_fill_keys=frozenset(data["applied_fill_keys"]),
@@ -624,19 +678,18 @@ class PositionStore:
         self, state: SignalExecutionState, rolls: Sequence[RollState]
     ) -> dict[ibi.Contract, float]:
         """Count a position unless an unfinished roll owns its physical movement."""
-        if (
-            state.contract is None
-            or not state.contract.conId
-            or not state.filled_quantity
-        ):
+        if state.contract is None or not state.contract.conId:
             return {}
-        if any(
-            roll.stage is not FutureRollStage.COMPLETE
-            and any(p.signal_key == state.signal_key for p in roll.participants)
-            for roll in rolls
-        ):
-            return {}
-        return {state.contract: state.filled_quantity}
+        quantity = state.filled_quantity
+        for roll in rolls:
+            if roll.stage is FutureRollStage.COMPLETE:
+                continue
+            for participant in roll.participants:
+                if participant.signal_key == state.signal_key:
+                    # Only intervening fills count here. Changing the logical
+                    # Contract alone must never move physical exposure.
+                    quantity -= participant.filled_quantity
+        return {state.contract: quantity} if quantity else {}
 
     def _replace_contributions(
         self,
@@ -702,14 +755,23 @@ class PositionStore:
                 for signal, state in self._signals.items()
             }
         )
-        changes.update(
-            {
-                ("roll", state.series_key): dict(self._roll_contribution(state, orders))
-                for state in rolls
-                if state.mode is ExecutionMode.SIGNAL
-                and state.stage is not FutureRollStage.COMPLETE
-            }
-        )
+        for state in rolls:
+            if state.stage is FutureRollStage.COMPLETE:
+                continue
+            if state.mode is ExecutionMode.SIGNAL:
+                changes[("roll", state.series_key)] = self._roll_contribution(state)
+            elif (
+                state.roll_order_id is not None
+                and state.current_participant
+                and ("order", state.roll_order_id) not in changes
+            ):
+                # The contract projection already includes the opening fills.
+                # Restore just the BAG under the same key as live updates.
+                participant = state.current_participant
+                changes[("order", state.roll_order_id)] = {
+                    state.old_contract: participant.old_movement,
+                    state.new_contract: participant.new_movement,
+                }
         self._replace_contributions(changes, persist=False)
         repaired = []
         for con_id in sorted(saved.keys() | self._contract_positions.keys()):
@@ -733,32 +795,18 @@ class PositionStore:
         """Persist a shared Contract position under its natural identity."""
         self._writer.save(self._saver, contract_position.encode())
 
-    def _roll_contribution(
-        self, state: RollState, orders: Sequence[OrderInfo]
-    ) -> Mapping[ibi.Contract, float]:
-        """Project broker-net old/new quantities from persisted roll Fills."""
-
-        quantities: defaultdict[ibi.Contract, float] = defaultdict(float)
-        quantities[state.old_contract] = sum(
-            p.filled_quantity for p in state.participants
-        )
-        for info in orders:
-            if (
-                info.role == "ROLL"
-                and info.submitted_at >= state.created_at
-                and info.params.get("roll_state_key") == state.series_key
-                and info.params.get("old_contract") == state.old_contract
-                and info.params.get("new_contract") == state.new_contract
-            ):
-                for contract, movement in self._fill_contribution(info, {}).items():
-                    quantities[contract] += movement
-        return MappingProxyType(
-            {
-                contract: filled_quantity
-                for contract, filled_quantity in quantities.items()
-                if filled_quantity
-            }
-        )
+    def _roll_contribution(self, state: RollState) -> dict[ibi.Contract, float]:
+        """Count starting exposure and confirmed endpoint movements once."""
+        old = sum(p.filled_quantity + p.old_movement for p in state.participants)
+        new = sum(p.new_movement for p in state.participants)
+        return {
+            contract: quantity
+            for contract, quantity in (
+                (state.old_contract, old),
+                (state.new_contract, new),
+            )
+            if quantity
+        }
 
     def _after_fill(
         self,

@@ -258,6 +258,16 @@ def convert_latest_strategy_snapshot(
                 "position_id": state.get("position_id") or None,
                 "blocked_direction": blocked_direction,
                 "protection_inputs": tree(protection_inputs),
+                "entry_contract": None,
+                "entry_quantity": 0,
+                "entry_price": None,
+                "stop_installed": bool(quantity)
+                and any(
+                    order["role"] == "STOP_LOSS"
+                    and order["signal_key"] == signal_key
+                    and order["position_id"] == state.get("position_id")
+                    for order in orders
+                ),
                 "updated_at": snapshot_time,
                 "applied_fill_keys": _position_fill_checkpoint(
                     signal_key,

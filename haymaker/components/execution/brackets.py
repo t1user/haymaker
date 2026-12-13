@@ -59,7 +59,15 @@ class AbstractBracketLeg(ABC):
     ) -> dict[str, Any]:
         # trade params are params extracted from trade
         # params are passed by the caller
-        trade_params = self._extract_trade(trade)
+        return self._build(params, self._extract_trade(trade), memo, details)
+
+    def _build(
+        self,
+        params: dict,
+        trade_params: dict[str, Any],
+        memo: dict | None,
+        details: DetailsContainer | None,
+    ) -> dict[str, Any]:
         trade_params["min_tick"] = self.min_tick(trade_params["contract"], details)
         trade_params["vol_field_name"] = self.vol_field
         trade_params["vol_field_value"] = params[self.vol_field]
@@ -88,12 +96,20 @@ class AbstractBracketLeg(ABC):
 
     @staticmethod
     def _extract_trade(trade: ibi.Trade) -> dict[str, Any]:
-        trade_params = {
-            "contract": trade.contract,
-            "action": trade.order.action,
-            "amount": trade.orderStatus.filled,
-            "price": trade.orderStatus.avgFillPrice,
-        }
+        return AbstractBracketLeg._entry_params(
+            trade.contract,
+            trade.order.action,
+            trade.orderStatus.filled,
+            trade.orderStatus.avgFillPrice,
+        )
+
+    @staticmethod
+    def _entry_params(
+        contract: ibi.Contract, side: str, amount: float, price: float
+    ) -> dict[str, Any]:
+        trade_params: dict[str, Any] = dict(
+            contract=contract, action=side, amount=amount, price=price
+        )
         trade_params["reverseAction"] = (
             "BUY" if trade_params["action"] == "SELL" else "SELL"
         )
@@ -568,7 +584,7 @@ class BracketExecutionModel(ExecutionModel):
             self._converge()
 
     def recover_protection(self) -> None:
-        """Restore missed initial brackets from the held position's entry fills.
+        """Restore missed initial brackets using the held position's saved entry.
 
         Controller invokes this after reconciliation and before its configured
         missing-bracket policy. Existing stops, including terminal historical
@@ -584,15 +600,12 @@ class BracketExecutionModel(ExecutionModel):
             return
         state, orders = pending
         entries = [info for info in orders if info.role == StandardOrderRole.OPEN]
-        if len(entries) != 1:
-            raise RuntimeError(
-                "Missing or ambiguous entry evidence for initial brackets"
-            )
+        if len(entries) > 1:
+            raise RuntimeError("Ambiguous entry evidence for initial brackets")
         # Unknown broker orders must be resolved before deciding a leg is absent.
         if any(
             trade.contract == state.contract
-            and self.book.orders.by_id(trade.order.orderId) is None
-            and self.book.orders.by_perm_id(trade.order.permId) is None
+            and self.book.orders.match_trade(trade) is None
             for trade in self.ib.openTrades()
         ):
             raise RuntimeError("Unattributed broker orders prevent bracket recovery")
@@ -604,7 +617,26 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError(
                 "Contract minimum tick is unavailable for bracket recovery"
             )
-        self.ensure_entry_brackets(entries[0].trade)
+        if entries:
+            self.ensure_entry_brackets(entries[0].trade)
+            return
+        protection = self.book.protection.for_signal(self.signal_key)
+        if (
+            protection is None
+            or protection.position_id != state.position_id
+            or protection.entry_contract != state.contract
+            or protection.entry_quantity != state.filled_quantity
+            or protection.entry_price is None
+        ):
+            raise RuntimeError("Incomplete or inconsistent entry evidence for brackets")
+        dynamic, has_take_profit = self._initial_oca_options(orders, state)
+        for leg in (self.stop, None if has_take_profit else self.take_profit):
+            if leg and (
+                type(leg).__call__ is not AbstractBracketLeg.__call__
+                or type(leg)._extract_trade is not AbstractBracketLeg._extract_trade
+            ):
+                raise RuntimeError("Custom bracket leg requires a resident entry Trade")
+        self._install_entry_brackets(None, state, dynamic, has_take_profit)
 
     def _initial_protection(
         self,
@@ -617,7 +649,15 @@ class BracketExecutionModel(ExecutionModel):
             return None
         if state.execution_model_name != self.name:
             raise RuntimeError(f"Signal {self.signal_key!r} belongs to another model")
+        protection = self.book.protection.for_signal(self.signal_key)
+        if protection and protection.stop_installed:
+            return None
         orders = self._position_orders(state)
+        if any(
+            info.discrepancy or info.review_reason or info.execution_gap()
+            for info in orders
+        ):
+            raise RuntimeError("Unresolved order evidence prevents initial brackets")
         if self.book.rolls.for_signal(self.signal_key) is not None or any(
             info.role == StandardOrderRole.STOP_LOSS
             or (
@@ -633,6 +673,9 @@ class BracketExecutionModel(ExecutionModel):
         """Restrict evidence to the current independently managed position."""
         if state.position_id is None:
             raise RuntimeError("Held position has no position identity")
+        for info in self.book.orders.active(signal_key=self.signal_key):
+            if info.position_id != state.position_id:
+                raise RuntimeError("Active order belongs to a stale position")
         return tuple(
             info
             for info in self.book.orders.query(signal_key=self.signal_key)
@@ -917,6 +960,7 @@ class BracketExecutionModel(ExecutionModel):
         if take_profits and (
             len(take_profits) != 1
             or not take_profits[0].active
+            or take_profits[0].execution_model_name != self.name
             or take_profits[0].trade.contract != state.contract
             or take_profits[0].trade.remaining() != abs(state.filled_quantity)
             or take_profits[0].trade.order.action
@@ -937,7 +981,7 @@ class BracketExecutionModel(ExecutionModel):
 
     def _install_entry_brackets(
         self,
-        trade: ibi.Trade,
+        trade: ibi.Trade | None,
         state: SignalPosition,
         dynamic: Mapping[str, Any],
         has_take_profit: bool,
@@ -957,15 +1001,24 @@ class BracketExecutionModel(ExecutionModel):
             ):
                 continue
             memo: dict[str, Any] = {}
-            leg_options = leg(
-                params,
-                trade,
-                memo,
-                self.contract_registry.details,
-            )
+            if trade is None:
+                saved = self.book.protection.for_signal(self.signal_key)
+                assert saved and saved.entry_contract and saved.entry_price is not None
+                entry = leg._entry_params(
+                    saved.entry_contract,
+                    action(sign(saved.entry_quantity)),
+                    abs(saved.entry_quantity),
+                    finite_number(saved.entry_price, "entry_price"),
+                )
+                leg_options = leg._build(
+                    params, entry, memo, self.contract_registry.details
+                )
+            else:
+                leg_options = leg(params, trade, memo, self.contract_registry.details)
+            assert state.contract is not None
             order = ibi.Order(**{**base_options, **leg_options, **dynamic})
             submitted = self.controller.trade(
-                trade.contract,
+                state.contract,
                 order,
                 role=role,
                 execution_model_name=self.name,

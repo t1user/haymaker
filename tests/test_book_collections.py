@@ -10,6 +10,7 @@ import ib_insync as ibi
 import mongomock
 import pytest
 
+from haymaker.components import FutureRollExecutor
 from haymaker.enums import ExecutionMode
 from haymaker.book import (
     Book,
@@ -233,7 +234,7 @@ def test_signal_roll_accounts_leg_evidence_like_contract_rolls(book, bag_first):
             filled_quantity=2,
         )
     )
-    book.update_roll(
+    state = book.update_roll(
         RollState(
             series_key="es",
             mode=ExecutionMode.SIGNAL,
@@ -250,13 +251,15 @@ def test_signal_roll_accounts_leg_evidence_like_contract_rolls(book, bag_first):
         )
     )
     rolling = trade(order_id=2, perm_id=202)
-    rolling.contract = ibi.Bag(symbol="ES")
+    rolling.contract = FutureRollExecutor.make_combo(old, new)
     book.save_order(
         order_info(
             rolling,
             role="ROLL",
             signal_key="alpha",
-            params={"roll_state_key": "es", "old_contract": old, "new_contract": new},
+            execution_model_name="roller",
+            position_id=None,
+            params={**state._order_params(), "old_contract": old, "new_contract": new},
         )
     )
     if bag_first:

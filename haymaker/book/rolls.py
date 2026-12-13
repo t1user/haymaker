@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
+from uuid import uuid4
 
 import ib_insync as ibi
 
@@ -18,9 +21,8 @@ from ..validators import (
     qualified_contract,
 )
 from ..saver import AbstractBaseSaver
+from .orders import OrderInfo, execution_totals, fill_direction
 from .persistence import utc_now, PersistenceWriter
-
-from enum import StrEnum
 from .targets import ContractTarget
 
 
@@ -57,6 +59,8 @@ class RollParticipant:
         requires_trade: Whether this participant supplies the physical BAG
             order. Offset logical signals may require only price adjustment and
             protection replacement.
+        old_movement: Signed execution quantity on the original Contract.
+        new_movement: Signed execution quantity on the destination Contract.
 
     A signal identifies a signal execution position; absence denotes contract mode.
     """
@@ -66,6 +70,8 @@ class RollParticipant:
     signal_key: str | None = None
     position_id: str | None = None
     requires_trade: bool = True
+    old_movement: float = 0
+    new_movement: float = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -91,6 +97,10 @@ class RollParticipant:
         if not isinstance(self.requires_trade, bool):
             raise TypeError("requires_trade must be a bool")
 
+    def _balanced(self) -> bool:
+        expected = self.filled_quantity if self.requires_trade else 0
+        return self.old_movement == -expected and self.new_movement == expected
+
     def encode(self) -> dict[str, Any]:
         """Serialize one roll participant without losing position attribution."""
         return {
@@ -99,6 +109,8 @@ class RollParticipant:
             "signal_key": self.signal_key,
             "position_id": self.position_id,
             "requires_trade": self.requires_trade,
+            "old_movement": self.old_movement,
+            "new_movement": self.new_movement,
         }
 
     @classmethod
@@ -112,7 +124,28 @@ class RollParticipant:
             signal_key=data.get("signal_key"),
             position_id=data.get("position_id"),
             requires_trade=bool(data.get("requires_trade", True)),
+            old_movement=finite_number(data["old_movement"], "old_movement"),
+            new_movement=finite_number(data["new_movement"], "new_movement"),
         )
+
+
+@dataclass(frozen=True)
+class ProtectionTerms:
+    """Detached order terms needed after the original exit is cancelled."""
+
+    order: ibi.Order
+    params: Mapping[str, Any]
+
+    @classmethod
+    def capture(cls, info: OrderInfo) -> ProtectionTerms:
+        return cls(deepcopy(info.trade.order), deepcopy(dict(info.params)))
+
+    def encode(self) -> dict[str, Any]:
+        return {"order": tree(self.order), "params": tree(dict(self.params))}
+
+    @classmethod
+    def decode(cls, data: Mapping[str, Any]) -> ProtectionTerms:
+        return cls(decode_tree(data["order"]), decode_tree(data["params"]))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -127,6 +160,9 @@ class RollState:
         old_contract: Concrete held Future being left.
         new_contract: Concrete policy-selected Future being entered.
         participants: Frozen logical holdings included in this operation.
+        generation: Unique identity shared with orders submitted for this roll.
+        protection_terms: Detached exit terms captured before cancellation.
+        replacement_filled: A replacement has already closed this participant.
         target_transfers: Idempotent concrete target snapshots for contract rolls.
         occurrence_keys: Schedule markers to record upon successful completion.
         completed_occurrences: Previously completed schedule markers retained
@@ -134,7 +170,7 @@ class RollState:
         participant_index: Durable cursor for serial participant processing.
         stage: Last durably accepted roll stage.
         roll_order_id: Current BAG order id, when one is active or filled.
-        old_protection_order_ids: Bracket orders being replaced.
+        old_protection_order_ids: Old exits awaiting cancellation confirmation.
         replacement_stop_order_id: New critical stop order id.
         replacement_take_profit_order_id: New optional take-profit order id.
         reference_price: Filled or observed calendar-spread price used to shift
@@ -154,6 +190,8 @@ class RollState:
     old_contract: ibi.Future
     new_contract: ibi.Future
     participants: Sequence[RollParticipant]
+    generation: str = field(default_factory=lambda: uuid4().hex)
+    protection_terms: Mapping[str, ProtectionTerms] = field(default_factory=dict)
     target_transfers: Sequence[ContractTarget] = ()
     occurrence_keys: Sequence[str] = ()
     completed_occurrences: Sequence[str] = ()
@@ -161,6 +199,7 @@ class RollState:
     stage: FutureRollStage = FutureRollStage.PLANNED
     roll_order_id: int | None = None
     old_protection_order_ids: Sequence[int] = ()
+    replacement_filled: bool = False
     replacement_stop_order_id: int | None = None
     replacement_take_profit_order_id: int | None = None
     reference_price: float | None = None
@@ -189,8 +228,10 @@ class RollState:
         qualified_contract(self.new_contract, "new_contract")
         if self.old_contract.conId == self.new_contract.conId:
             raise ValueError("old_contract and new_contract must differ")
+        if not isinstance(self.replacement_filled, bool):
+            raise TypeError("replacement_filled must be a bool")
         participants = tuple(self.participants)
-        if not participants or not all(
+        if (not participants and self.stage is not FutureRollStage.COMPLETE) or not all(
             isinstance(participant, RollParticipant) for participant in participants
         ):
             raise ValueError("participants must contain RollParticipant values")
@@ -258,12 +299,221 @@ class RollState:
 
         return self.stage in {FutureRollStage.COMPLETE, FutureRollStage.BLOCKED}
 
+    def _released(self) -> RollState:
+        """Keep schedule markers after completion or an explicit reset."""
+        return replace(
+            self,
+            participants=(),
+            participant_index=0,
+            target_transfers=(),
+            protection_terms={},
+            replacement_filled=False,
+            reference_price=None,
+            occurrence_keys=(),
+            stage=FutureRollStage.COMPLETE,
+            roll_order_id=None,
+            old_protection_order_ids=(),
+            replacement_stop_order_id=None,
+            replacement_take_profit_order_id=None,
+            failure_reason=None,
+        )
+
+    def _order_params(self) -> dict[str, Any]:
+        return {
+            "roll_state_key": self.series_key,
+            "roll_generation": self.generation,
+            "roll_participant": self.participant_index,
+        }
+
+    def _matches(self, info: OrderInfo, role: str) -> bool:
+        participant = self.current_participant
+        if (
+            not participant
+            or info.role != role
+            or any(info.params.get(k) != v for k, v in self._order_params().items())
+        ):
+            return False
+        if (
+            info.signal_key != participant.signal_key
+            or info.position_id != participant.position_id
+        ):
+            return False
+        if role == "ROLL":
+            return (
+                info.execution_model_name == self.executor_name
+                and info.params.get("old_contract") == self.old_contract
+                and info.params.get("new_contract") == self.new_contract
+                and isinstance(info.trade.contract, ibi.Bag)
+            )
+        return (
+            info.execution_model_name == participant.execution_model_name
+            and info.trade.contract == self.new_contract
+            and info.signed_total_quantity == -participant.filled_quantity
+        )
+
+    def _matches_old_exit(self, info: OrderInfo) -> bool:
+        participant = self.current_participant
+        terms = self.protection_terms.get(info.role)
+        return bool(
+            participant
+            and terms
+            and terms.order.orderId == info.orderId
+            and info.trade.contract == self.old_contract
+            and info.execution_model_name == participant.execution_model_name
+            and info.signal_key == participant.signal_key
+            and info.position_id == participant.position_id
+            and not (
+                info.fills
+                or info.required_quantity
+                or info.discrepancy
+                or info.review_reason
+            )
+        )
+
+    def _with_order(self, info: OrderInfo) -> RollState:
+        """Checkpoint registration and confirmed outcomes with the order write."""
+        if info.orderId in self.old_protection_order_ids:
+            if info.trade.orderStatus.status in {
+                ibi.OrderStatus.Cancelled,
+                ibi.OrderStatus.ApiCancelled,
+            } and self._matches_old_exit(info):
+                return replace(
+                    self,
+                    old_protection_order_ids=tuple(
+                        i for i in self.old_protection_order_ids if i != info.orderId
+                    ),
+                )
+            return self
+        if info.role == "ROLL":
+            return self._with_bag(info)
+        if not self._matches(info, info.role):
+            return self
+        if self.stage not in {
+            FutureRollStage.INSTALLING_STOP,
+            FutureRollStage.INSTALLING_TAKE_PROFIT,
+        }:
+            return self
+        filled = info.trade.orderStatus.status == ibi.OrderStatus.Filled and not (
+            info.discrepancy or info.review_reason or info.execution_gap()
+        )
+        if info.role == "STOP_LOSS" and self.replacement_stop_order_id in (
+            None,
+            info.orderId,
+        ):
+            return replace(
+                self,
+                replacement_stop_order_id=info.orderId,
+                replacement_filled=self.replacement_filled or filled,
+            )
+        if info.role == "TAKE_PROFIT" and self.replacement_take_profit_order_id in (
+            None,
+            info.orderId,
+        ):
+            return replace(
+                self,
+                replacement_take_profit_order_id=info.orderId,
+                replacement_filled=self.replacement_filled or filled,
+            )
+        raise ValueError("Ambiguous roll replacement")
+
+    def _with_bag(self, info: OrderInfo) -> RollState:
+        """Replace one participant's contribution, including late explicit legs."""
+        index = info.params.get("roll_participant")
+        if (
+            info.params.get("roll_generation") != self.generation
+            or not isinstance(index, int)
+            or not 0 <= index <= self.participant_index
+        ):
+            return self
+        if index < self.participant_index:
+            # Earlier participants can still receive explicit legs after the
+            # aggregate BAG. Keep the current cursor and spread untouched.
+            prior = replace(self, participant_index=index)
+            if not prior._matches(info, "ROLL"):
+                raise ValueError("Inconsistent prior roll order")
+        elif not self._matches(info, "ROLL") or self.roll_order_id not in (
+            None,
+            info.orderId,
+        ):
+            raise ValueError("Inconsistent current roll order")
+        participant = self.participants[index]
+        old_leg, new_leg = self._movements(info, participant)
+        participants = list(self.participants)
+        participants[index] = replace(
+            participant, old_movement=old_leg, new_movement=new_leg
+        )
+        if index != self.participant_index:
+            return replace(self, participants=participants)
+        stage = self.stage
+        price = self.reference_price
+        if stage in {
+            FutureRollStage.PLANNED,
+            FutureRollStage.ROLL_ORDER_ACTIVE,
+            FutureRollStage.ROLL_FILLED,
+        }:
+            stage = FutureRollStage.ROLL_ORDER_ACTIVE
+            if participants[index]._balanced() and not (
+                info.execution_gap() or info.discrepancy or info.review_reason
+            ):
+                _, price = execution_totals(info.report_trade())
+                stage = FutureRollStage.ROLL_FILLED
+        return replace(
+            self,
+            participants=participants,
+            roll_order_id=info.orderId,
+            stage=stage,
+            reference_price=price,
+        )
+
+    def _movements(
+        self, info: OrderInfo, participant: RollParticipant
+    ) -> tuple[float, float]:
+        """Validate one calendar spread before using aggregate or explicit fills."""
+        quantity = participant.filled_quantity
+        legs = info.trade.contract.comboLegs
+        old, new = self.old_contract.conId, self.new_contract.conId
+        if (
+            not participant.requires_trade
+            or quantity != info.signed_total_quantity
+            or not legs
+            or len(legs) != 2
+            or {(l.conId, l.ratio, l.action) for l in legs}
+            != {(old, 1, "SELL"), (new, 1, "BUY")}
+        ):
+            raise ValueError("Invalid roll direction, size or combo legs")
+        aggregate = old_leg = new_leg = 0.0
+        for record in info.fills:
+            shares = finite_number(record.execution.shares, "roll execution quantity")
+            if shares <= 0:
+                raise ValueError("Invalid roll execution quantity")
+            movement = fill_direction(record) * shares
+            if record.contract.secType == "BAG":
+                aggregate += movement
+            elif record.contract.conId == old:
+                old_leg += movement
+                movement = -movement
+            elif record.contract.conId == new:
+                new_leg += movement
+            else:
+                raise ValueError("Unknown roll endpoint")
+            if movement * quantity <= 0:
+                raise ValueError("Invalid roll execution direction")
+        if max(abs(aggregate), abs(old_leg), abs(new_leg)) > abs(quantity):
+            raise ValueError("Excess roll executions")
+        if not old_leg and not new_leg:
+            old_leg, new_leg = -aggregate, aggregate
+        return old_leg, new_leg
+
     def encode(self) -> dict[str, Any]:
         """Serialize the complete roll checkpoint and nested recovery records."""
         return {
             "state_key": f"roll:{self.series_key}",
             "state_type": "roll",
             "series_key": self.series_key,
+            "generation": self.generation,
+            "protection_terms": {
+                role: terms.encode() for role, terms in self.protection_terms.items()
+            },
             "mode": self.mode.value,
             "executor_name": self.executor_name,
             "old_contract": tree(self.old_contract),
@@ -276,6 +526,7 @@ class RollState:
             "stage": self.stage.value,
             "roll_order_id": self.roll_order_id,
             "old_protection_order_ids": list(self.old_protection_order_ids),
+            "replacement_filled": self.replacement_filled,
             "replacement_stop_order_id": self.replacement_stop_order_id,
             "replacement_take_profit_order_id": (self.replacement_take_profit_order_id),
             "reference_price": self.reference_price,
@@ -289,6 +540,11 @@ class RollState:
         """Restore a current roll checkpoint, including its pending transfers."""
         return cls(
             series_key=str(data["series_key"]),
+            generation=non_empty_string(data["generation"], "generation"),
+            protection_terms={
+                role: ProtectionTerms.decode(terms)
+                for role, terms in data["protection_terms"].items()
+            },
             mode=ExecutionMode(str(data["mode"])),
             executor_name=str(data["executor_name"]),
             old_contract=decode_tree(data["old_contract"]),
@@ -306,6 +562,7 @@ class RollState:
             stage=FutureRollStage(str(data["stage"])),
             roll_order_id=data.get("roll_order_id"),
             old_protection_order_ids=tuple(data.get("old_protection_order_ids", ())),
+            replacement_filled=data["replacement_filled"],
             replacement_stop_order_id=data.get("replacement_stop_order_id"),
             replacement_take_profit_order_id=data.get(
                 "replacement_take_profit_order_id"
@@ -339,19 +596,7 @@ class RollStore:
     def _clear(self, cleared_at: datetime) -> None:
         """Persist completed tombstones during an explicit account reset."""
         for state in self._items.values():
-            self._put(
-                replace(
-                    state,
-                    participant_index=len(state.participants),
-                    stage=FutureRollStage.COMPLETE,
-                    roll_order_id=None,
-                    old_protection_order_ids=(),
-                    replacement_stop_order_id=None,
-                    replacement_take_profit_order_id=None,
-                    failure_reason=None,
-                    updated_at=cleared_at,
-                )
-            )
+            self._put(replace(state._released(), updated_at=cleared_at))
         self._items.clear()
 
     def for_series(self, series_key: str) -> RollState | None:

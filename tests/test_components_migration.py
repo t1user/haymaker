@@ -503,6 +503,8 @@ def test_models_collection_copy_preserves_source_and_restores_existing_protectio
         "alpha", name="legacy:alpha", stop=TrailingStop(1, vol_field="range")
     )
     model.recover()
+    assert book.protection.for_signal("alpha").stop_installed
+    assert book.protection.for_signal("alpha").entry_price is None
     assert book.positions._for_signal("alpha").protection_inputs["range"] == 17
     assert book.positions.blocked_direction("locked") == -1
     assert not book.apply_fill(book.orders.by_id(7).trade, legacy_trade().fills[0])

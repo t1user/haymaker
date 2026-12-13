@@ -236,6 +236,11 @@ and distinguish pre-existing failures from regressions.
   repairs interrupted contract-position writes. Preserve signal execution broker corrections;
   do not reconstruct corrected positions blindly from historical fills.
   Controller enforces one execution mode when models register; futures rolling consumes that mode.
+  Save initial protection inputs and stop registration with the corresponding
+  order evidence. Keep unfinished signal roll movements in RollState, including
+  blocked rolls. Use the current participant and generation for order attribution.
+  Confirm cancellations before releasing old protection and persist contract
+  target transfers with roll completion. See the components guide for sequencing.
   Both execution modes share BAG/explicit-leg contribution rules: explicit leg
   evidence replaces the BAG fallback instead of counting it again.
 - Reconcile aggregate logical quantity against broker net quantity per concrete

@@ -213,20 +213,34 @@ class Book:
     @_operation
     def save_order(self, info: OrderInfo) -> OrderInfo:
         """Save order evidence before replacing its physical position contribution."""
+        registering = self.orders.by_id(info.orderId) is None
         self.orders._put(info)
+        if registering and info.role == "STOP_LOSS" and info.signal_key:
+            state = self.positions._for_signal(info.signal_key)
+            if (
+                state
+                and state.position_id
+                and state.position_id == info.position_id
+                and state.execution_model_name == info.execution_model_name
+                and state.contract == info.trade.contract
+                and not state.protection.stop_installed
+            ):
+                self.positions._put_signal(
+                    replace(
+                        state, protection=replace(state.protection, stop_installed=True)
+                    )
+                )
         changes: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {
             ("order", info.orderId): self.positions._order_contribution(
                 info, self.targets.cutoffs
             )
         }
-        for roll in self.rolls.active_signal():
-            if info.params.get("roll_state_key") == roll.series_key:
-                changes[("roll", roll.series_key)] = dict(
-                    self.positions._roll_contribution(
-                        roll, self.orders.query(role="ROLL")
-                    )
-                )
         self.positions._replace_contributions(changes)
+        if info.role in {"ROLL", "STOP_LOSS", "TAKE_PROFIT"}:
+            for roll in self.rolls.all(active_only=True):
+                updated = roll._with_order(info)
+                if updated != roll:
+                    self.update_roll(replace(updated, updated_at=utc_now()))
         return info
 
     @_operation
@@ -290,8 +304,13 @@ class Book:
             state = replace(
                 current,
                 position=position,
-                protection=replace(
-                    current.protection, position_id=position.position_id
+                protection=(
+                    current.protection
+                    if position.position_id == current.position_id
+                    and position.position_id
+                    else ProtectionState(
+                        signal_key=position.signal_key, position_id=position.position_id
+                    )
                 ),
             )
         return self._update_signal_state(state).position
@@ -371,14 +390,15 @@ class Book:
     def update_roll(self, state: RollState) -> RollState:
         """Persist a roll checkpoint and replace all affected contributions together."""
         previous = self.rolls.for_series(state.series_key)
+        if state.stage is FutureRollStage.COMPLETE:
+            if state.mode is ExecutionMode.CONTRACT:
+                for target in state.target_transfers:
+                    self.update_target(target)
+            state = state._released()
         self.rolls._put(state)
         changes: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {
             ("roll", state.series_key): (
-                dict(
-                    self.positions._roll_contribution(
-                        state, self.orders.query(role="ROLL")
-                    )
-                )
+                self.positions._roll_contribution(state)
                 if state.mode is ExecutionMode.SIGNAL
                 and state.stage is not FutureRollStage.COMPLETE
                 else {}

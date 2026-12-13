@@ -608,6 +608,15 @@ and the same configured bracket legs as a live entry. No new Signal or commissio
 report is needed. Keep the model's bracket configuration recovery-compatible
 across restarts.
 
+Book saves the concrete Contract, signed entry size and weighted price with
+the complete OPEN fill. It records initial stop installation when Controller
+registers the stop. Recovery can therefore distinguish a missed installation
+from a lost stop after the entry and cancelled exits leave memory.
+
+Custom legs that implement only the order calculation can use the saved
+entry. A leg that overrides the Trade extraction or call method requires
+the original entry Trade. Recovery stops if that Trade is unavailable.
+
 Repeated recovery does not duplicate stops. A surviving take-profit supplies its
 existing OCA group when the initial stop was never installed. An existing stop
 is left untouched, and a missing optional take-profit alone is not repaired.
@@ -749,6 +758,19 @@ blocks before submission. Completed logical offsets are preserved; if changed
 remaining quantities cannot represent that offset safely, the roll blocks for
 review instead of submitting an inconsistent BAG.
 
+Book records each spread order and replacement against one roll generation
+and participant. For an unfinished signal roll, physical exposure includes
+the group's starting quantity, subsequent position fills and signed movement
+on each expiry. Explicit legs replace the aggregate BAG movement. A missing
+leg prevents completion. A blocked roll still counts toward exposure.
+
+Before cancelling old exits, the executor saves their order terms and the
+spread price. Recovery waits for cancellation confirmation and checks any
+registered replacement before submitting another order. An absent exit alone
+cannot confirm cancellation. Completion releases these temporary inputs and
+retains the schedule markers. Book saves contract target transfers with
+completion, so an interrupted write can resume without repeating the transfer.
+
 The built-ins are used automatically. Supply a custom, process-shared executor
 only when its persisted stages and recovery behavior are intentionally
 compatible:
@@ -779,6 +801,8 @@ until it completes or is reviewed.
 .. autoclass:: haymaker.components.RollHolding
 
 .. autoclass:: haymaker.components.RollParticipant
+
+.. autoclass:: haymaker.book.rolls.ProtectionTerms
 
 .. autoclass:: haymaker.components.RollState
 

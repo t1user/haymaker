@@ -144,15 +144,15 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Attach protection only after complete entry filling. Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.
-- Live completion and offline initial recovery share `ensure_entry_brackets`.
-  Use the exact position's saved inputs and normalized weighted entry price, not
-  new target inputs or broker net cost. Recovery needs Contract ticks ready;
-  it must not depend on a new Signal or commission callback.
-- Existing stop evidence, including terminal history, prevents automatic
-  reinstallation. A surviving take-profit lends its OCA group/type; a missing
-  optional take-profit alone is not repaired. Partial entries, active exits and
-  rolls keep their own sequencing. Missing evidence or failed required initial
-  stop installation fails explicitly.
+- Book saves the signed entry size, concrete Contract and weighted price in
+  ProtectionState with the final normalized OPEN fill. Registering the initial
+  stop sets stop_installed in the same operation. Clear these facts on flat,
+  reversal and reset. Never infer first installation from missing orders.
+- Preserve the live Trade path. Without a resident OPEN, use the same leg
+  calculations with the saved entry and held protection inputs. Require real
+  Contract ticks. Reject custom legs that override Trade extraction or calling
+  when their required Trade is unavailable. Reuse a compatible take-profit's
+  OCA group and type. Never invent fills or use a newer target's inputs.
 - Previously active/cancelled/rejected stops are not reconstructed from entry
   price; broker-maintained trailing state may be lost. Remaining missing-stop
   handling follows `controller.missing_brackets` (ignore/warn/remove, default
@@ -179,6 +179,13 @@ a shared Portfolio or make execution models own contract allocation policy.
   Refresh all unprocessed position quantities/identities after OPEN/CLOSE work
   and accounting settle. Skip flattened signals without losing completed logical
   offsets. Block replaced positions or impossible net allocations before trading.
+- Register each BAG and replacement with its roll generation and participant
+  in one Book operation. Keep signed movements per participant. Explicit legs
+  supersede the BAG fallback. Require balanced movements before advancement.
+  Preserve movements on BLOCKED and exclude completed rolls from accounting.
+- Save old exit terms before cancellation and remove outstanding IDs only with
+  confirmed cancellations. Rebind the recorded replacement before continuing.
+  Release temporary state with final target transfers and retain schedule markers.
 - After movement, replace protection; the new critical stop must be active
   before roll completion, while take-profit replacement is optional.
 

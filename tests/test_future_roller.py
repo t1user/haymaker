@@ -13,7 +13,9 @@ import ib_insync as ibi
 import pytest
 
 from haymaker.enums import ExecutionMode
+from haymaker.book.rolls import ProtectionTerms
 from haymaker.book import (
+    Book,
     FutureRollStage,
     OrderInfo,
     RollParticipant,
@@ -176,6 +178,7 @@ class FakeController:
 
         self.cancelled.append(trade)
         trade.orderStatus.status = ibi.OrderStatus.Cancelled
+        self.book.rebind_trade(trade)
         trade.cancelledEvent.emit(trade)
         return trade
 
@@ -585,7 +588,7 @@ def test_contract_roll_waits_for_active_target_adjustment(book):
 
 
 def test_contract_execution_transfer_recovery_after_only_first_target_was_written(
-    book, monkeypatch
+    book, monkeypatch, order_saver, state_saver
 ):
     """A crash between absolute writes cannot add to the destination twice."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
@@ -599,30 +602,27 @@ def test_contract_execution_transfer_recovery_after_only_first_target_was_writte
     # Suppress the callback, then reproduce persisted ROLL_FILLED recovery.
     trade.filledEvent.clear()
     apply_fill(book, trade, 2, "transfer-crash")
-    state = replace(
-        book.rolls.for_series("ng-series"), stage=FutureRollStage.ROLL_FILLED
-    )
-    book.update_roll(state)
-    original = book.update_target
+    state = book.rolls.for_series("ng-series")
+    assert state.stage is FutureRollStage.ROLL_FILLED
+    original = state_saver.replace_book
 
-    def interrupted(target):
-        """Fail the destination write after successfully writing the old zero."""
-        if target.contract == active:
+    def interrupted(document, expected):
+        if document["state_key"] == "contract_execution:2":
             raise RuntimeError("simulated process interruption")
-        return original(target)
+        original(document, expected)
 
-    monkeypatch.setattr(book, "update_target", interrupted)
+    monkeypatch.setattr(state_saver, "replace_book", interrupted)
     with pytest.raises(RuntimeError, match="simulated"):
         executor.advance(state)
-    assert book.targets.for_contract(old).target_quantity == 0
-    assert book.targets.for_contract(active).target_quantity == 3
-    monkeypatch.setattr(book, "update_target", original)
-    # Round-trip the journal to discard any reliance on the old Python object.
-    book.update_roll(RollState.decode(book.rolls.for_series("ng-series").encode()))
-    roller.recover()
-    assert book.targets.for_contract(active).target_quantity == 5
-    roller.recover()
-    assert book.targets.for_contract(active).target_quantity == 5
+    assert "pending_write_targets" in state_saver.store["state"]
+    monkeypatch.setattr(state_saver, "replace_book", original)
+    fresh = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert fresh.targets.for_contract(old).target_quantity == 0
+    assert fresh.targets.for_contract(active).target_quantity == 5
+    assert fresh.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert not FutureRoller(make_controller(fresh, old, active, next_)).recover()
 
 
 def test_partial_signal_roll_fill_projects_both_concrete_positions(book, monkeypatch):
@@ -701,7 +701,7 @@ def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book
         signal_key="long-a",
         position_id="long-a-position",
         params={
-            "roll_state_key": state.series_key,
+            **state._order_params(),
             "old_contract": old,
             "new_contract": active,
         },
@@ -771,6 +771,11 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
             ),
             stage=FutureRollStage.CANCELLING_PROTECTION,
             old_protection_order_ids=(old_stop.order.orderId,),
+            protection_terms={
+                "STOP_LOSS": ProtectionTerms.capture(
+                    book.orders.by_id(old_stop.order.orderId)
+                )
+            },
             reference_price=1.25,
             created_at=created_at,
             updated_at=created_at,
@@ -1009,3 +1014,211 @@ def test_contract_execution_series_can_hold_an_existing_destination_position(boo
     assert state.stage is FutureRollStage.ROLL_ORDER_ACTIVE
     assert len(controller.trades) == 1
     assert state.target_transfers[1].target_quantity == 3
+
+
+def restore_unfinished(book, order_saver, state_saver):
+    """Simulate retirement using only the fake saver's unfinished documents."""
+    orders = order_saver.store["orders"]
+    for info in book.orders.query():
+        if info.trade.isDone() and not info.execution_gap():
+            orders.pop(info.orderId)
+    fresh = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert fresh.positions.by_contract() == book.positions.by_contract()
+    return fresh
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        "_after_roll_fill",
+        "_install_stop",
+        "_continue_stop_installation",
+        "_finish_participant",
+    ],
+)
+def test_restart_roll_without_terminal_history(
+    book, order_saver, state_saver, monkeypatch, pause
+):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    stop = persist_bracket_position(book, old, quantity=2)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller.trade(
+        old,
+        ibi.LimitOrder("SELL", 2, 12, ocaGroup=stop.order.ocaGroup),
+        role="TAKE_PROFIT",
+        execution_model_name="alpha-brackets",
+        signal_key="alpha",
+        position_id="alpha-position",
+    )
+    roller = FutureRoller(controller)
+    executor = roller.register_executor()
+    roller.set_policies({"alpha": True})
+    roller.roll()
+    combo = controller.trades[-1]
+    monkeypatch.setattr(executor, pause, lambda *args: None)
+    apply_fill(book, combo, 2, "bag")
+    assert book.positions.by_contract() == {active: 2}
+    fresh = restore_unfinished(book, order_saver, state_saver)
+    assert fresh.orders.by_id(combo.order.orderId) is None
+    if pause != "_after_roll_fill":
+        assert fresh.orders.by_id(stop.order.orderId) is None
+    controller.book = fresh
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    assert resumed.recover()
+    assert not resumed.recover()
+    assert len(controller.trades) == 4
+    replacement, profit = controller.trades[-2:]
+    assert replacement.order.auxPrice == stop.order.auxPrice
+    assert profit.order.lmtPrice == 13.25
+    assert replacement.order.ocaGroup == profit.order.ocaGroup != stop.order.ocaGroup
+    assert replacement.order.totalQuantity == profit.order.totalQuantity == 2
+    completed = restore_unfinished(fresh, order_saver, state_saver)
+    checkpoint = completed.rolls.for_series("ng-series")
+    assert checkpoint.stage is FutureRollStage.COMPLETE
+    assert not checkpoint.participants and not checkpoint.protection_terms
+    assert completed.positions.by_contract() == {active: 2}
+
+
+@pytest.mark.parametrize("bag_first", [False, True])
+def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_first):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old, quantity=2)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.set_policies({"alpha": True})
+    roller.roll()
+    combo = controller.trades[-1]
+    if bag_first:
+        apply_fill(book, combo, 1, "partial")
+        assert book.positions.by_contract() == {old: 1, active: 1}
+        book = restore_unfinished(book, order_saver, state_saver)
+        combo = book.orders.by_id(combo.order.orderId).trade
+    leg = execution_fill(combo, 2, "old")._replace(contract=old)
+    leg.execution.side = "SLD"
+    leg.execution.price = 100
+    book.apply_fill(combo, leg)
+    assert book.positions.by_contract() == {}
+    fresh = restore_unfinished(book, order_saver, state_saver)
+    assert (
+        fresh.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
+    )
+    combo = fresh.orders.by_id(combo.order.orderId).trade
+    assert not fresh.apply_fill(combo, leg)
+    second = execution_fill(combo, 2, "new")._replace(contract=active)
+    second.execution.price = 101.25
+    if bag_first:
+        fresh.apply_fill(combo, execution_fill(combo, 1, "remaining"))
+        assert fresh.positions.by_contract() == {}
+    fresh.apply_fill(combo, second)
+    assert fresh.positions.by_contract() == {active: 2}
+    checkpoint = fresh.rolls.for_series("ng-series")
+    assert checkpoint.stage is FutureRollStage.ROLL_FILLED
+    assert checkpoint.reference_price == 1.25
+    assert not fresh.apply_fill(combo, second)
+
+
+def test_roll_missing_cancellation_blocks_until_reset(
+    book, order_saver, state_saver, monkeypatch
+):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    stop = persist_bracket_position(book, old)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.set_policies({"alpha": True})
+    roller.roll()
+    monkeypatch.setattr(controller, "cancel", lambda trade: None)
+    apply_fill(book, controller.trades[-1], 1, "bag")
+    del order_saver.store["orders"][stop.order.orderId]
+    controller.book = restore_unfinished(book, order_saver, state_saver)
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    resumed.recover()
+    blocked = restore_unfinished(controller.book, order_saver, state_saver)
+    assert blocked.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
+    assert blocked.positions.by_contract() == {active: 1}
+    assert len(controller.trades) == 1
+    blocked.clear_state()
+    reset = restore_unfinished(blocked, order_saver, state_saver)
+    assert not reset.rolls.all(active_only=True)
+    assert not reset.positions.by_contract()
+
+
+@pytest.mark.parametrize("invalid", ["ratio", "direction", "endpoint"])
+def test_roll_rejects_inconsistent_leg_evidence(book, invalid):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old, quantity=-2)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.set_policies({"alpha": True})
+    roller.roll()
+    combo = controller.trades[-1]
+    leg = execution_fill(combo, 2, "leg")._replace(contract=old)
+    leg.execution.side = "BOT"
+    if invalid == "ratio":
+        combo.contract.comboLegs[0].ratio = 2
+    elif invalid == "direction":
+        leg.execution.side = "SLD"
+    else:
+        leg = leg._replace(contract=next_)
+    with pytest.raises(ValueError, match="roll"):
+        book.apply_fill(combo, leg)
+    assert book.positions.by_contract() == {old: -2}
+    assert book.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
+
+
+def test_replacement_fill_before_roll_advancement(
+    book, order_saver, state_saver, monkeypatch
+):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old, quantity=-2)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    executor = roller.register_executor()
+    roller.set_policies({"alpha": True})
+    roller.roll()
+    monkeypatch.setattr(executor, "_continue_stop_installation", lambda state: None)
+    apply_fill(book, controller.trades[-1], 2, "short-bag")
+    assert book.positions.by_contract() == {active: -2}
+    apply_fill(book, controller.trades[-1], 2, "replacement-stop")
+    controller.book = restore_unfinished(book, order_saver, state_saver)
+    assert not controller.book.orders.query()
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    assert resumed.recover()
+    assert not resumed.recover()
+    assert not controller.book.positions.by_contract()
+    assert len(controller.trades) == 2
+
+
+def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_saver):
+    """The existing contract projection still uses the two pre-roll openings."""
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_contract_position(book, old)
+    persist_contract_position(book, active, quantity=3)
+    controller = make_controller(book, old, active, next_)
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.roll()
+    combo = controller.trades[-1]
+    combo.filledEvent.clear()
+    apply_fill(book, combo, 2, "contract-bag")
+    del order_saver.store["orders"][combo.order.orderId]
+    fresh = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert fresh.positions.by_contract() == book.positions.by_contract() == {active: 5}
+    controller.book = fresh
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    assert resumed.recover()
+    assert not resumed.recover()
+    assert fresh.targets.for_contract(old).target_quantity == 0
+    assert fresh.targets.for_contract(active).target_quantity == 5
+    assert fresh.positions.by_contract() == {active: 5}
+    assert len(controller.trades) == 1

@@ -365,7 +365,7 @@ async def test_incompatible_exit_cancellation_boundary(
     "surviving_role", [StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT]
 )
 async def test_recovery_between_leg_submissions(
-    entry_path, restart_entry, surviving_role
+    entry_path, restart_entry, surviving_role, order_saver
 ):
     """A lone stop is sufficient; a lone take-profit lends its existing OCA group."""
     runtime, broker, _, _ = entry_path
@@ -386,6 +386,7 @@ async def test_recovery_between_leg_submissions(
         signal_key="alpha",
         position_id=state.position_id,
     )
+    del order_saver.store["orders"][1]
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     expected_count = 2 if surviving_role == StandardOrderRole.STOP_LOSS else 3
@@ -459,12 +460,14 @@ async def test_active_close_keeps_its_own_sequencing(entry_path, restart_entry):
     assert len(replacement.submitted) == 2
 
 
-async def test_previous_stop_is_not_recreated(entry_path, restart_entry):
+async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_saver):
     """Missing previously installed protection remains the configured policy's job."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.cancelOrder(broker.submitted[1].order)
     await settle_events()
+    del order_saver.store["orders"][1]
+    del order_saver.store["orders"][2]
     fresh, replacement, controller, model = restart_entry(runtime, broker)
     controller.missing_brackets = "warn"
     assert await controller.run() is SyncOutcome.OK
@@ -620,3 +623,45 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
     _, _, restarted, _ = restart_entry(fresh, replacement)
     restarted.position_mismatch_policy = "correct"
     assert await restarted.run() is SyncOutcome.FAILED
+
+
+async def test_initial_brackets_without_resident_entry(
+    entry_path, restart_entry, order_saver
+):
+    runtime, broker, _, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.fill(entry, 1, price=100)
+    assert runtime.book.protection.for_signal("alpha").entry_price is None
+    await broker.fill(entry, 2, price=106, notify_filled=False)
+    del order_saver.store["orders"][1]
+    fresh, replacement, controller, model = restart_entry(runtime, broker)
+    assert await controller.run() is SyncOutcome.OK
+    assert fresh.book.orders.by_id(1) is None
+    protection = fresh.book.protection.for_signal("alpha")
+    assert protection.entry_price == 104
+    assert protection.entry_quantity == 3
+    assert protection.stop_installed
+    model.recover_protection()
+    _, stop, profit = replacement.submitted
+    assert stop.order.auxPrice == 94
+    assert profit.order.lmtPrice == 124
+    assert stop.order.ocaGroup == profit.order.ocaGroup
+    assert stop.order.ocaType == profit.order.ocaType
+
+
+async def test_custom_trade_extraction_requires_resident_entry(
+    entry_path, restart_entry, order_saver
+):
+    class CustomStop(FixedStop):
+        @staticmethod
+        def _extract_trade(trade):
+            return {**FixedStop._extract_trade(trade), "order_id": trade.order.orderId}
+
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0], notify_filled=False)
+    del order_saver.store["orders"][1]
+    _, replacement, _, model = restart_entry(runtime, broker)
+    model.stop = CustomStop(2)
+    with pytest.raises(RuntimeError, match="requires a resident entry Trade"):
+        model.recover_protection()
+    assert len(replacement.submitted) == 1
