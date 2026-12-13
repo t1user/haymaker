@@ -328,6 +328,11 @@ and distinguish pre-existing failures from regressions.
 - Bundled profiles enumerate supported settings, pin effective defaults and
   include concise inline comments. Environment variables select profile files,
   not individual setting overrides. Strategy parameters stay in user Python.
+- Flex defaults to disabled. The only Flex credential is the process variable
+  `IBKR_FLEX_TOKEN`. Never load a dotenv file, store the token in configuration
+  or Book, or log request URLs, response bodies or CSV contents. Use synthetic
+  reports and fake HTTPS requests in tests. Keep HTTP out of Book and broker
+  callbacks. Flex OrderID and BrokerageOrderID identify report groups only.
 
 ## Conversion safety
 

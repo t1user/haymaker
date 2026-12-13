@@ -43,6 +43,13 @@ controller: # Trading reconciliation, startup actions, and scheduling.
   cancel_unknown_trades: false # Unknown active orders fail sync; true cancels and retries.
   missing_brackets: ignore # Action for missing protection: ignore, warn, or remove.
 
+flex: # Optional execution-level Trade Confirmation CSV query.
+  enabled: false # Allow explicit Flex requests.
+  query_id: null # Numeric template ID for the recent trading window.
+  report_timezone: null # IANA time zone used by the report.
+  request_timeout: 10 # Maximum seconds per HTTPS request.
+  deadline: 60 # Total seconds including pacing, polling and parsing.
+
 book: # Typed persistent execution and accounting state.
   restore: true # Load persisted Book state before the first broker connection.
   save_async: true # Required for live execution. Queue Book writes in order.

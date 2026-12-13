@@ -10,6 +10,7 @@ from .loader import ConfigError, load_dataloader_config, load_live_config
 from .settings import (
     DataloaderConfig,
     DataloaderStorageSettings,
+    FlexSettings,
     LiveConfig,
     MarketDataStoreSettings,
     MongoClientSettings,
@@ -24,6 +25,7 @@ __all__ = [
     "DataloaderCommand",
     "DataloaderConfig",
     "DataloaderStorageSettings",
+    "FlexSettings",
     "LiveCommand",
     "LiveConfig",
     "MarketDataStoreSettings",

@@ -5,6 +5,48 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from haymaker.validators import finite_number
+
+
+@dataclass(frozen=True)
+class FlexSettings:
+    """Configure a recent execution CSV query in the report's local time zone.
+
+    Set both query_id and report_timezone before enabling requests. Timeouts
+    are in seconds. The client reads its token from the process environment.
+    """
+
+    enabled: bool = False
+    query_id: str | None = None
+    report_timezone: str | None = None
+    request_timeout: float = 10
+    deadline: float = 60
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError("flex.enabled must be a boolean")
+        if self.enabled or self.query_id is not None:
+            if not isinstance(self.query_id, str) or not (
+                self.query_id.isascii()
+                and self.query_id.isdecimal()
+                and self.query_id.strip("0")
+            ):
+                raise ValueError("flex.query_id must be a positive numeric ID")
+        if self.enabled or self.report_timezone is not None:
+            if not isinstance(self.report_timezone, str):
+                raise ValueError("flex.report_timezone is required")
+            try:
+                ZoneInfo(self.report_timezone)
+            except (ValueError, ZoneInfoNotFoundError):
+                raise ValueError("Invalid flex.report_timezone") from None
+        for name, value in (
+            ("request_timeout", self.request_timeout),
+            ("deadline", self.deadline),
+        ):
+            if finite_number(value, f"flex.{name}") <= 0:
+                raise ValueError(f"flex.{name} must be positive")
 
 
 @dataclass(frozen=True)
@@ -143,6 +185,7 @@ class LiveConfig:
         connection: Broker connection and recovery options.
         logging: Logging setup and broker-log options.
         controller: Controller startup, reconciliation, and scheduling options.
+        flex: Optional execution report settings.
         book: Typed state, order persistence, and rejection options.
         storage: Filesystem and framework Mongo infrastructure settings.
         market_data_store: Defaults for runtime-created broker-bar datastores.
@@ -156,6 +199,7 @@ class LiveConfig:
     connection: Mapping[str, Any]
     logging: Mapping[str, Any]
     controller: Mapping[str, Any]
+    flex: FlexSettings
     book: Mapping[str, Any]
     storage: StorageSettings
     market_data_store: Mapping[str, Any]

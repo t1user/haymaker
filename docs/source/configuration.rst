@@ -7,9 +7,8 @@ connections, logging, persistence, controller behavior, order defaults, and
 historical downloads. Strategy-specific parameters remain ordinary Python data
 in the user's strategy module; Haymaker does not parse or inject them.
 
-Configuration is loaded once by the command-line entrypoint. Live and
-dataloader configuration remain grouped into plain section mappings until each
-target constructs itself. Importing a Haymaker module does not inspect
+The command-line entrypoint loads configuration once. Each service receives
+its own settings. Importing a Haymaker module does not inspect
 command-line arguments or environment values.
 
 Precedence
@@ -40,9 +39,8 @@ The bundled profiles are defined in:
 Both files are complete, commented reference profiles. They enumerate the
 supported settings and pin the effective defaults used by their command. User
 override files only need to contain values that differ from the bundled
-profile. The loader validates configuration structure and typed storage
-settings; the runtime targets that consume the other sections validate their
-own fields and values.
+profile. The loader validates the configuration structure, storage settings
+and live Flex settings. Other services validate their own fields and values.
 
 Duplicate YAML keys and unknown top-level sections are rejected while loading.
 Section keys and values are interpreted by the target that consumes them;
@@ -83,8 +81,8 @@ Pass a profile-specific YAML file on the command line:
    haymaker strategy.py --file live_config.yaml
    dataloader contracts.csv --file dataloader_config.yaml
 
-Alternatively, select a deployment-specific file with one of the two supported
-environment variables:
+Alternatively, select a deployment-specific file with one of two environment
+variables:
 
 .. code-block:: bash
 
@@ -159,6 +157,9 @@ closely related runtime objects.
    permits inferred signal execution Book/target corrections. See
    :ref:`position-mismatch-policy` for trading safety and offline repair.
 
+``flex``
+   Optional execution reports. See :ref:`flex-execution-reports`.
+
 ``book``
    Construction-time state restoration, critical-save policy, ``orders`` and
    ``state`` Mongo collection names, and the rejected-order limit. The bundled
@@ -211,6 +212,74 @@ persistence objects.
    atoms may route new entries away from the expiring contract while market
    data and existing positions remain on ``ACTIVE``. Selector dates are
    evaluated as timezone-naive UTC and refreshed on supervised workload start.
+
+.. _flex-execution-reports:
+
+Flex execution reports
+----------------------
+
+Flex is disabled by default. Enabling it allows explicit requests through
+``haymaker.flex.FlexClient``. Loading the profile makes no request. The client
+returns evidence for inspection and makes no changes to Book.
+
+Create an execution-level Trade Confirmation query in Client Portal. Select
+the recent trading window, CSV with column headings, and the time zone used
+by the report. Set ``flex.query_id`` to the numeric template ID and
+``flex.report_timezone`` to the matching IANA name, such as ``Europe/Warsaw``.
+Both settings are required when ``flex.enabled`` is true.
+
+Supply the token only through the process environment variable
+``IBKR_FLEX_TOKEN``. This credential is an exception to the usual use of
+environment variables for profile selection. Haymaker does not read dotenv
+files. Keep the token out of YAML, command lines and logs. Treat the whole
+CSV as sensitive, including any local trailers.
+
+``flex.request_timeout`` defaults to 10 seconds per request.
+``flex.deadline`` defaults to 60 seconds for generation, pacing, polling and
+parsing together. Both values must be positive. The client limits responses
+to 8 MiB. It uses
+`IB's generation protocol <https://www.interactivebrokers.com/docs/web-api/flex-web-service/using-flex-web-service/generate-the-report>`_
+and polls the fixed
+`GetStatement endpoint <https://www.interactivebrokers.com/docs/web-api/api-reference/get-statement>`_
+only while the report is pending.
+
+Include these
+`confirmation fields <https://www.ibkrguides.com/reportingreference/reportguide/trade%20confirmation%20configuration.htm>`_
+in the query.
+
+* ``ClientAccountID``, ``ExecID``, ``OrderReference``, ``OrderID``, ``BrokerageOrderID``
+* ``Conid``, ``Buy/Sell``, ``Quantity``, ``Price``, ``Commission``, ``CommissionCurrency``
+* ``OrderType``, ``Code``, ``Date/Time``, ``OrderTime``, ``TradeDate``
+
+Use ``YYYYMMDDHHMMSS`` for both timestamps and ``YYYYMMDD`` for the trade date.
+Ambiguous and nonexistent local times invalidate the report. Report order IDs
+identify groups within the report only. A blank reference stays blank.
+Commission retains its reported sign. A blank commission remains unknown.
+
+To fetch a report in an asynchronous caller, use the loaded live configuration
+and the verified account.
+
+.. code-block:: python
+
+   from haymaker.flex import FlexClient
+
+   client = FlexClient(config.flex)
+   rows = await client.fetch(account)
+
+For a local file, call ``parse_flex_csv`` without credentials or network access.
+Pass the expected account and the report time zone explicitly.
+
+.. code-block:: python
+
+   from haymaker.flex_csv import parse_flex_csv
+
+   rows = parse_flex_csv(
+       report_path.read_bytes(), account=account, report_timezone="Europe/Warsaw"
+   )
+
+A header alone yields no executions. Check each row's ``issues`` for duplicates,
+conflicts, corrections and unsupported rows before using the evidence.
+The parser rejects malformed rows and account mismatches.
 
 Timeout policy API
 ------------------

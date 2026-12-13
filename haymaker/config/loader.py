@@ -12,6 +12,7 @@ import yaml
 from .settings import (
     DataloaderConfig,
     DataloaderStorageSettings,
+    FlexSettings,
     LiveConfig,
     MongoClientSettings,
     MongoSettings,
@@ -234,6 +235,26 @@ def _parse_dataloader_storage(
     )
 
 
+def _parse_flex(
+    data: dict[str, Any], environ: Mapping[str, str] | None
+) -> FlexSettings:
+    _reject_unknown(
+        data,
+        {"enabled", "query_id", "report_timezone", "request_timeout", "deadline"},
+        "flex",
+    )
+    if type(data.get("query_id")) is int:
+        data["query_id"] = str(data["query_id"])
+    try:
+        settings = FlexSettings(**data)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(str(exc)) from exc
+    environment = os.environ if environ is None else environ
+    if settings.enabled and not environment.get("IBKR_FLEX_TOKEN", "").strip():
+        raise ConfigError("Enabled Flex requires IBKR_FLEX_TOKEN")
+    return settings
+
+
 def load_live_config(
     command: "LiveCommand", environ: Mapping[str, str] | None = None
 ) -> LiveConfig:
@@ -244,6 +265,7 @@ def load_live_config(
         "connection",
         "logging",
         "controller",
+        "flex",
         "book",
         "storage",
         "market_data_store",
@@ -261,6 +283,7 @@ def load_live_config(
         connection=_section(config, "connection"),
         logging=_section(config, "logging"),
         controller=_section(config, "controller"),
+        flex=_parse_flex(_section(config, "flex"), environ),
         book=book,
         storage=_parse_storage(_section(config, "storage")),
         market_data_store=_section(config, "market_data_store"),
