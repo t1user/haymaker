@@ -1320,7 +1320,17 @@ selecting a fresh, distinct target database. The converter writes ``orders``,
 databases. It verifies every written record by reading the target back. Do not
 launch after an exception or incomplete verification.
 
-An interrupted conversion can be rerun against the identical source snapshot.
+Conversion uses batches of 256 and a private temporary SQLite file for
+converted BSON and identity checks. Reserve space for the archive and indexes
+on a trusted temporary filesystem. Both dry-run and apply remove the file
+on exit. Only current state and unfinished orders enter the validation Book.
+
+During writes, schema version zero on ``book:current`` blocks startup. The
+converter checks all target records, repeats the filtered restore and checks
+the source again before publishing and reading back the current schema.
+An interrupted conversion can resume only with the same source and exact
+previously written records. Repeating a verified conversion checks it again
+without rewriting it.
 Source fingerprints prevent changed-source retries from overwriting an earlier
 conversion. Foreign collections, records from another conversion and runtime-written
 targets are refused. Once the new runtime has used the target,
@@ -1343,7 +1353,10 @@ one matching active stop; optional take-profits must match its quantity,
 Contract, direction, position and OCA group. Missing old trailing stops are not
 reconstructed. Zero broker order IDs and contradictory persisted active/status
 evidence need explicit repair before conversion; no broker identities or final
-statuses are invented.
+statuses are invented. Resolve any missing accounted execution or unexplained
+quantity before retrying. An inactive nonterminal Trade needs review even if
+the old runtime removed it locally. A missing commission alone leaves the
+order unfinished.
 
 Before writing, conversion restores a real Book using isolated in-memory savers
 and checks legacy state and protection. It rereads the source to detect changes.
@@ -1352,9 +1365,9 @@ still reconciles the account and uses the configured mismatch policy. A protecti
 fill after the old runtime stops must be recovered by the new runtime before
 strategy startup. Run only one runtime against the account.
 
-The report distinguishes optional blotter totals from deduplicated Fill-level
-commission/P&L totals and includes signal/position order grouping even when
-blotter writing was disabled. No live schema fallback or dual writes exist.
+Review the fee-only order count, expenses per currency, execution and P&L
+coverage, unmatched blotter row count and restored holdings by signal.
+Optional blotter totals are separate. No live schema fallback or dual writes exist.
 Validation restores the converted owners and checks the signed totals by conId.
 
 All old snapshot history and additional legacy fields remain in the source

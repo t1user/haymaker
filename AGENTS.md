@@ -346,7 +346,9 @@ target database names. Select the actual legacy snapshot collection. Require
 reconciled, flushed, settled state; only protective orders may remain active.
 Preserve complete evidence, IB identifiers, signal/position attribution, honest
 timestamps and deterministic provenance. Validate Book restoration in memory
-before writes and verify complete target readback. Refuse ambiguous allocations,
+with unfinished orders only. Stream archives in bounded batches. Use temporary
+disk for exact identities. Reject unproved execution quantities. Keep schema
+zero until complete readback, filtered restore and source checks succeed. Refuse ambiguous allocations,
 changed-source retries, foreign/mixed targets and incompatible in-flight work.
 Keep provenance indexes sparse for later runtime writes. Arctic libraries stay
 untouched. See [State conversion](docs/source/execution.rst) for the workflow.

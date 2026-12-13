@@ -27,6 +27,7 @@ def legacy_trade():
     contract = ibi.Future(conId=1, symbol="ES", exchange="CME")
     order = ibi.Order(
         orderId=7,
+        account="test",
         clientId=2,
         permId=99,
         action="BUY",
@@ -225,14 +226,45 @@ def test_blotter_conversion_and_validation_totals():
     assert converted["signal_key"] == "alpha"
     assert converted["role"] == "CLOSE"
     assert report["totals"] == {"commission": 1.5, "realized_pnl": 10}
-    assert report["unmatched_blotter_order_ids"] == []
+    assert report["counts"]["blotter"] == 1
+
+
+class BoundedCursor:
+    """Reject eager reads and require a server-side batch limit."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.limit = None
+
+    def sort(self, key, direction):
+        self.rows.sort(key=lambda row: str(row.get(key)), reverse=direction < 0)
+        return self
+
+    def batch_size(self, size):
+        assert 0 < size <= 256
+        self.limit = size
+        return self
+
+    def __iter__(self):
+        assert self.limit
+        return iter(self.rows)
+
+    def __len__(self):
+        raise AssertionError("unbounded cursor materialization")
 
 
 class FakeCollection:
     def __init__(self, documents=None):
         self.documents = [dict(document) for document in documents or ()]
 
+    def insert_many(self, rows, ordered):
+        assert ordered and len(rows) <= 256
+        self.documents.extend(deepcopy(rows))
+
     def find(self, query):
+        return BoundedCursor(self.matches(query))
+
+    def matches(self, query):
         return [
             document
             for document in self.documents
@@ -240,7 +272,7 @@ class FakeCollection:
         ]
 
     def find_one(self, query, sort=None):
-        matches = self.find(query)
+        matches = self.matches(query)
         if sort:
             name, direction = sort[0]
             matches.sort(
@@ -253,7 +285,7 @@ class FakeCollection:
         return len(self.documents)
 
     def count_documents(self, query):
-        return len(self.find(query))
+        return len(self.matches(query))
 
     def index_information(self):
         return {}
@@ -562,42 +594,21 @@ def test_missing_models_selection_refuses_before_writes():
     assert client["fresh"]["orders"].documents == []
 
 
-def test_legacy_accounted_keys_survive_missing_trade_fill_history(
-    order_saver, state_saver
-):
-    """Rebound legacy Trades can omit fills that the snapshot already includes."""
+def test_missing_accounted_fill_requires_review_before_moving_quantity():
     client = migration_client()
     client["legacy"]["orders"].documents[0]["accounted_exec_ids"] = [
         "exec-1",
         "older-fill",
     ]
-    migrate(
-        client,
-        source_database="legacy",
-        target_database="fresh",
-        source_stopped=True,
-        apply=True,
-    )
-    for document in client["fresh"]["orders"].documents:
-        order_saver.save(document)
-    for document in client["fresh"]["state"].documents:
-        state_saver.save(document)
-    book = Book(
-        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
-    )
-    old_fill = deepcopy(legacy_trade().fills[0])
-    old_fill.execution.execId = "older-fill"
-    old_fill.commissionReport.execId = "older-fill"
-    assert book.apply_fill(book.orders.by_id(7).trade, old_fill)
-    assert len(book.orders.by_id(7).fills) == 2
-    (saved,) = order_saver.read({"orderId": 7})
-    assert saved["legacy_accounted_exec_ids"] == ["exec-1", "older-fill"]
-    assert saved["revision"] != saved["migration_key"]
-    assert book.positions.filled_quantity(old_fill.contract) == 1
-    restored = Book(
-        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
-    )
-    assert restored.positions.filled_quantity(old_fill.contract) == 1
+    with pytest.raises(ValueError, match="Unproven accounted quantity"):
+        migrate(
+            client,
+            source_database="legacy",
+            target_database="fresh",
+            source_stopped=True,
+            apply=True,
+        )
+    assert not client["fresh"]["orders"].documents
 
 
 def test_apply_requires_explicit_stopped_source_and_distinct_databases():
@@ -792,7 +803,7 @@ def test_foreign_target_collection_is_refused():
 def test_target_readback_catches_missing_writes(monkeypatch):
     client = migration_client()
     monkeypatch.setattr(
-        client["fresh"]["orders"], "replace_one", lambda *args, **kwargs: None
+        client["fresh"]["orders"], "insert_many", lambda *args, **kwargs: None
     )
     with pytest.raises(RuntimeError, match="complete conversion plan"):
         migrate(
@@ -806,12 +817,12 @@ def test_target_readback_catches_missing_writes(monkeypatch):
 
 def test_interrupted_target_can_resume_identical_source(monkeypatch):
     client = migration_client()
-    original = client["fresh"]["state"].replace_one
+    original = client["fresh"]["state"].insert_many
 
     def fail(*args, **kwargs):
         raise RuntimeError("interrupted write")
 
-    monkeypatch.setattr(client["fresh"]["state"], "replace_one", fail)
+    monkeypatch.setattr(client["fresh"]["state"], "insert_many", fail)
     with pytest.raises(RuntimeError, match="interrupted write"):
         migrate(
             client,
@@ -821,7 +832,8 @@ def test_interrupted_target_can_resume_identical_source(monkeypatch):
             apply=True,
         )
     assert len(client["fresh"]["orders"].documents) == 2
-    monkeypatch.setattr(client["fresh"]["state"], "replace_one", original)
+    assert client["fresh"]["state"].documents[0]["schema_version"] == 0
+    monkeypatch.setattr(client["fresh"]["state"], "insert_many", original)
     report = migrate(
         client,
         source_database="legacy",
@@ -911,3 +923,111 @@ def test_conversion_keeps_missing_fees_resident():
     )
     assert not document["active"] and document["terminated"] is False
     assert not document["generated_reference"]
+
+
+def apply_fake(client):
+    return migrate(
+        client,
+        source_database="legacy",
+        target_database="fresh",
+        source_stopped=True,
+        apply=True,
+    )
+
+
+def test_archive_spans_batches_and_only_unfinished_orders_restore(monkeypatch):
+    client = migration_client()
+    orders = client["legacy"]["orders"].documents
+    for i in range(260):
+        current = legacy_trade()
+        current.order.orderId = current.orderStatus.orderId = 1000 + i
+        current.order.permId = 2000 + i
+        current.fills = []
+        current.orderStatus.status = "Cancelled"
+        current.orderStatus.filled = 0
+        orders.append(dict(orders[0], _id=f"archive-{i:04}", trade=tree(current)))
+    orders[-1]["trade"] = orders[0]["trade"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        apply_fake(client)
+    assert not client["fresh"]["orders"].documents
+    orders.pop()
+    calls = []
+    original = client["fresh"]["orders"].find
+
+    def track(query):
+        calls.append(query)
+        return original(query)
+
+    monkeypatch.setattr(client["fresh"]["orders"], "find", track)
+    report = apply_fake(client)
+    assert report["counts"]["orders"] == 261
+    assert calls.count({"terminated": False}) == 1
+    assert report["book_restoration"]["accounts"] == ["test"]
+
+
+def test_fee_only_order_and_currency_totals():
+    client = migration_client()
+    first = client["legacy"]["orders"].documents[0]
+    current = decode_tree(first["trade"])
+    current.fills[0].commissionReport.execId = ""
+    first.update(trade=tree(current), accounted_exec_ids=["exec-1"])
+    report = apply_fake(client)
+    assert report["counts"]["fee_only_orders"] == 1
+    assert report["fill_totals"]["missing_fees"] == 1
+    assert report["fill_totals"]["missing_pnl"] == 1
+    saved = client["fresh"]["orders"].find_one({"orderId": 7})
+    assert not saved["terminated"]
+    assert saved["legacy_accounted_exec_ids"] == ["exec-1"]
+
+
+@pytest.mark.parametrize(
+    "problem", ["mixed", "quantity", "pruned", "unaccounted_stop", "nonterminal"]
+)
+def test_unsettled_or_ambiguous_evidence_blocks_writes(problem):
+    client = migration_client()
+    stop = client["legacy"]["orders"].documents[1]
+    current = decode_tree(stop["trade"])
+    if problem == "mixed":
+        current.order.account = "another"
+    if problem == "quantity":
+        current.orderStatus.filled = 1
+    if problem == "pruned":
+        stop["active"] = False
+    if problem == "nonterminal":
+        current.orderStatus.status = "Inactive"
+    if problem == "unaccounted_stop":
+        item = legacy_trade().fills[0]
+        item.execution.orderId = 8
+        item.execution.permId = 100
+        item.execution.side = "SLD"
+        item.execution.execId = "offline"
+        current.fills = [item]
+        stop["accounted_exec_ids"] = []
+    stop["trade"] = tree(current)
+    with pytest.raises(ValueError):
+        apply_fake(client)
+    assert not client["fresh"]["state"].documents
+
+
+@pytest.mark.parametrize("drift", [True, False])
+def test_readback_refuses_corruption_or_source_drift(monkeypatch, drift):
+    client = migration_client()
+    orders = client["fresh"]["orders"]
+    insert = orders.insert_many
+
+    def change(rows, ordered):
+        insert(rows, ordered)
+        if drift:
+            client["legacy"]["blotter"].documents[0]["commission"] = 0
+        else:
+            orders.documents[0]["params"]["price"] = 3
+
+    monkeypatch.setattr(orders, "insert_many", change)
+    with pytest.raises(RuntimeError, match="Source changed|conversion plan"):
+        apply_fake(client)
+    assert (
+        client["fresh"]["state"].find_one({"state_key": "book:current"})[
+            "schema_version"
+        ]
+        == 0
+    )

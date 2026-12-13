@@ -10,6 +10,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
+from decimal import Decimal
+from itertools import islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
@@ -17,7 +23,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 import ib_insync as ibi
-from bson import json_util  # type: ignore
+from bson import BSON, json_util
+from bson.codec_options import CodecOptions
 from pymongo import MongoClient  # type: ignore
 
 from haymaker.book.positions import SignalExecutionState, Position, encode_positions
@@ -30,6 +37,10 @@ from haymaker.book import (
 from haymaker.misc import decode_tree, tree
 from haymaker.saver import AbstractBaseSaver, create_order_indexes
 from haymaker.book.persistence import book_metadata
+from haymaker.book.orders import execution_totals
+
+BATCH_SIZE = 256
+UTC_CODEC = CodecOptions(tz_aware=True)
 
 MIGRATION_ID = "dev-to-book"
 COLLECTION_IDENTITIES = {
@@ -175,7 +186,7 @@ def convert_order(
         for old_name, new_name in (("old", "old_contract"), ("new", "new_contract")):
             if old_name in params:
                 params.setdefault(new_name, params[old_name])
-    if "active" in document and bool(document["active"]) != trade.isActive():
+    if "active" in document and document["active"] is not trade.isActive():
         raise ValueError(
             f"orderId={trade.order.orderId} active flag disagrees with Trade status; "
             "reconcile the source instead of inventing a broker status"
@@ -210,6 +221,8 @@ def convert_order(
         **migration,
     }
     if "accounted_exec_ids" in document:
+        if not isinstance(document["accounted_exec_ids"], (list, tuple)):
+            raise ValueError("Invalid legacy fill keys")
         result["legacy_accounted_exec_ids"] = list(document["accounted_exec_ids"])
     result["terminated"] = OrderInfo.decode(result)._incomplete_reason() is None
     return result
@@ -219,7 +232,7 @@ def convert_latest_strategy_snapshot(
     document: Mapping[str, Any],
     *,
     source_database: str,
-    orders: Sequence[Mapping[str, Any]] = (),
+    installed_stops: set[tuple[str, str]] | None = None,
     source_collection: str = "strategies",
 ) -> list[dict[str, Any]]:
     """Convert useful latest strategy state and skip historical snapshots."""
@@ -247,13 +260,6 @@ def convert_latest_strategy_snapshot(
             state.get("timestamp"),
             document.get("timestamp"),
             name=f"strategy {signal_key!r}",
-        )
-        _validate_snapshot_fills(
-            signal_key,
-            orders,
-            snapshot_time=_legacy_timestamp(
-                document.get("timestamp"), name="whole-system snapshot"
-            ),
         )
         if quantity and (not isinstance(contract, ibi.Contract) or not contract.conId):
             raise ValueError(
@@ -292,12 +298,8 @@ def convert_latest_strategy_snapshot(
                 "entry_quantity": 0,
                 "entry_price": None,
                 "stop_installed": bool(quantity)
-                and any(
-                    order["role"] == "STOP_LOSS"
-                    and order["signal_key"] == signal_key
-                    and order["position_id"] == state.get("position_id")
-                    for order in orders
-                ),
+                and (signal_key, state.get("position_id"))
+                in (installed_stops or set()),
                 "updated_at": snapshot_time,
                 "revision": migration["migration_key"],
                 **migration,
@@ -307,36 +309,27 @@ def convert_latest_strategy_snapshot(
 
 
 def _validate_snapshot_fills(
-    signal_key: str,
-    orders: Sequence[Mapping[str, Any]],
-    *,
-    snapshot_time: datetime | None = None,
+    info: OrderInfo, timestamp: datetime, accounted: list[str] | None
 ) -> None:
-    """Verify the stopped snapshot covers the converted execution evidence."""
-    for order in orders:
-        if order.get("signal_key") != signal_key:
-            continue
-        is_bag = isinstance(decode_tree(order["trade"]).contract, ibi.Bag)
-        accounted = order.get("legacy_accounted_exec_ids")
-        if accounted is not None and not is_bag:
-            # Rebinding a legacy Trade can lose older Fill objects while its
-            # accounting keys survive. Late recovery must not count them twice.
-            if any(not isinstance(key, str) or not key for key in accounted):
-                raise ValueError(f"Signal {signal_key!r} has invalid legacy fill keys")
-        for fill in order.get("fills", ()):
-            record = FillRecord.decode(fill)
-            if snapshot_time is not None and record.time > snapshot_time:
-                raise ValueError(
-                    f"Signal {signal_key!r} has a fill newer than its snapshot; "
-                    "reconcile and flush the old runtime before migration"
-                )
-            if is_bag:
-                continue
-            if accounted is not None and record.deduplication_key not in accounted:
-                raise ValueError(
-                    f"Signal {signal_key!r} has an unaccounted legacy fill "
-                    f"{record.deduplication_key!r}; reconcile before migration"
-                )
+    """Require the stopped snapshot to cover this order's executions."""
+    if accounted is not None and (
+        len(accounted) != len(set(accounted))
+        or any(not isinstance(key, str) or not key for key in accounted)
+    ):
+        raise ValueError("Invalid legacy fill keys")
+    for record in info.fills:
+        if max(record.time, record.execution.time) > timestamp:
+            raise ValueError(
+                "Signal has a fill newer than its snapshot; reconcile and flush the old runtime before migration"
+            )
+        if (
+            not isinstance(info.trade.contract, ibi.Bag)
+            and accounted is not None
+            and record.deduplication_key not in info.legacy_accounted_exec_ids
+        ):
+            raise ValueError(
+                "Signal has an unaccounted legacy fill; reconcile before migration"
+            )
 
 
 def convert_blotter(
@@ -365,59 +358,7 @@ def convert_blotter(
 def _latest_snapshot(collection: Any) -> Mapping[str, Any] | None:
     """Read only the latest legacy whole-system strategy snapshot."""
 
-    return collection.find_one({}, sort=[("timestamp", -1)])
-
-
-def _ensure_target_compatible(
-    database: Any, *, source_database: str, source_fingerprint: str
-) -> None:
-    """Refuse a non-empty target that was not created by this converter."""
-
-    foreign = set(database.list_collection_names()) - COLLECTION_IDENTITIES.keys()
-    if foreign:
-        raise RuntimeError(
-            f"Target database contains foreign collections: {sorted(foreign)}"
-        )
-    for collection_name in ("orders", "state", "blotter"):
-        collection = database[collection_name]
-        count = collection.count_documents({})
-        compatible = collection.count_documents(
-            {
-                "migration_id": MIGRATION_ID,
-                "source_database": source_database,
-                "source_fingerprint": source_fingerprint,
-            }
-        )
-        if count != compatible or (
-            collection_name != "blotter"
-            and any(
-                row.get("revision") != row.get("migration_key")
-                for row in collection.find({})
-            )
-        ):
-            raise RuntimeError(
-                f"Target collection {collection_name!r} is incompatible or "
-                "contains foreign, changed-source, or runtime-written data"
-            )
-
-
-def _upsert_documents(
-    collection: Any,
-    documents: Iterable[Mapping[str, Any]],
-    *,
-    identity_field: str,
-) -> int:
-    """Idempotently upsert converted documents by deterministic provenance."""
-
-    count = 0
-    for document in documents:
-        collection.replace_one(
-            {identity_field: document[identity_field]},
-            dict(document),
-            upsert=True,
-        )
-        count += 1
-    return count
+    return collection.find_one({}, sort=[("timestamp", -1), ("_id", -1)])
 
 
 def _fingerprint(value: Any) -> str:
@@ -428,47 +369,10 @@ def _fingerprint(value: Any) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _read_source(database: Any, strategy_collection: str) -> dict[str, Any]:
-    """Capture accounting evidence without instantiating runtime database services."""
-    return {
-        "orders": list(database["orders"].find({})),
-        "state": list(database["state"].find({})),
-        "blotter": list(database["blotter"].find({})),
-        "strategy_collection": strategy_collection,
-        "snapshot": _latest_snapshot(database[strategy_collection]),
-        "strategy_snapshots": database[strategy_collection].count_documents({}),
-    }
-
-
-def _source_fingerprint(source: Mapping[str, Any]) -> str:
-    """Make database fingerprint independent of Mongo cursor ordering."""
-    return _fingerprint(
-        {
-            **source,
-            **{
-                name: sorted(_fingerprint(document) for document in source[name])
-                for name in COLLECTION_IDENTITIES
-            },
-        }
-    )
-
-
-def _require_unique(documents: Sequence[Mapping[str, Any]], field: str) -> None:
-    """Reject missing or duplicate natural identities before any target writes."""
-    identities = [document.get(field) for document in documents]
-    if any(identity is None for identity in identities):
-        raise ValueError(f"Missing {field} in converted records")
-    duplicates = [
-        identity for identity, count in Counter(identities).items() if count > 1
-    ]
-    if duplicates:
-        raise ValueError(f"Duplicate {field} in converted records: {duplicates}")
-
-
 class _ValidationSaver(AbstractBaseSaver):
     """Keep Book restoration and identity publication entirely in memory."""
 
-    def __init__(self, documents: Sequence[Mapping[str, Any]], identity: str) -> None:
+    def __init__(self, documents: Iterable[Mapping[str, Any]], identity: str) -> None:
         self.documents = {
             document[identity]: deepcopy(dict(document)) for document in documents
         }
@@ -507,41 +411,22 @@ class _ValidationSaver(AbstractBaseSaver):
 
 
 def _validate_restoration(
-    orders: Sequence[Mapping[str, Any]],
+    orders: Iterable[Mapping[str, Any]],
     states: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Restore real Book accounting using isolated savers and inspect identities."""
-    state_saver = _ValidationSaver(states, "state_key")
-    _require_unique([row for row in orders if row["permId"]], "permId")
-    fill_keys: set[str] = set()
-    accounts: set[str] = set()
-    for document in orders:
-        info = OrderInfo.decode(document)
-        if info.trade.order.account:
-            accounts.add(info.trade.order.account)
-        for record in info.fills:
-            if record.deduplication_key in fill_keys:
-                raise ValueError(
-                    f"Duplicate fill identity {record.deduplication_key!r}"
-                )
-            fill_keys.add(record.deduplication_key)
-            if record.execution.acctNumber:
-                accounts.add(record.execution.acctNumber)
-    if len(accounts) > 1:
-        raise ValueError("Source contains more than one account/subaccount")
-    metadata = book_metadata(
-        mode=ExecutionMode.SIGNAL.value, account=next(iter(accounts), None)
-    )
-    state_saver.save({**metadata, "revision": "validation"})
+    account: str | None,
+) -> dict[str, Any]:
+    """Decode only current state and unfinished orders in an isolated Book."""
     book = Book(
-        order_saver=_ValidationSaver(
-            [row for row in orders if not row["terminated"]], "orderId"
-        ),
-        state_saver=state_saver,
+        order_saver=_ValidationSaver(orders, "orderId"),
+        state_saver=_ValidationSaver(states, "state_key"),
         save_async=False,
         restore=True,
     )
+    if book.execution_mode != ExecutionMode.SIGNAL or book.account != account:
+        raise ValueError("Restored Book identity differs from source")
     for document in states:
+        if document["state_type"] == "book":
+            continue
         expected = SignalExecutionState.decode(document)
         restored = book.positions._for_signal(expected.signal_key)
         if restored is None or restored.encode() != expected.encode():
@@ -549,10 +434,9 @@ def _validate_restoration(
                 f"Book restoration changes legacy signal {expected.signal_key!r}"
             )
     _validate_legacy_protection(book)
-    restored_states = list(state_saver.read())
     return {
         "validated": True,
-        "accounts": sorted(accounts),
+        "accounts": [account] if account else [],
         "positions_by_con_id": {
             str(contract.conId): quantity
             for contract, quantity in book.positions.by_contract().items()
@@ -567,7 +451,7 @@ def _validate_restoration(
             }
             for state in book.positions._signal_states().values()
         },
-    }, restored_states
+    }
 
 
 def _validate_legacy_protection(book: Book) -> None:
@@ -603,135 +487,345 @@ def _validate_legacy_protection(book: Book) -> None:
             raise ValueError(
                 f"Held signal {state.signal_key!r} requires exactly one active stop before cutover"
             )
+        if len(protection) > 2:
+            raise ValueError("Only one optional take-profit is supported")
         if len(protection) > 1:
             groups = {info.trade.order.ocaGroup for info in protection}
-            if len(groups) != 1 or "" in groups:
+            if (
+                len(groups) != 1
+                or "" in groups
+                or len({i.trade.order.ocaType for i in protection}) != 1
+            ):
                 raise ValueError(
                     f"Signal {state.signal_key!r} has inconsistent protection OCA groups"
                 )
 
 
-def _validate_settled_orders(
-    orders: Sequence[Mapping[str, Any]],
-    states: Sequence[Mapping[str, Any]],
-) -> None:
-    """Reject working trading intent and incomplete legacy attribution."""
-    sources = {
-        state.get("signal_key")
-        for state in states
-        if state.get("state_type") == "signal_execution"
-    }
-    for document in orders:
-        info = OrderInfo.decode(document)
-        if bool(document["active"]) != info.active:
-            raise ValueError(
-                f"orderId={info.orderId} active flag disagrees with Trade status"
-            )
-        if info.active and info.role not in {"STOP_LOSS", "TAKE_PROFIT"}:
-            raise ValueError(
-                f"Finish pending {info.role} orderId={info.orderId} under the old runtime before migration"
-            )
-        if info.signal_key not in sources and (
-            info.fills or info.active or document.get("legacy_accounted_exec_ids")
-        ):
-            raise ValueError(
-                f"Missing legacy snapshot signal for orderId={info.orderId}: {info.signal_key!r}"
-            )
+def _cursor(
+    collection: Any, query: dict[str, Any] | None = None
+) -> Iterable[dict[str, Any]]:
+    cursor = collection.find(query or {}).batch_size(BATCH_SIZE)
+    return cursor if query else cursor.sort("_id", 1)
 
 
-def _verify_written_target(database: Any, expected: Mapping[str, Any]) -> None:
-    """Read back every target record and refuse missing, extra or altered data."""
-    for collection in COLLECTION_IDENTITIES:
-        actual = [
-            {key: value for key, value in document.items() if key != "_id"}
-            for document in database[collection].find({})
-        ]
-        if sorted(map(_fingerprint, actual)) != sorted(
-            map(_fingerprint, expected[collection])
-        ):
-            raise RuntimeError(
-                f"Target {collection!r} does not match the complete conversion plan; do not launch"
-            )
+def _without_id(document: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in document.items() if k != "_id"}
+
+
+def _scan_source(
+    source: Any, collection: str, plan: _Plan | None = None
+) -> tuple[str, dict[str, int]]:
+    """Use the same deterministic cursor order for planning and drift checks."""
+    snapshot = _latest_snapshot(source[collection])
+    if not snapshot:
+        raise ValueError(
+            f"No snapshot in {collection!r}; select the real legacy collection with --strategy-collection"
+        )
+    if source["state"].find_one({}):
+        raise ValueError("Component state input is unsupported; use a dev source")
+    counts = {"strategy_snapshots": source[collection].count_documents({}), "state": 0}
+    digest = hashlib.sha256(_fingerprint((collection, snapshot, counts)).encode())
+    timestamp = _legacy_timestamp(
+        snapshot.get("timestamp"), name="whole-system snapshot"
+    )
+    for name in ("orders", "blotter"):
+        digest.update(name.encode())
+        counts[name] = 0
+        for row in _cursor(source[name]):
+            digest.update(_fingerprint(row).encode())
+            counts[name] += 1
+            if plan is not None:
+                if name == "orders":
+                    plan.order(row, snapshot, timestamp)
+                else:
+                    plan.add(name, convert_blotter(row, source_database=plan.source))
+    if plan is not None:
+        plan.states = convert_latest_strategy_snapshot(
+            snapshot,
+            source_database=plan.source,
+            source_collection=collection,
+            installed_stops=plan.stops,
+        )
+    return digest.hexdigest(), counts
 
 
 def validation_report(
-    orders: Sequence[Mapping[str, Any]],
+    orders: Iterable[Mapping[str, Any]],
     states: Sequence[Mapping[str, Any]],
-    blotter: Sequence[Mapping[str, Any]],
+    blotter: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Return reconciliation totals and representative grouping counts."""
+    """Count execution evidence separately from optional reporting rows."""
+    counts = Counter(
+        orders=0,
+        blotter=0,
+        state=len(states),
+        active_orders=0,
+        active_positions=sum(bool(s.get("positions")) for s in states),
+        fee_only_orders=0,
+    )
+    fees: Counter[str] = Counter()
+    pnl = Decimal(0)
+    blotter_fees = blotter_pnl = Decimal(0)
+    coverage = Counter(unique_fills=0, missing_fees=0, missing_pnl=0)
+    identifiers = Counter(orders_missing_perm_id=0, fills_missing_exec_id=0)
+    for row in orders:
+        counts["orders"] += 1
+        counts["active_orders"] += int(row["active"])
+        identifiers["orders_missing_perm_id"] += int(not row.get("permId"))
+        if not row.get("terminated", True) and not row["active"]:
+            counts["fee_only_orders"] += 1
+        for fill in row.get("fills", ()):
+            record = FillRecord.decode(fill)
+            coverage["unique_fills"] += 1
+            identifiers["fills_missing_exec_id"] += int(not record.execution.execId)
+            report = record.commission_report
+            if report is None:
+                coverage["missing_fees"] += 1
+                coverage["missing_pnl"] += 1
+            else:
+                fees[report.currency or "unknown"] += Decimal(str(report.commission))
+                pnl += Decimal(str(report.realizedPNL))
+    for row in blotter:
+        counts["blotter"] += 1
+        blotter_fees += Decimal(str(row.get("commission") or 0))
+        blotter_pnl += Decimal(str(row.get("realizedPNL") or 0))
+    return dict(
+        counts=dict(counts),
+        broker_identifiers=dict(identifiers),
+        totals=dict(commission=blotter_fees, realized_pnl=blotter_pnl),
+        fill_totals=dict(**coverage, fees_by_currency=dict(fees), realized_pnl=pnl),
+    )
 
-    commissions = sum(float(row.get("commission") or 0) for row in blotter)
-    realized_pnl = sum(float(row.get("realizedPNL") or 0) for row in blotter)
-    grouping = Counter(
-        (
-            str(row.get("signal_key")),
-            str(row.get("position_id")),
+
+class _Plan:
+    """Keep exact archive identities and converted BSON on temporary disk."""
+
+    def __init__(self, db: sqlite3.Connection, source: str) -> None:
+        self.db = db
+        self.source = source
+        self.account: str | None = None
+        self.states: list[dict[str, Any]] = []
+        self.stops: set[tuple[str, str]] = set()
+        db.executescript("""
+        CREATE TABLE records (kind TEXT, identity TEXT, provenance TEXT UNIQUE,
+            unfinished INTEGER, body BLOB, seen INTEGER DEFAULT 0, PRIMARY KEY(kind,identity));
+        CREATE TABLE identities (kind TEXT, value TEXT, PRIMARY KEY(kind,value));
+        """)
+
+    def unique(self, kind: str, value: Any) -> None:
+        try:
+            self.db.execute("INSERT INTO identities VALUES (?,?)", (kind, str(value)))
+        except sqlite3.IntegrityError:
+            raise ValueError(f"Duplicate {kind} in converted records") from None
+
+    def add(self, name: str, row: dict[str, Any]) -> None:
+        key = COLLECTION_IDENTITIES[name]
+        if row.get(key) is None:
+            raise ValueError(f"Missing {key}")
+        try:
+            self.db.execute(
+                "INSERT INTO records(kind,identity,provenance,unfinished,body) VALUES(?,?,?,?,?)",
+                (
+                    name,
+                    str(row[key]),
+                    row["migration_key"],
+                    row.get("terminated") is False,
+                    BSON.encode(row),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"Duplicate {key} or migration_key") from None
+
+    def order(
+        self, raw: dict[str, Any], snapshot: Mapping[str, Any], timestamp: datetime
+    ) -> None:
+        row = convert_order(raw, source_database=self.source)
+        self.add("orders", row)
+        info = OrderInfo.decode(row)
+        if info.permId:
+            self.unique("permId", info.permId)
+        if info.signal_key not in snapshot and (
+            info.fills or info.active or info.legacy_accounted_exec_ids
+        ):
+            raise ValueError(
+                f"Missing legacy snapshot signal for orderId={info.orderId}"
+            )
+        if info.active and info.role not in {"STOP_LOSS", "TAKE_PROFIT"}:
+            raise ValueError(
+                f"Finish pending {info.role} orderId={info.orderId} before migration"
+            )
+        if not info.active and not info.trade.isDone():
+            raise ValueError("Nonterminal inactive order requires review")
+        if info.active and (
+            not info.position_id
+            or not info.signal_key
+            or info.signal_key == "UNKNOWN"
+            or info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}
+            or info.submitted_at > timestamp
+        ):
+            raise ValueError("Unsettled protective order")
+        if info.active:
+            self.unique(info.role, info.signal_key)
+        if info.active and info.role == "STOP_LOSS":
+            self.stops.add((info.signal_key, info.position_id))
+        _validate_snapshot_fills(info, timestamp, row.get("legacy_accounted_exec_ids"))
+        for account in (
+            info.trade.order.account,
+            *(r.execution.acctNumber for r in info.fills),
+        ):
+            if account and self.account and account != self.account:
+                raise ValueError("Source contains more than one account/subaccount")
+            self.account = account or self.account
+        for r in info.fills:
+            if not isinstance(info.trade.contract, ibi.Bag) and (
+                r.contract != info.trade.contract
+                or r.execution.side
+                != {"BUY": "BOT", "SELL": "SLD"}.get(info.trade.order.action)
+                or r.execution.shares <= 0
+            ):
+                raise ValueError("Conflicting execution side, contract or quantity")
+            self.unique("fill identity", r.deduplication_key)
+            if (
+                r.execution.orderId not in (0, info.orderId)
+                or (r.execution.clientId and r.execution.clientId != info.clientId)
+                or (
+                    r.execution.permId
+                    and info.permId
+                    and r.execution.permId != info.permId
+                )
+            ):
+                raise ValueError("Ambiguous broker fill identity")
+        quantity, _ = execution_totals(info.report_trade())
+        if (
+            info.execution_gap()
+            or quantity != info.required_quantity
+            or quantity > info.trade.order.totalQuantity
+            or not info.legacy_accounted_exec_ids.issubset(info._applied_fill_keys)
+            or info._incomplete_reason() not in {None, "commission", "working"}
+        ):
+            raise ValueError(
+                f"Unproven accounted quantity or incomplete evidence on orderId={info.orderId}; review before conversion"
+            )
+
+    def finish(self, digest: str) -> None:
+        if self.account is None and self.stops:
+            raise ValueError("Missing account for protected positions")
+        self.digest = digest
+        meta = book_metadata(mode=ExecutionMode.SIGNAL.value, account=self.account)
+        meta.update(
+            provenance(
+                source_database=self.source,
+                source_collection="state",
+                source_id="derived:book:current",
+            )
         )
-        for row in blotter
-    )
-    order_ids = {order.get("orderId") for order in orders}
-    blotter_ids = {row.get("order_id") for row in blotter}
-    position_groups = [
-        f"{signal_key}|{position_id}"
-        for signal_key, position_id in grouping
-        if signal_key != "None" and position_id != "None"
-    ]
-    fill_records = {
-        fill["deduplication_key"]: FillRecord.decode(fill)
-        for order in orders
-        for fill in order.get("fills", ())
-    }
-    reports = [
-        record.commission_report
-        for record in fill_records.values()
-        if record.commission_report is not None
-    ]
-    order_groups = Counter(
-        (str(order.get("signal_key")), str(order.get("position_id")))
-        for order in orders
-    )
-    return {
-        "counts": {
-            "orders": len(orders),
-            "state": len(states),
-            "blotter": len(blotter),
-            "active_orders": sum(bool(order.get("active")) for order in orders),
-            "active_positions": sum(bool(state.get("positions")) for state in states),
-        },
-        "totals": {
-            "commission": commissions,
-            "realized_pnl": realized_pnl,
-        },
-        "fill_totals": {
-            "unique_fills": len(fill_records),
-            "commission": sum(report.commission for report in reports),
-            "realized_pnl": sum(report.realizedPNL for report in reports),
-        },
-        "order_source_position_groups": {
-            f"{source}|{position}": count
-            for (source, position), count in order_groups.items()
-        },
-        "source_position_groups": {
-            f"{signal_key}|{position_id}": count
-            for (signal_key, position_id), count in grouping.items()
-        },
-        "unmatched_blotter_order_ids": sorted(
-            order_id for order_id in blotter_ids - order_ids if order_id is not None
-        ),
-        "broker_identifiers": {
-            "orders_missing_order_id": sum(
-                not order.get("orderId") for order in orders
-            ),
-            "orders_missing_perm_id": sum(not order.get("permId") for order in orders),
-            "fills_missing_exec_id": sum(
-                not fill.get("execution", {}).get("Execution", {}).get("execId")
-                for order in orders
-                for fill in order.get("fills", ())
-            ),
-        },
-        "representative_position_positions": sorted(position_groups)[:10],
-    }
+        meta.update(revision=meta["migration_key"], source_fingerprint=digest)
+        self.metadata = meta
+        self.incomplete = {**meta, "schema_version": 0}
+        self.states.append(meta)
+        for state in self.states:
+            state["source_fingerprint"] = digest
+            self.add("state", state)
+        self.restored = _validate_restoration(
+            self.rows("orders", "unfinished=1"), self.states, self.account
+        )
+
+    def rows(self, name: str, condition: str = "1") -> Iterable[dict[str, Any]]:
+        for (body,) in self.db.execute(
+            f"SELECT body FROM records WHERE kind=? AND {condition} ORDER BY identity",
+            (name,),
+        ):
+            row = BSON(body).decode(codec_options=UTC_CODEC)
+            row["source_fingerprint"] = self.digest
+            yield row
+
+    def report(self) -> dict[str, Any]:
+        result = validation_report(
+            self.rows("orders"), self.states, self.rows("blotter")
+        )
+        result["book_restoration"] = self.restored
+        result["unmatched_blotter_rows"] = sum(
+            1
+            for row in self.rows("blotter")
+            if row.get("order_id") is not None
+            and not self.db.execute(
+                "SELECT 1 FROM records WHERE kind='orders' AND identity=?",
+                (str(row["order_id"]),),
+            ).fetchone()
+        )
+        return result
+
+    def check_target(self, target: Any, *, complete: bool) -> bool:
+        """Check exact content and multiplicity, even on an interrupted retry."""
+        if set(target.list_collection_names()) - COLLECTION_IDENTITIES.keys():
+            raise RuntimeError("Target database contains foreign collections")
+        self.db.execute("UPDATE records SET seen=0")
+        marker = None
+        found = False
+        for name, key in COLLECTION_IDENTITIES.items():
+            for row in _cursor(target[name]):
+                found = True
+                actual = _without_id(row)
+                identity = str(actual.get(key))
+                expected = self.db.execute(
+                    "SELECT body FROM records WHERE kind=? AND identity=? AND seen=0",
+                    (name, identity),
+                ).fetchone()
+                if not expected or actual.get("source_fingerprint") != self.digest:
+                    raise RuntimeError(
+                        "Target is incompatible: foreign, changed-source or runtime-written data"
+                    )
+                wanted = BSON(expected[0]).decode(codec_options=UTC_CODEC)
+                wanted["source_fingerprint"] = self.digest
+                if name == "state" and identity == "book:current":
+                    marker = actual
+                    if actual == self.incomplete:
+                        wanted = self.incomplete
+                if _fingerprint(actual) != _fingerprint(wanted):
+                    raise RuntimeError(
+                        "Target has runtime-written data or does not match the complete conversion plan"
+                    )
+                self.db.execute(
+                    "UPDATE records SET seen=1 WHERE kind=? AND identity=?",
+                    (name, identity),
+                )
+        ready = marker == self.metadata
+        if (found and marker is None) or (
+            (complete or ready)
+            and self.db.execute("SELECT 1 FROM records WHERE seen=0 LIMIT 1").fetchone()
+        ):
+            raise RuntimeError(
+                "Target does not match the complete conversion plan; do not launch"
+            )
+        return ready
+
+    def write(self, target: Any) -> None:
+        create_order_indexes(target["orders"])
+        target["state"].create_index("state_key", unique=True)
+        for name in COLLECTION_IDENTITIES:
+            target[name].create_index("migration_key", unique=True, sparse=True)
+        target["state"].replace_one(
+            {
+                "state_key": "book:current",
+                "schema_version": 0,
+                "source_fingerprint": self.digest,
+            },
+            dict(self.incomplete),
+            upsert=True,
+        )
+        if (
+            _without_id(target["state"].find_one({"state_key": "book:current"}) or {})
+            != self.incomplete
+        ):
+            raise RuntimeError("Target incomplete marker missing")
+        for name in ("orders", "blotter", "state"):
+            pending = iter(
+                self.rows(
+                    name, "seen=0 AND NOT (kind='state' AND identity='book:current')"
+                )
+            )
+            while batch := list(islice(pending, BATCH_SIZE)):
+                target[name].insert_many(batch, ordered=True)
 
 
 def migrate(
@@ -776,108 +870,72 @@ def migrate(
         )
     source = client[source_database]
     target = client[target_database]
-    original = _read_source(source, strategy_collection)
-    source_fingerprint = _source_fingerprint(original)
-    _ensure_target_compatible(
-        target,
-        source_database=source_database,
-        source_fingerprint=source_fingerprint,
-    )
-
-    if original["state"]:
-        raise ValueError("Component state input is unsupported; use a dev source")
-    original_orders = original["orders"]
-    snapshot = original["snapshot"]
-    if snapshot is None:
-        raise ValueError(
-            f"No snapshot in {strategy_collection!r}; "
-            "select the real legacy collection with --strategy-collection"
-        )
-    orders = [
-        convert_order(document, source_database=source_database)
-        for document in original_orders
-    ]
-    states = convert_latest_strategy_snapshot(
-        snapshot,
-        source_database=source_database,
-        orders=orders,
-        source_collection=strategy_collection,
-    )
-    blotter = [
-        convert_blotter(document, source_database=source_database)
-        for document in original["blotter"]
-    ]
-    converted = {"orders": orders, "state": states, "blotter": blotter}
-    for collection, identity in COLLECTION_IDENTITIES.items():
-        _require_unique(converted[collection], identity)
-        _require_unique(converted[collection], "migration_key")
-        for document in converted[collection]:
-            document["source_fingerprint"] = source_fingerprint
-    _validate_settled_orders(orders, states)
-    restoration, restored_states = _validate_restoration(orders, states)
-    for row in restored_states:
-        if "migration_key" not in row:
-            row.update(
-                provenance(
-                    source_database=source_database,
-                    source_collection="state",
-                    source_id=f"derived:{row['state_key']}",
-                )
-            )
-        row["revision"] = row["migration_key"]
-        row["source_fingerprint"] = source_fingerprint
-    states[:] = restored_states
-    if (
-        _source_fingerprint(_read_source(source, strategy_collection))
-        != source_fingerprint
+    with (
+        TemporaryDirectory(prefix="haymaker-conversion-") as directory,
+        closing(sqlite3.connect(Path(directory) / "plan.sqlite")) as db,
     ):
-        raise RuntimeError(
-            "Source changed during conversion; stop and reconcile the old runtime, then retry"
+        plan = _Plan(db, source_database)
+        digest, counts = _scan_source(source, strategy_collection, plan)
+        plan.finish(digest)
+        report = plan.report()
+        ready = plan.check_target(target, complete=False)
+
+        def verify_source() -> None:
+            if _scan_source(source, strategy_collection)[0] != digest:
+                raise RuntimeError(
+                    "Source changed during conversion; stop and reconcile the old runtime, then retry"
+                )
+
+        verify_source()
+        if apply:
+            if not ready:
+                plan.write(target)
+            plan.check_target(target, complete=True)
+            # Verify filtered restoration before publishing the ready marker.
+            states = [row for row in _cursor(target["state"])]
+            readback = validation_report(
+                _cursor(target["orders"]), states, _cursor(target["blotter"])
+            )
+            if any(report[k] != value for k, value in readback.items()):
+                raise RuntimeError("Target totals or coverage disagree with source")
+            restored = _validate_restoration(
+                _cursor(target["orders"], {"terminated": False}),
+                [
+                    plan.metadata if row["state_key"] == "book:current" else row
+                    for row in states
+                ],
+                plan.account,
+            )
+            if restored != plan.restored:
+                raise RuntimeError("Target holdings differ after restoration")
+            verify_source()
+            if not ready:
+                target["state"].replace_one(
+                    {
+                        "state_key": "book:current",
+                        "schema_version": 0,
+                        "source_fingerprint": digest,
+                    },
+                    dict(plan.metadata),
+                )
+            actual = target["state"].find_one({"state_key": "book:current"})
+            if not actual or _without_id(actual) != plan.metadata:
+                raise RuntimeError("Target ready marker verification failed")
+            report["target_verified"] = True
+        report.update(
+            mode="apply" if apply else "dry-run",
+            source_database=source_database,
+            target_database=target_database,
+            strategy_collection=strategy_collection,
+            source_fingerprint=digest,
+            source_stopped_confirmed=source_stopped,
+            arctic_libraries="untouched",
+            source_counts=counts,
+            target_counts={
+                name: target[name].count_documents({}) for name in COLLECTION_IDENTITIES
+            },
         )
-    report = validation_report(orders, states, blotter)
-    report["mode"] = "apply" if apply else "dry-run"
-    report["source_database"] = source_database
-    report["target_database"] = target_database
-    report["strategy_collection"] = strategy_collection
-    report["source_fingerprint"] = source_fingerprint
-    report["source_stopped_confirmed"] = source_stopped
-    report["book_restoration"] = restoration
-    report["arctic_libraries"] = "untouched; new runtime starts separate audit history"
-    report["source_counts"] = {
-        "orders": len(original_orders),
-        "strategy_snapshots": original["strategy_snapshots"],
-        "state": len(original["state"]),
-        "blotter": len(original["blotter"]),
-    }
-    if apply:
-        create_order_indexes(target["orders"])
-        target["orders"].create_index("migration_key", unique=True, sparse=True)
-        target["state"].create_index("state_key", unique=True)
-        target["state"].create_index("migration_key", unique=True, sparse=True)
-        target["blotter"].create_index("migration_key", unique=True, sparse=True)
-        _upsert_documents(
-            target["orders"],
-            orders,
-            identity_field="orderId",
-        )
-        _upsert_documents(
-            target["blotter"],
-            blotter,
-            identity_field="migration_key",
-        )
-        # Publish book:current last so an interrupted copy cannot look empty.
-        _upsert_documents(
-            target["state"],
-            sorted(states, key=lambda row: row["state_key"] == "book:current"),
-            identity_field="state_key",
-        )
-        _verify_written_target(target, converted)
-        report["target_verified"] = True
-    report["target_counts"] = {
-        collection_name: target[collection_name].count_documents({})
-        for collection_name in COLLECTION_IDENTITIES
-    }
-    return report
+        return report
 
 
 def parse_args() -> argparse.Namespace:
