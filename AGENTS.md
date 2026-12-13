@@ -333,6 +333,10 @@ and distinguish pre-existing failures from regressions.
   or Book, or log request URLs, response bodies or CSV contents. Use synthetic
   reports and fake HTTPS requests in tests. Keep HTTP out of Book and broker
   callbacks. Flex OrderID and BrokerageOrderID identify report groups only.
+- During sync, use at most one enabled Flex request after the IB execution
+  refresh. Require a unique resident reference and verified account. Validate
+  the group before accounting and recheck positions before eviction. Keep
+  report fees separate from API commissions and preserve the last IB status.
 
 ## Conversion safety
 

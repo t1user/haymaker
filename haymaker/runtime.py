@@ -25,6 +25,7 @@ from .config.settings import (
     TimeoutPolicy,
 )
 from .contract_registry import ContractRegistry
+from .flex import FlexClient
 from .controller.controller import Controller, SyncOutcome
 from .databases import MongoService, create_frame_store_provider
 from .datastore import (
@@ -276,6 +277,8 @@ class LiveRuntime:
             trader=trader,
             health_check_observables=[self.mongo_service.health_checks],
         )
+        if self.config.flex.enabled:
+            self.context.controller.flex_client = FlexClient(self.config.flex)
         self.startup_jobs = StartupJobs(
             InitData(self.ib, self.contract_registry),
             self.ib,

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum, auto
@@ -42,6 +43,8 @@ from typing import TYPE_CHECKING
 
 import ib_insync as ibi
 
+from haymaker.flex import FlexServiceError
+from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
 from haymaker.components.messages import StandardOrderRole
@@ -85,6 +88,7 @@ class SyncRequests:
 
     completed: list[ibi.Trade] | None = None
     executions: bool = False
+    flex: bool = False
 
 
 class SyncCoordinator:
@@ -200,6 +204,8 @@ class SyncCoordinator:
                 log.warning(gap)
             if not self.requests.executions:
                 await self._refresh_executions(position_snapshot.positions)
+            elif not self.requests.flex:
+                await self._recover_flex()
             return False
         if order_sync.recovered_fills or order_sync.done:
             self.needs_snapshot = True
@@ -212,6 +218,21 @@ class SyncCoordinator:
             position_snapshot.positions,
             self.controller.book,
         )
+        if any(info._awaiting_positions for info in book.orders.query()):
+            if position_sync.errors:
+                raise SyncBrokenStateError("Position mismatch after Flex recovery")
+            for info in book.orders.active():
+                if info.signal_key and info.role in {"STOP_LOSS", "TAKE_PROFIT"}:
+                    state = book.positions.for_signal(info.signal_key)
+                    if (
+                        state is None
+                        or state.position_id != info.position_id
+                        or not state.filled_quantity
+                    ):
+                        raise SyncBrokenStateError(
+                            "Stale protective exit after Flex recovery"
+                        )
+            book.confirm_recovered_positions()
         position_errors = self._defer_active_position_errors(position_sync.errors)
 
         if any(book.safety.for_contract(contract) for contract in position_sync.errors):
@@ -301,6 +322,88 @@ class SyncCoordinator:
             return False
         self.needs_snapshot = before != self.controller.book.mutation_number
         return not self.needs_snapshot and self.controller.sync_interrupted() is None
+
+    async def _recover_flex(self) -> None:
+        controller = self.controller
+        client = controller.flex_client
+        account = controller._broker_account
+        book = controller.book
+        if client is None or not account:
+            return
+        residents = book.orders.query()
+        counts = Counter(info.orderRef for info in residents)
+        candidates = {
+            info.orderRef: info
+            for info in residents
+            if info.orderRef.strip()
+            and counts[info.orderRef] == 1
+            and (info.discrepancy or info.execution_gap())
+            and info.trade.contract.secType != "BAG"
+        }
+        if not candidates:
+            return
+        self.requests.flex = True
+        self.refreshed = True
+        generation = controller.broker_generation
+        try:
+            rows = await client.fetch(account)
+        except (FlexServiceError, FlexInputError):
+            log.warning("Flex recovery unavailable")
+            return
+        if (
+            controller.sync_interrupted() is not None
+            or controller.broker_generation != generation
+            or controller._broker_account != account
+        ):
+            return
+        residents = book.orders.query()
+        counts = Counter(info.orderRef for info in residents)
+        executions = {
+            r.execution.execId: info for info in residents for r in info.fills
+        }
+        grouped: dict[str, list[FlexExecution]] = defaultdict(list)
+        references: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for row in rows:
+            references[row.report_order_id, row.brokerage_order_id].add(
+                row.order_reference
+            )
+            if row.order_reference in candidates:
+                grouped[row.order_reference].append(row)
+        try:
+            open_ids = {
+                current.orderId
+                for trade in controller.ib.openTrades()
+                if (current := book.orders.match_trade(trade)) is not None
+            }
+            for ref, group in grouped.items():
+                info = candidates[ref]
+                if (
+                    book.orders.by_id(info.orderId) is not info
+                    or info.orderRef != ref
+                    or counts[ref] != 1
+                    or not (
+                        info.execution_gap()
+                        or (
+                            info.discrepancy
+                            and not info.terminal
+                            and info.orderId not in open_ids
+                        )
+                    )
+                ):
+                    continue
+                if any(
+                    len(references[r.report_order_id, r.brokerage_order_id]) != 1
+                    or executions.get(r.exec_id, info) is not info
+                    for r in group
+                ):
+                    raise ValueError("Ambiguous report group")
+                book.recover_flex_executions(
+                    info, group, working=info.orderId in open_ids
+                )
+        except (ValueError, TypeError) as exc:
+            raise SyncBrokenStateError(
+                "Conflicting Flex evidence requires offline review"
+            ) from exc
 
     async def _refresh_executions(self, positions: tuple[ibi.Position, ...]) -> None:
         """IB caches historical responses without emitting a live event."""

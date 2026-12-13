@@ -39,6 +39,8 @@ class OrderSync:
             if info is None or info.role == StandardOrderRole.UNKNOWN:
                 self.unknown.append(trade)
             else:
+                if info.execution_resolution:
+                    raise ValueError("Previously resolved order is still working")
                 self._open.append(trade)
             if info is not None:
                 self.open_ids.add(info.orderId)
@@ -94,7 +96,7 @@ class OrderSync:
     def handle_inactive_trades(self) -> None:
         """Keep missing orders unresolved until terminal evidence arrives."""
         for info in self.book.orders.query():
-            if info.orderId in self.open_ids or info.trade.isDone():
+            if info.orderId in self.open_ids or info.terminal:
                 continue
             current = self._session.get(info.orderId)
             if current is not None and current.isDone():

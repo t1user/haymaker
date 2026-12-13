@@ -1039,6 +1039,35 @@ infer a fill, replace the stop or correct the position while the discrepancy
 remains unresolved. Check actual executions and any earlier position repair
 before resuming.
 
+.. _flex-recovery:
+
+Optional Flex recovery
+----------------------
+
+Keep :ref:`flex-execution-reports` disabled until you have verified the query
+window, time zone and exact round trip of generated references. After the IB
+execution refresh, Controller can request one report per sync cycle for
+resident orders with missing terminal evidence or execution quantities.
+A missing fee alone never triggers a request. Unavailable or incomplete
+reports leave unexplained gaps unresolved.
+
+Controller requires a unique, nonempty ``OrderReference``, the verified
+account, matching contract and side, plausible times and one consistent
+report group. Blank references, corrections and unsupported combinations
+require review. Report order IDs never replace API identities. Book counts
+each ``ExecID`` once. It stores original report times, zone and signed fees.
+For example, a USD commission of -6.03 supplies a 6.03 expense, equal to a
+positive API fee of 6.03. Missing PnL stays unknown and can prevent a blotter
+row. A missing fee keeps the order resident.
+
+When executions cover the full size and the order is absent from the open
+list, inspect ``execution_resolution`` for the original discrepancy and its
+resolution. The last observed IB status remains intact. Controller checks
+positions and surviving exits again before releasing the order.
+
+Broker identity
+---------------
+
 Reconnect with the same TWS username and API client ID. Book keeps the first
 nonzero ``orderId`` and accepts a nonzero ``permId`` when IB assigns it.
 If IB returns a Trade with ``orderId=0``, Book can recover the saved order ID
@@ -1052,7 +1081,7 @@ to every new submission, including each protective child, replacement and reset
 order. A modification retains the original reference. Imported and manual
 orders keep their broker reference, even when blank. Book preserves a saved
 reference when IB omits it and rejects conflicting nonempty references.
-Runtime matching uses the broker IDs. A crash after submission but before the
+API callbacks match by broker IDs. A crash after submission but before the
 first durable write can lose attribution. Check broker evidence before retrying.
 Never resubmit solely because Book lacks a record.
 

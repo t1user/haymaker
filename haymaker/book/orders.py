@@ -6,8 +6,9 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 import ib_insync as ibi
@@ -146,6 +147,33 @@ def _execution_key(trade: ibi.Trade, fill: ibi.Fill) -> str:
 
 
 @dataclass(frozen=True, kw_only=True)
+class FlexEvidence:
+    """Original report fields for an execution, including the signed fee."""
+
+    report_order_id: str
+    brokerage_order_id: str
+    raw_time: str
+    raw_order_time: str
+    report_timezone: str
+    commission: str | None
+    commission_currency: str | None
+    currency: str | None
+    code: str
+
+    @property
+    def expense(self) -> Decimal | None:
+        """Express a reported debit as a positive Book expense."""
+        return -Decimal(self.commission) if self.commission is not None else None
+
+    def check_fee(self, report: ibi.CommissionReport) -> None:
+        if self.expense is not None and (
+            self.expense != Decimal(str(report.commission))
+            or self.commission_currency != report.currency
+        ):
+            raise OrderIdentityError("Conflicting API and Flex fees")
+
+
+@dataclass(frozen=True, kw_only=True)
 class FillRecord:
     """Persist complete broker execution evidence for one fill."""
 
@@ -154,8 +182,23 @@ class FillRecord:
     contract: ibi.Contract
     commission_report: ibi.CommissionReport | None = None
     deduplication_key: str
+    source: Literal["api", "flex"] = "api"
+    flex: FlexEvidence | None = None
+
+    @property
+    def has_fee(self) -> bool:
+        """Check for a reported expense, including an explicit zero."""
+        return self.commission_report is not None or (
+            self.flex is not None and self.flex.commission is not None
+        )
 
     def __post_init__(self) -> None:
+        if self.source not in ("api", "flex") or (
+            self.source == "flex" and self.flex is None
+        ):
+            raise ValueError("Invalid execution source")
+        if self.flex and self.commission_report:
+            self.flex.check_fee(self.commission_report)
         if not isinstance(self.execution, ibi.Execution):
             raise TypeError("execution must be an ib_insync.Execution")
         ib_contract(self.contract)
@@ -216,6 +259,8 @@ class FillRecord:
         """Return a persistence-ready normalized fill document."""
 
         return {
+            "source": self.source,
+            "flex": asdict(self.flex) if self.flex else None,
             "execution": tree(self.execution),
             "time": self.time,
             "contract": tree(self.contract),
@@ -232,6 +277,8 @@ class FillRecord:
         """Restore a FillRecord from its persisted representation."""
 
         return cls(
+            source=data["source"],
+            flex=FlexEvidence(**data["flex"]) if data["flex"] else None,
             execution=decode_tree(data["execution"]),
             time=decode_tree(data["time"]),
             contract=decode_tree(data["contract"]),
@@ -277,6 +324,8 @@ class OrderInfo:
     review_reason: str | None = None
     required_quantity: float = 0.0
     discrepancy: dict[str, Any] | None = None
+    execution_resolution: dict[str, Any] | None = None
+    _awaiting_positions: bool = field(default=False, init=False, repr=False)
     report_ready_at: datetime | None = None
     generated_reference: bool = False
     terminated: bool = field(default=False, init=False)
@@ -348,11 +397,24 @@ class OrderInfo:
             return True
         return quantity < self.required_quantity
 
+    @property
+    def terminal(self) -> bool:
+        """Full execution evidence can resolve an absence without an IB status."""
+        return self.trade.isDone() or self.execution_resolution is not None
+
+    def fees_complete(self) -> bool:
+        """Check chargeable fills without manufacturing API commissions."""
+        required = commission_fills(self.report_trade())
+        paid = {r.execution.execId for r in self.fills if r.has_fee}
+        return bool(required) and all(
+            f.execution.execId in paid for f in required or ()
+        )
+
     def _incomplete_reason(self) -> str | None:
         """Classify normalized evidence identically during conversion and trading."""
         if self.review_reason or self.discrepancy or self.role == "UNKNOWN":
             return "review"
-        if not self.trade.isDone():
+        if not self.terminal:
             return "working" if self.active else "unconfirmed"
         if self.pending_commissions or self.execution_gap():
             return "execution"
@@ -364,7 +426,10 @@ class OrderInfo:
         ):
             return "execution"
         if any(
-            not valid_trade_fill(self.trade, record.to_fill())
+            (
+                record.source == "api"
+                and not valid_trade_fill(self.trade, record.to_fill())
+            )
             or not math.isfinite(record.execution.shares)
             or record.execution.shares <= 0
             or not math.isfinite(record.execution.price)
@@ -385,7 +450,7 @@ class OrderInfo:
         trade = self.report_trade()
         if not commission_fills(trade):
             return "execution"
-        if commission_reports(trade) is None:
+        if not self.fees_complete():
             return "commission"
         return None
 
@@ -458,7 +523,7 @@ class OrderInfo:
     def active(self) -> bool:
         """Return whether IB reports this Trade as working."""
 
-        return self.trade.isActive()
+        return self.execution_resolution is None and self.trade.isActive()
 
     @property
     def priority(self) -> int:
@@ -530,6 +595,13 @@ class OrderInfo:
             )
         record = FillRecord.from_fill(trade, fill)
         if previous is not None:
+            if previous.source == "flex":
+                return replace(
+                    record,
+                    flex=previous.flex,
+                    commission_report=record.commission_report
+                    or previous.commission_report,
+                )
             if (
                 previous.commission_report is None
                 and record.commission_report is not None
@@ -632,6 +704,7 @@ class OrderInfo:
             "review_reason": self.review_reason,
             "required_quantity": self.required_quantity,
             "discrepancy": self.discrepancy,
+            "execution_resolution": self.execution_resolution,
             "submitted_at": self.submitted_at,
             "execution_model_name": self.execution_model_name,
             "contract_spec_key": self.contract_spec_key,
@@ -684,6 +757,7 @@ class OrderInfo:
             review_reason=data["review_reason"],
             required_quantity=data["required_quantity"],
             discrepancy=data["discrepancy"],
+            execution_resolution=data["execution_resolution"],
             submitted_at=decode_tree(data["submitted_at"]),
             execution_model_name=str(data["execution_model_name"]),
             contract_spec_key=data["contract_spec_key"],
@@ -714,6 +788,7 @@ class OrderInfo:
         ):
             raise OrderIdentityError("Stored order identity disagrees with Trade")
         info.terminated = data["terminated"]
+        info._awaiting_positions = any(r.flex for r in info.fills)
         # Do not resubmit all completed history after a cold start.
         info.report_offered = info.report_ready_at is not None
         info._captured_status = replace(trade.orderStatus)

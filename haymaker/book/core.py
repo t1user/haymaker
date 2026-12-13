@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any, Literal, Concatenate, ParamSpec, TypeVar
 
 import ib_insync as ibi
 
+from ..flex_csv import FlexExecution
+from .flex_recovery import validated_records
 from ..misc import valid_trade_fill
 from ..validators import (
     aware_datetime,
@@ -504,6 +506,8 @@ class Book:
         self._on_eviction = callback
 
     def _outstanding_reason(self, info: OrderInfo) -> str | None:
+        if info._awaiting_positions:
+            return "positions"
         if info._awaiting_session:
             return "session"
         if reason := info._incomplete_reason():
@@ -555,6 +559,13 @@ class Book:
                 oldest, (now - info.submitted_at).total_seconds()
             )
         return result
+
+    def confirm_recovered_positions(self) -> None:
+        """Release Flex evidence only after a fresh broker comparison."""
+        for info in self.orders.query():
+            if info._awaiting_positions:
+                info._awaiting_positions = False
+                self._finalize(info)
 
     def compare_session(self) -> None:
         """Keep session candidates resident until cached fills have been checked."""
@@ -971,29 +982,94 @@ class Book:
         if not candidates:
             return False
         records = {record.deduplication_key: record for record in info.fills}
-        new_keys = []
         for fill in candidates:
             if not valid_trade_fill(info.trade, fill):
                 continue
             key = _execution_key(info.trade, fill)
             previous = records.get(key)
             records[key] = info._normalized_fill(info.trade, fill, previous)
-            if previous is None:
-                new_keys.append(key)
+        return self._recover_records(info, records)
 
-        if tuple(records.values()) == info.fills:
+    @_operation
+    def recover_flex_executions(
+        self, info: OrderInfo, rows: Sequence[FlexExecution], *, working: bool
+    ) -> bool:
+        """Account an exact report group after the broker history refresh.
+
+        Args:
+            info: Resident order with missing status or quantity.
+            rows: Executions with the same unique accepted reference.
+            working: Whether the latest broker open list includes this order.
+        """
+        if self.orders.by_id(info.orderId) is not info or not self.account or not rows:
+            raise ValueError("Missing Flex order or account")
+        records = validated_records(info, rows, self.account)
+        full = (
+            sum(r.execution.shares for r in records.values())
+            == info.trade.order.totalQuantity
+        )
+        if full and working:
+            raise ValueError("Full execution conflicts with working order")
+        if info.signal_key and records.keys() - info._applied_fill_keys:
+            state = self.positions._for_signal(info.signal_key)
+            if (
+                state is None
+                or state.position_id != info.position_id
+                or state.execution_model_name != info.execution_model_name
+                or (
+                    state.fill_recovery_cutoff
+                    and state.fill_recovery_cutoff >= info.submitted_at
+                )
+            ):
+                raise ValueError("Review Flex ownership or previous correction")
+            if info.role in {"STOP_LOSS", "TAKE_PROFIT", "CLOSE"}:
+                delta = sum(
+                    fill_direction(r) * r.execution.shares
+                    for k, r in records.items()
+                    if k not in info._applied_fill_keys
+                )
+                if delta * state.filled_quantity >= 0 or abs(delta) > abs(
+                    state.filled_quantity
+                ):
+                    raise ValueError("Flex exit exceeds holding")
+        return self._recover_records(
+            info, records, flex=True, resolve=full and bool(info.discrepancy)
+        )
+
+    def _recover_records(
+        self,
+        info: OrderInfo,
+        records: dict[str, FillRecord],
+        *,
+        flex: bool = False,
+        resolve: bool = False,
+    ) -> bool:
+
+        if not resolve and tuple(records.values()) == info.fills:
             return False
         before = self._bag_movement(info)
         additions = [
             records[key]
-            for key in new_keys
-            if key not in info.legacy_accounted_exec_ids
+            for key in records
+            if key not in info._applied_fill_keys
+            and key not in info.legacy_accounted_exec_ids
         ]
         if additions:
-            info.execution_trade([record.to_fill() for record in additions])
+            if not flex:
+                info.execution_trade([record.to_fill() for record in additions])
             self._verify_new_executions(info, additions)
             self._check_manual_fills(info, info.trade, additions)
-        for record in additions:
+        if flex:
+            info._awaiting_positions = True
+        if resolve:
+            info.execution_resolution = dict(
+                observation=info.discrepancy,
+                resolved_at=utc_now(),
+                reason="Full execution evidence",
+            )
+            info.discrepancy = None
+            info.required_quantity = info.trade.order.totalQuantity
+        for record in records.values():
             info.add_fill(record)
         info.fills = tuple(records.values())
         self.save_order(info)

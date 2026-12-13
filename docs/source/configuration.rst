@@ -218,9 +218,10 @@ persistence objects.
 Flex execution reports
 ----------------------
 
-Flex is disabled by default. Enabling it allows explicit requests through
-``haymaker.flex.FlexClient``. Loading the profile makes no request. The client
-returns evidence for inspection and makes no changes to Book.
+Flex is disabled by default. Enabling it permits Controller to recover known
+execution gaps during reconciliation. See :ref:`flex-recovery`. Loading the
+profile makes no request. Calling ``haymaker.flex.FlexClient`` directly returns
+execution evidence for inspection.
 
 Create an execution-level Trade Confirmation query in Client Portal. Select
 the recent trading window, CSV with column headings, and the time zone used

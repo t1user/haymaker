@@ -23,7 +23,6 @@ from haymaker.book.manual import ManualClose
 from haymaker.book.orders import (
     OrderIdentityError,
     commission_fills,
-    commission_reports,
 )
 from haymaker.validators import finite_number
 from haymaker.enums import ExecutionMode
@@ -34,6 +33,7 @@ from haymaker.trader import Trader
 from .future_roller import FutureRoller
 from .reset import EmergencyReset, Reset
 from .sync_brackets import MissingBracketsPolicy
+from ..flex import FlexClient
 from .sync_coordinator import SyncBrokenStateError, SyncCoordinator, SyncRequests
 
 log = logging.getLogger(__name__)
@@ -97,6 +97,8 @@ class Controller(Atom):
     health_check_observables: list[list[Callable[[], bool]]] = field(
         default_factory=list
     )
+    flex_client: FlexClient | None = field(default=None, init=False, repr=False)
+    broker_generation: int = field(default=0, init=False)
     _broker_ready: bool = field(default=False, init=False, repr=False)
     _broker_account: str | None = field(default=None, init=False, repr=False)
     _unknown_cancellations: list[ibi.Trade] = field(
@@ -306,6 +308,7 @@ class Controller(Atom):
 
     def suspend_broker_work(self) -> None:
         """Defer roll discovery until reconciliation completes again."""
+        self.broker_generation += 1
         self._broker_ready = False
 
     def verify_broker_account(
@@ -954,7 +957,7 @@ class Controller(Atom):
         later callbacks and reconciliation can still complete the report.
         """
         key = id(info)
-        terminal = info.trade.isDone() and bool(
+        terminal = info.terminal and bool(
             info.fills
             or info.pending_commissions
             or info.trade.orderStatus.filled
@@ -967,8 +970,12 @@ class Controller(Atom):
                 and not info.execution_gap()
                 and commission_fills(trade)
             ):
-                if commission_reports(trade) is not None:
-                    # Converted history has no original report time.
+                if info.fees_complete():
+                    # Flex can supply a fee without API reporting fields.
+                    timer = self._commission_waits.pop(key, None)
+                    if timer:
+                        timer.cancel()
+                    self._missing_fees.pop(key, None)
                     return
                 self._missing_fees.setdefault(key, asyncio.get_running_loop().time())
             else:
@@ -1010,12 +1017,7 @@ class Controller(Atom):
         if isinstance(info.trade.contract, ibi.Bag):
             legs = [record for record in records if record.contract.secType != "BAG"]
             records = legs or records
-        missing = [
-            record.execution.execId
-            for record in records
-            if record.commission_report is None
-            or record.commission_report.execId != record.execution.execId
-        ]
+        missing = [record.execution.execId for record in records if not record.has_fee]
         log.error(
             "Incomplete trade after commission timeout: orderId=%s permId=%s "
             "missing_reports=%s; execution evidence may also be incomplete",
