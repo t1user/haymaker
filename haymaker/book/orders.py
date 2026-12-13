@@ -262,6 +262,7 @@ class FillRecord:
             "source": self.source,
             "flex": asdict(self.flex) if self.flex else None,
             "execution": tree(self.execution),
+            "execution_time": self.execution.time,
             "time": self.time,
             "contract": tree(self.contract),
             "commission_report": (

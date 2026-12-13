@@ -353,3 +353,10 @@ changed-source retries, foreign/mixed targets and incompatible in-flight work.
 Keep provenance indexes sparse for later runtime writes. Arctic libraries stay
 untouched. See [State conversion](docs/source/execution.rst) for the workflow.
 Test conversion with fakes only; never run a real migration during code work.
+
+## Offline execution audit
+
+Keep `scripts/audit_flex_executions.py` independent of runtime and reporting.
+Use the indexed broker execution time for the audit window. Check both
+directions by account and ExecID. Report operator attribution separately.
+Never create indexes, change Book or repair orders from the audit command.

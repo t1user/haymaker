@@ -1377,3 +1377,74 @@ library names in the strategy profile; ``storage.mongodb.database`` does not
 select Arctic libraries. Keeping the old database and libraries preserves
 history, but the old snapshot becomes stale after new trading and cannot serve
 as an immediate rollback state.
+
+Offline Flex audit
+==================
+
+Run ``scripts/audit_flex_executions.py`` on a settled copy using read-only
+Mongo access. It never submits orders, changes accounting, or reads blotter.
+Operational sync can pass after two unknown offsetting trades. The audit
+compares individual executions in both directions.
+
+The copy must contain the current schema, verified account and indexed BSON
+``fills.execution_time`` fields. Provision the following indexes separately
+on the offline copy. The first uses the execution time supplied by the
+broker, which can differ from the live callback time. The second includes
+imported references outside the generated-reference index.
+
+.. code-block:: javascript
+
+   db.orders.createIndex({"fills.execution_time": 1}, {name: "audit_execution_time"})
+   db.orders.createIndex({orderRef: 1, orderId: 1})
+
+The audit checks the execution query plan and reports keys and documents
+examined. It includes orders submitted before the start. Give both timestamps
+an explicit offset. The end is exclusive.
+
+.. code-block:: bash
+
+   python scripts/audit_flex_executions.py --database offline_copy \
+       --account TEST001 --report-timezone Europe/Warsaw \
+       --start 2026-12-07T00:00:00Z --end 2026-12-09T00:00:00Z \
+       executions.csv
+
+Supply multiple files of up to 64 MiB each or explicitly request a recent
+report with ``--recent-query-id`` and the process credential described in
+:ref:`flex-execution-reports`. Use a trusted temporary directory for SQLite.
+Treat reports, mappings and JSON output as private. Report digests cover
+parsed execution evidence and exclude local credential trailers.
+
+Each JSON line identifies an execution or the final summary. Exit code 0
+means the compared rows agree, 1 means differences or review items, and 2
+means invalid input or an unavailable source. Discard partial output on 2.
+Check signed quantities per conId, fees per currency and unknown PnL counts.
+Corrections and conflicting versions require review before using totals.
+Pass ``--coverage START END`` only for an independently confirmed report
+interval. Local-only executions outside it are inconclusive. Publication
+can lag. A clean comparison cannot prove coverage.
+
+An exact execution ID takes precedence. A unique nonempty reference can
+identify the order for a missing fill. A blank reference leaves possible
+legacy matches for review. In the December MBT example the fast and slow
+signals both placed buy stops for five. Compare submission times, the
+two executions of three and two, the distinct report group and surviving
+stop 81114 before considering attribution to 81482.
+
+For reviewed legacy cases, ``--mapping`` accepts a JSON array like this
+synthetic example. Include every execution ID in the group. The two group
+values are Flex OrderID and BrokerageOrderID in that order. Keep credentials
+and account details out of the free text.
+
+.. code-block:: json
+
+   [{"account": "TEST001", "group": ["001", "002"], "exec_ids": ["a", "b"],
+     "order_id": 81482, "evidence": "Confirmed surviving stop 81114",
+     "reason": "Reviewed both broker confirmations against the missing stop"}]
+
+The output labels operator attribution separately. It never changes Book.
+For repair, stop trading and preserve the original database and broker
+evidence. Review ownership separately from the execution economics. Check
+whether an earlier correction or reset already changed exposure. Test any
+proposed repair with an isolated Book and verify holdings and protection.
+A repair needs separate authorization. Require fresh broker reconciliation
+on restart. Never reopen an archived order automatically.
