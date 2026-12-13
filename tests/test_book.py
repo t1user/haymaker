@@ -1,5 +1,3 @@
-from runtime_helpers import replace_signal_state, signal_execution_state
-from haymaker.book.targets import ContractExecutionState
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -8,6 +6,13 @@ from unittest.mock import Mock
 import ib_insync as ibi
 import pytest
 
+from runtime_helpers import (
+    FixtureRegistry,
+    read_positions,
+    replace_signal_state,
+    signal_execution_state,
+)
+from haymaker.components import FutureRollExecutor
 from haymaker.enums import ExecutionMode
 from haymaker.book import (
     Book,
@@ -30,10 +35,8 @@ def contract(con_id: int = 1) -> ibi.Future:
 
 
 @pytest.mark.parametrize("signal_key", [None, "alpha"])
-def test_position_queries_read_contract_positions_without_history(
-    book, monkeypatch, signal_key
-):
-    """Both modes read maintained contract positions even when history is unavailable."""
+def test_position_queries_read_owners_without_history(book, monkeypatch, signal_key):
+    """Both modes read current holdings even when history is unavailable."""
     for con_id, quantity in ((1, 2), (2, 3)):
         trade_ = trade(order_id=con_id, con_id=con_id, quantity=quantity)
         book.save_order(
@@ -52,18 +55,9 @@ def test_position_queries_read_contract_positions_without_history(
             filled_quantity=-1,
         )
     )
-    for method in (
-        "_order_contribution",
-        "_position_contribution",
-        "_roll_contribution",
-        "_rebuild",
-    ):
-        monkeypatch.setattr(
-            book.positions,
-            method,
-            Mock(side_effect=AssertionError("query rebuilt history")),
-        )
-    assert book.positions.by_contract() == {contract(1): 1, contract(2): 3}
+    monkeypatch.setattr(
+        book.orders, "query", Mock(side_effect=AssertionError("query read orders"))
+    )
     assert book.positions.filled_quantity(contract(1)) == 1
     assert book.positions.filled_quantity(contract(2)) == 3
     assert book.positions.filled_quantity(contract(3)) == 0
@@ -274,29 +268,28 @@ def test_shared_contract_positions_follow_fills_not_targets(book, signal_key):
     book.apply_fill(closing, fill(closing, exec_id="close", quantity=3))
     assert book.positions.filled_quantity(opening.contract) == 0
     assert book.positions.by_contract() == {}
-    # Same Contract, new execution; a zero contract_position is not an accounting cutoff.
+    # Reaching zero still allows a later execution on the same Contract.
     book.apply_fill(closing, fill(closing, exec_id="short", quantity=1))
     assert book.positions.filled_quantity(opening.contract) == -1
 
 
 @pytest.mark.parametrize("signal_key", [None, "alpha"])
-def test_contract_position_write_interruption_recovers_without_double_fill(
+def test_execution_owner_write_interruption_recovers_without_double_fill(
     book, order_saver, state_saver, monkeypatch, signal_key
 ):
-    """Order/position evidence recovers a missing subsequent contract_position write."""
+    """Replay finishes an interrupted owner write exactly once."""
     opening = trade()
     book.save_order(order_info(opening, signal_key=signal_key))
     saved = state_saver.save
 
     def interrupted(document):
-        """Simulate process loss after evidence but before the derived contract_position."""
-        if document.get("state_type") == "contract_position":
-            raise RuntimeError("interrupted contract_position write")
+        if document.get("state_type") in {"signal_execution", "contract_execution"}:
+            raise RuntimeError("interrupted owner write")
         saved(document)
 
     execution = fill(opening)
     monkeypatch.setattr(state_saver, "save", interrupted)
-    with pytest.raises(RuntimeError, match="interrupted contract_position"):
+    with pytest.raises(RuntimeError, match="interrupted owner"):
         book.apply_fill(opening, execution)
     monkeypatch.setattr(state_saver, "save", saved)
     for _ in range(2):
@@ -309,32 +302,27 @@ def test_contract_position_write_interruption_recovers_without_double_fill(
         assert recovered.positions.filled_quantity(opening.contract) == 1
         assert not recovered.apply_fill(opening, execution)
         assert recovered.positions.filled_quantity(opening.contract) == 1
-    assert (
-        state_saver.read({"state_key": "contract_position:1"})[0]["filled_quantity"]
-        == 1
-    )
+    assert all(row["state_type"] != "contract_position" for row in state_saver.read())
 
 
 @pytest.mark.parametrize("signal_key", [None, "alpha"])
-@pytest.mark.parametrize("saved_quantity", [None, -10, 10])
-def test_restore_verifies_missing_or_inconsistent_contract_position(
-    book, order_saver, state_saver, signal_key, saved_quantity
+def test_restart_needs_no_completed_orders(
+    book, order_saver, state_saver, signal_key, monkeypatch
 ):
-    """The recovery contract_position is derived from accounting evidence, not a stale total."""
     opening = trade()
     book.save_order(order_info(opening, signal_key=signal_key))
     book.apply_fill(opening, fill(opening))
-    contract_position = state_saver.store["state"].pop("contract_position:1")
-    if saved_quantity is not None:
-        state_saver.save({**contract_position, "filled_quantity": saved_quantity})
+    order_saver.store["orders"].clear()
+    monkeypatch.setattr(
+        state_saver, "save", Mock(side_effect=AssertionError("unexpected repair"))
+    )
     recovered = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )
     assert recovered.positions.by_contract() == {opening.contract: 1}
-    assert (
-        state_saver.read({"state_key": "contract_position:1"})[0]["filled_quantity"]
-        == 1
-    )
+    (document,) = state_saver.read()
+    assert "applied_fill_keys" not in document and "filled_quantity" not in document
+    assert document["positions"][0]["filled_quantity"] == 1
 
 
 def test_contract_position_restore_keeps_reconciled_position_quantity(
@@ -355,33 +343,15 @@ def test_contract_position_restore_keeps_reconciled_position_quantity(
     assert recovered.positions.by_contract() == {}
 
 
-def test_contract_position_repair_is_passive_before_event_loop(
-    book, order_saver, state_saver
-):
-    """LiveRuntime can restore/repair Book before its asyncio loop starts."""
-    opening = trade()
-    book.save_order(order_info(opening, signal_key=None))
-    book.apply_fill(opening, fill(opening))
-    state_saver.store["state"].pop("contract_position:1")
-    recovered = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=True, restore=True
-    )
-    assert recovered.positions.filled_quantity(opening.contract) == 1
-    assert (
-        state_saver.read({"state_key": "contract_position:1"})[0]["filled_quantity"]
-        == 1
-    )
-
-
-def test_contract_position_recovery_repairs_torn_roll_endpoints(
+def test_both_roll_endpoints_share_one_recoverable_write(
     book, order_saver, state_saver, monkeypatch
 ):
-    """A crash between the two roll contract_position writes cannot move only one leg."""
+    """Both endpoints change in the same execution owner replacement."""
     opening = trade(quantity=2)
     book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening, quantity=2))
     roll = trade(order_id=2, quantity=2)
-    roll.contract = ibi.Bag(symbol="ES")
+    roll.contract = FutureRollExecutor.make_combo(contract(1), contract(2))
     book.save_order(
         order_info(
             roll,
@@ -392,45 +362,45 @@ def test_contract_position_recovery_repairs_torn_roll_endpoints(
     )
     save = state_saver.save
 
-    def interrupt_second_endpoint(document):
-        """Persist the old zero but lose the replacement contract_position."""
-        if document["state_key"] == "contract_position:2":
-            raise RuntimeError("second endpoint not saved")
+    def interrupt_owner(document):
+        if document["state_type"] == "contract_execution":
+            assert [
+                (p["conId"], p["filled_quantity"]) for p in document["positions"]
+            ] == [(2, 2)]
+            raise RuntimeError("owner not saved")
         save(document)
 
-    monkeypatch.setattr(state_saver, "save", interrupt_second_endpoint)
-    with pytest.raises(RuntimeError, match="second endpoint"):
+    monkeypatch.setattr(state_saver, "save", interrupt_owner)
+    with pytest.raises(RuntimeError, match="owner not saved"):
         book.apply_fill(roll, fill(roll, exec_id="roll-fill", quantity=2))
     monkeypatch.setattr(state_saver, "save", save)
-    assert (
-        state_saver.read({"state_key": "contract_position:1"})[0]["filled_quantity"]
-        == 0
-    )
     recovered = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     assert recovered.positions.by_contract() == {contract(2): 2}
 
 
-def test_explicit_fill_cutoff_updates_current_contract_position(book):
-    """Installing a recovery cutoff is a mutation, not work deferred to queries."""
-    opening = trade()
-    book.save_order(order_info(opening, signal_key=None))
-    book.apply_fill(opening, fill(opening))
-    now = datetime.now(timezone.utc)
-    book.targets._restore(
-        ContractExecutionState(
-            target=ContractTarget(
-                execution_model_name="model",
-                contract=opening.contract,
-                target_quantity=0,
-                target_created_at=now,
-            ),
-            fill_evidence_start_at=now,
-        ).encode()
+@pytest.mark.parametrize("signal_key", ["alpha", None])
+def test_pre_reset_execution_cannot_move_owner(
+    book, signal_key, order_saver, state_saver
+):
+    book.publish_identity(
+        mode=ExecutionMode.SIGNAL if signal_key else ExecutionMode.CONTRACT
     )
-    book._repair_contract_positions()
-    assert book.positions.by_contract() == {}
+    opening = trade()
+    book.save_order(order_info(opening, signal_key=signal_key))
+    late = fill(opening)
+    book.clear_state()
+    with pytest.raises(ValueError, match="predates"):
+        book.apply_fill(opening, late)
+    assert not book.positions.by_contract()
+    assert read_positions(state_saver) == {}
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    with pytest.raises(ValueError, match="predates"):
+        restored.apply_fill(opening, late)
+    assert not restored.positions.by_contract()
 
 
 def test_rebinding_and_commissions_do_not_reapply_contract_position(
@@ -459,7 +429,7 @@ def test_rebinding_and_commissions_do_not_reapply_contract_position(
 async def test_contract_position_saves_follow_evidence_on_critical_queue(
     order_saver, state_saver, monkeypatch, signal_key
 ):
-    """DRAIN persists the shared contract_position only after the mutation establishing it."""
+    """DRAIN persists execution evidence before the updated owner."""
     writes = []
     save_order, save_state = order_saver.save, state_saver.save
 
@@ -469,13 +439,18 @@ async def test_contract_position_saves_follow_evidence_on_critical_queue(
         save_order(document)
 
     def record_state(document):
-        """Record the ordered projection write."""
+        """Record the ordered owner write."""
         writes.append((document["state_type"], deepcopy(document)))
         save_state(document)
 
     monkeypatch.setattr(order_saver, "save", record_order)
     monkeypatch.setattr(state_saver, "save", record_state)
-    book = Book(order_saver=order_saver, state_saver=state_saver, save_async=True)
+    book = Book(
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=True,
+        contract_registry=FixtureRegistry(),
+    )
     opening = trade()
     book.save_order(order_info(opening, signal_key=signal_key))
     book.apply_fill(opening, fill(opening))
@@ -483,12 +458,12 @@ async def test_contract_position_saves_follow_evidence_on_critical_queue(
     await book.close()
     kinds = [kind for kind, document in writes]
     assert kinds == (
-        ["order", "order", "contract_position"]
+        ["order", "contract_execution", "order", "contract_execution"]
         if signal_key is None
-        else ["order", "order", "signal_execution", "contract_position"]
+        else ["order", "order", "signal_execution"]
     )
-    assert writes[1][1]["fills"][0]["deduplication_key"] == "exec-1"
-    assert writes[-1][1]["filled_quantity"] == 1
+    assert writes[-2][1]["fills"][0]["deduplication_key"] == "exec-1"
+    assert writes[-1][1]["positions"][0]["filled_quantity"] == 1
 
 
 def test_roll_leg_evidence_replaces_bag_contribution(book, order_saver, state_saver):
@@ -497,7 +472,7 @@ def test_roll_leg_evidence_replaces_bag_contribution(book, order_saver, state_sa
     book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening, quantity=2))
     roll = trade(order_id=2, quantity=1)
-    roll.contract = ibi.Bag(symbol="ES")
+    roll.contract = FutureRollExecutor.make_combo(contract(1), contract(2))
     book.save_order(
         order_info(
             roll,
@@ -757,10 +732,9 @@ def test_roll_fill_preserves_block(book):
     assert book.positions._for_signal("alpha").blocked_direction == 1
 
 
-def test_contract_contract_position_recovers_from_completed_order_evidence(
-    order_saver, state_saver
-):
+def test_contract_holding_survives_order_completion(order_saver, state_saver):
     first = Book(
+        contract_registry=FixtureRegistry(),
         order_saver=order_saver,
         state_saver=state_saver,
         save_async=False,
@@ -911,7 +885,7 @@ def test_clear_state_persists_flat_tombstones_before_restart(
 
 
 @pytest.mark.parametrize("with_target", [False, True])
-def test_clear_state_durably_resets_contract_fill_projection(
+def test_clear_state_durably_resets_contract_holdings(
     book, order_saver, state_saver, with_target
 ):
     trade_ = trade(quantity=2)
@@ -941,6 +915,7 @@ def test_clear_state_durably_resets_contract_fill_projection(
 
     assert book.positions.filled_quantity(contract()) == 0
     recovered = Book(
+        contract_registry=FixtureRegistry(),
         order_saver=order_saver,
         state_saver=state_saver,
         save_async=False,
@@ -1044,3 +1019,94 @@ def test_corrected_decision_survives_bson_and_missing_metadata_defaults_empty(
     assert SignalExecutionState.decode(document).target.metadata == metadata
     del document["target_metadata"]
     assert SignalExecutionState.decode(document).target.metadata == {}
+
+
+def test_flat_identity_and_correction_survive_restart(book, order_saver, state_saver):
+    assert read_positions(state_saver) is None
+    book.publish_identity(account="DU123")
+    assert read_positions(state_saver) is None
+    book.publish_identity(mode=ExecutionMode.SIGNAL)
+    assert read_positions(state_saver) == {}
+    opening = trade()
+    book.save_order(order_info(opening))
+    book.apply_fill(opening, fill(opening, quantity=2))
+    late = fill(opening, exec_id="delayed")
+    book.correct_signal_position("alpha", 1, datetime.now(timezone.utc))
+    assert read_positions(state_saver) == {1: 1}
+    with pytest.raises(ValueError, match="predates"):
+        book.apply_fill(opening, late)
+    order_saver.store["orders"].clear()
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    assert restored.account == "DU123"
+    assert restored.execution_mode is ExecutionMode.SIGNAL
+    before = restored.mutation_number
+    restored.publish_identity(mode=ExecutionMode.SIGNAL, account="DU123")
+    with pytest.raises(ValueError, match="mode conflict"):
+        restored.publish_identity(mode=ExecutionMode.CONTRACT)
+    with pytest.raises(ValueError, match="account conflict"):
+        restored.publish_identity(account="DU456")
+    assert restored.positions.by_contract() == {opening.contract: 1}
+    assert read_positions(state_saver) == {1: 1}
+    assert restored.mutation_number == before
+
+
+def test_owner_membership_required_before_submission_and_after_restore(
+    book, order_saver, state_saver
+):
+    from haymaker.contract_registry import ContractRegistry
+
+    item = order_info(trade(), signal_key=None)
+    registry = book.contract_registry
+    book.contract_registry = ContractRegistry()
+    with pytest.raises(KeyError, match="No registered"):
+        book.save_order(item)
+    assert not book.orders.query()
+    book.contract_registry = registry
+    book.save_order(item)
+    book.apply_fill(item.trade, fill(item.trade))
+    restored = Book(
+        order_saver=order_saver,
+        state_saver=state_saver,
+        restore=True,
+        save_async=False,
+        contract_registry=ContractRegistry(),
+    )
+    with pytest.raises(KeyError, match="No registered"):
+        restored.validate_ownership()
+    restored.contract_registry = registry
+    restored.validate_ownership()
+    assert restored.positions.for_contract_spec(item.contract_spec_key) == {
+        item.trade.contract: 1
+    }
+
+
+def test_contract_execution_rejects_duplicate_and_overlapping_holdings(
+    book, state_saver, order_saver
+):
+    from haymaker.book.targets import ContractExecutionState
+    from haymaker.contract_registry import ContractRegistry
+
+    opening = trade()
+    book.save_order(order_info(opening, signal_key=None))
+    book.apply_fill(opening, fill(opening))
+    [owner] = state_saver.read()
+    with pytest.raises(ValueError, match="duplicate position"):
+        ContractExecutionState.decode({**owner, "positions": owner["positions"] * 2})
+
+    other = ibi.Contract(secType="FUT", symbol="OTHER")
+    overlap = ContractExecutionState(
+        contract_spec=other,
+        contract_spec_key=ContractRegistry.hash_contract(other),
+        positions=ContractExecutionState.decode(owner).positions,
+    )
+    assert ContractExecutionState.decode(overlap.encode()) == overlap
+    state_saver.save(overlap.encode())
+    with pytest.raises(ValueError, match="Overlapping"):
+        Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            restore=True,
+            save_async=False,
+        )

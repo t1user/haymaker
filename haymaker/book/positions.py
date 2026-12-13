@@ -6,11 +6,12 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Literal, TYPE_CHECKING
+from uuid import uuid4
 
 import ib_insync as ibi
 
-from ..enums import ExecutionMode
 from ..misc import decode_tree, tree
 from ..validators import (
     aware_datetime,
@@ -20,13 +21,63 @@ from ..validators import (
     qualified_contract,
     readonly_mapping,
 )
-from types import MappingProxyType
-from uuid import uuid4
 from ..saver import AbstractBaseSaver
 from .metadata import DecisionMetadata, encode_metadata, decode_metadata
 from .persistence import utc_now, PersistenceWriter
-from .rolls import RollState, FutureRollStage
 from .orders import FillRecord, OrderInfo, fill_direction
+
+if TYPE_CHECKING:
+    from .rolls import RollStore
+    from .targets import ContractExecutionState
+
+
+@dataclass(frozen=True, kw_only=True)
+class Position:
+    """Signed filled exposure on one qualified Contract.
+
+    Args:
+        contract: Concrete member of the execution owner.
+        filled_quantity: Signed quantity excluding working orders.
+    """
+
+    contract: ibi.Contract
+    filled_quantity: float
+
+    def __post_init__(self) -> None:
+        qualified_contract(self.contract)
+        object.__setattr__(
+            self,
+            "filled_quantity",
+            finite_number(self.filled_quantity, "filled_quantity"),
+        )
+
+
+def encode_positions(positions: Mapping[int, Position]) -> list[dict[str, Any]]:
+    """Encode only non-flat holdings in stable concrete Contract order."""
+    return [
+        {
+            "conId": key,
+            "contract": tree(value.contract),
+            "filled_quantity": value.filled_quantity,
+        }
+        for key, value in sorted(positions.items())
+        if value.filled_quantity
+    ]
+
+
+def decode_positions(rows: Sequence[Mapping[str, Any]]) -> dict[int, Position]:
+    """Reject duplicate or inconsistent concrete identities."""
+    result = {}
+    for row in rows:
+        item = Position(
+            contract=decode_tree(row["contract"]),
+            filled_quantity=row["filled_quantity"],
+        )
+        key = item.contract.conId
+        if key in result or key != row["conId"] or not item.filled_quantity:
+            raise ValueError("Invalid or duplicate position conId")
+        result[key] = item
+    return result
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -183,7 +234,7 @@ class ProtectionState:
 
 @dataclass(frozen=True, kw_only=True)
 class SignalExecutionState:
-    """Coordinate immutable records, direction blocking and a shared fill checkpoint.
+    """Keep one signal holding with its target, protection and recovery boundary.
 
     This recovery envelope is internal. All records are replaced together and
     serialized into one flat document; public queries expose only their own scope.
@@ -193,13 +244,13 @@ class SignalExecutionState:
     protection: ProtectionState
     target: SignalTarget | None = None
     blocked_direction: Literal[-1, 1] | None = None
-    _applied_fill_keys: frozenset[str] = field(default_factory=frozenset, repr=False)
     fill_recovery_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "_applied_fill_keys", frozenset(self._applied_fill_keys)
-        )
+        if self.filled_quantity:
+            qualified_contract(self.contract)
+        if self.fill_recovery_cutoff is not None:
+            aware_datetime(self.fill_recovery_cutoff, "fill_recovery_cutoff")
         if isinstance(self.blocked_direction, bool) or self.blocked_direction not in (
             None,
             -1,
@@ -216,6 +267,17 @@ class SignalExecutionState:
             or self.target.execution_model_name != self.position.execution_model_name
         ):
             raise ValueError("Signal position and target must share attribution")
+
+    @property
+    def positions(self) -> Mapping[int, Position]:
+        """Expose the single bracket holding in the common owner layout."""
+        if self.contract is None or not self.filled_quantity:
+            return {}
+        return {
+            self.contract.conId: Position(
+                contract=self.contract, filled_quantity=self.filled_quantity
+            )
+        }
 
     @property
     def signal_key(self) -> str:
@@ -265,12 +327,8 @@ class SignalExecutionState:
             else MappingProxyType({})
         )
 
-    def with_fill(
-        self, info: OrderInfo, record: FillRecord
-    ) -> SignalExecutionState | None:
-        """Apply one fill and all its dependent effects within the same checkpoint."""
-        if record.deduplication_key in self._applied_fill_keys:
-            return None
+    def with_fill(self, info: OrderInfo, record: FillRecord) -> SignalExecutionState:
+        """Apply a new execution already deduplicated by its order."""
         old_quantity = self.filled_quantity
         quantity = old_quantity + record.execution.shares * fill_direction(record)
         blocked = self.blocked_direction
@@ -309,13 +367,12 @@ class SignalExecutionState:
             target=target,
             protection=protection,
             blocked_direction=blocked,
-            _applied_fill_keys=self._applied_fill_keys | {record.deduplication_key},
         )
 
     def corrected(
         self, filled_quantity: float, corrected_at: datetime
     ) -> SignalExecutionState:
-        """Align position and target without discarding direction or fill checkpoints."""
+        """Align position and target without discarding the direction block."""
         flat = filled_quantity == 0
         position = replace(
             self.position,
@@ -346,14 +403,18 @@ class SignalExecutionState:
         )
 
     def encode(self) -> dict[str, Any]:
-        """Serialize the position and its applied-fill checkpoint together."""
+        """Serialize the holding and its current recovery inputs together."""
         return {
             "state_key": f"signal_execution:{self.signal_key}",
             "state_type": "signal_execution",
             "signal_key": self.signal_key,
             "execution_model_name": self.execution_model_name,
-            "contract": tree(self.contract),
-            "filled_quantity": self.filled_quantity,
+            "positions": encode_positions(self.positions),
+            "pending_contract": (
+                tree(self.contract)
+                if not self.filled_quantity and self.contract
+                else None
+            ),
             "target_quantity": self.target_quantity,
             "target_created_at": self.target_created_at,
             "target_metadata": (
@@ -373,22 +434,21 @@ class SignalExecutionState:
             "entry_price": self.protection.entry_price,
             "stop_installed": self.protection.stop_installed,
             "updated_at": self.updated_at,
-            "applied_fill_keys": sorted(self._applied_fill_keys),
             "fill_recovery_cutoff": self.fill_recovery_cutoff,
         }
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> SignalExecutionState:
-        """Restore checkpointed state; uncheckpointed schemas need conversion."""
-        if "applied_fill_keys" not in data:
-            raise ValueError(
-                "Position state lacks a fill checkpoint; standalone conversion required"
-            )
+        """Restore one signal execution owner."""
+        positions = decode_positions(data["positions"])
+        if len(positions) > 1:
+            raise ValueError("A signal can hold only one Contract")
+        held = next(iter(positions.values()), None)
         position = SignalPosition(
             signal_key=str(data["signal_key"]),
             execution_model_name=str(data["execution_model_name"]),
-            contract=decode_tree(data.get("contract")),
-            filled_quantity=float(data.get("filled_quantity", 0)),
+            contract=held.contract if held else decode_tree(data["pending_contract"]),
+            filled_quantity=held.filled_quantity if held else 0,
             position_id=data.get("position_id"),
             updated_at=decode_tree(data["updated_at"]),
         )
@@ -420,122 +480,35 @@ class SignalExecutionState:
                 stop_installed=data["stop_installed"],
             ),
             blocked_direction=data.get("blocked_direction"),
-            _applied_fill_keys=frozenset(data["applied_fill_keys"]),
-            fill_recovery_cutoff=decode_tree(
-                data.get(
-                    "fill_recovery_cutoff",
-                    (
-                        position.updated_at
-                        if target is not None
-                        and target.target_created_at == position.updated_at
-                        else None
-                    ),
-                )
-            ),
+            fill_recovery_cutoff=decode_tree(data["fill_recovery_cutoff"]),
         )
-
-
-@dataclass(frozen=True, kw_only=True)
-class ContractPosition:
-    """Persist an accounted net filled position, independently of execution mode.
-
-    Book updates this contract_position with the underlying position, order or roll
-    mutation. Recovery verifies it against those records before trading starts.
-    It is neither a desired target nor a broker-position snapshot.
-    """
-
-    contract: ibi.Contract
-    filled_quantity: float
-    updated_at: datetime = field(default_factory=utc_now)
-
-    def __post_init__(self) -> None:
-        """Validate a concrete Contract and finite signed filled quantity."""
-        qualified_contract(self.contract)
-        object.__setattr__(
-            self,
-            "filled_quantity",
-            finite_number(self.filled_quantity, "filled_quantity"),
-        )
-        aware_datetime(self.updated_at, "updated_at")
-
-    def encode(self) -> dict[str, Any]:
-        """Serialize one maintained contract position."""
-        return {
-            "state_key": f"contract_position:{self.contract.conId}",
-            "state_type": "contract_position",
-            "conId": self.contract.conId,
-            "contract": tree(self.contract),
-            "filled_quantity": self.filled_quantity,
-            "updated_at": self.updated_at,
-        }
-
-    @classmethod
-    def decode(cls, document: Mapping[str, Any]) -> ContractPosition:
-        """Validate the concrete identity of a persisted contract position."""
-        contract_position = cls(
-            contract=decode_tree(document["contract"]),
-            filled_quantity=document["filled_quantity"],
-            updated_at=decode_tree(document["updated_at"]),
-        )
-        if (
-            document.get("state_key")
-            != f"contract_position:{contract_position.contract.conId}"
-            or document.get("conId") != contract_position.contract.conId
-        ):
-            raise ValueError(
-                "Persisted contract position identity does not match its Contract"
-            )
-        return contract_position
 
 
 class PositionStore:
-    """Own signal positions and the shared net contract positions derived from accounting.
+    """Query logical owners and their physical exposure without reading orders."""
 
-    Read signal attribution separately from concrete-contract totals. Mutations
-    are coordinated by Book so order evidence and roll checkpoints precede the
-    contract positions based on them; this owner never queries the broker or peer stores.
-    """
-
-    def __init__(self, saver: AbstractBaseSaver, writer: PersistenceWriter) -> None:
-        """Share the state collection and the single accounting writer."""
+    def __init__(
+        self, saver: AbstractBaseSaver, writer: PersistenceWriter, rolls: RollStore
+    ) -> None:
         self._saver = saver
         self._writer = writer
+        self._rolls = rolls
         self._signals: dict[str, SignalExecutionState] = {}
-        self._contract_positions: dict[int, ContractPosition] = {}
-        self._contributions: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {}
+        self._contracts: dict[str, ContractExecutionState] = {}
 
     def _restore_signal(self, document: Mapping[str, Any]) -> None:
-        """Restore a signal checkpoint without applying live mutation hooks."""
+        """Restore a signal owner without applying live mutation hooks."""
         state = SignalExecutionState.decode(document)
         self._signals[state.signal_key] = state
 
-    def _restore_contract_position(self, document: Mapping[str, Any]) -> None:
-        """Load a contract position for subsequent dependency-aware startup verification."""
-        contract_position = ContractPosition.decode(document)
-        self._contract_positions[contract_position.contract.conId] = contract_position
-
     def _put_signal(self, state: SignalExecutionState) -> SignalExecutionState:
-        """Persist a checkpointed signal; Book then updates its net contribution."""
+        """Save the complete signal owner in this operation."""
         self._writer.save(self._saver, state.encode())
         self._signals[state.signal_key] = state
         return state
 
-    def _checkpoint(
-        self, state: SignalExecutionState, received_keys: frozenset[str]
-    ) -> SignalExecutionState:
-        """Keep explicit state updates authoritative over previously received fills."""
-        previous = self._signals.get(state.signal_key)
-        return replace(
-            state,
-            fill_recovery_cutoff=state.fill_recovery_cutoff
-            or (previous.fill_recovery_cutoff if previous else None),
-            _applied_fill_keys=state._applied_fill_keys
-            | received_keys
-            | (previous._applied_fill_keys if previous else frozenset()),
-        )
-
     def _clear(self, cleared_at: datetime) -> None:
-        """Save flat signal tombstones while retaining their fill checkpoints."""
+        """Clear exposure and preserve the time of the reset."""
         for state in self._signals.values():
             self._put_signal(
                 replace(state.corrected(0, cleared_at), blocked_direction=None)
@@ -571,9 +544,12 @@ class PositionStore:
         state = self._for_signal(signal_key)
         return state.position if state is not None else None
 
-    def for_contract(self, contract: ibi.Contract) -> ContractPosition | None:
-        """Return the maintained filled position for one concrete conId."""
-        return self._contract_positions.get(qualified_contract(contract).conId)
+    def for_contract(self, contract: ibi.Contract) -> Position | None:
+        """Return net physical exposure, or None when flat."""
+        quantity = self.filled_quantity(contract)
+        return (
+            Position(contract=contract, filled_quantity=quantity) if quantity else None
+        )
 
     def by_signal(self) -> Mapping[str, SignalPosition]:
         """Return an immutable snapshot of positions keyed by signal."""
@@ -587,31 +563,48 @@ class PositionStore:
         """Return non-flat attributed positions for one concrete Contract."""
         return tuple(state.position for state in self._states_for_contract(contract))
 
-    def filled_quantity(self, contract: ibi.Contract) -> float:
-        """Read one maintained net filled position by conId, in either execution mode.
+    def for_contract_spec(self, contract_spec_key: str) -> Mapping[ibi.Contract, float]:
+        """Return the concrete holdings of one contract execution owner."""
+        state = self._contracts.get(contract_spec_key)
+        return MappingProxyType(
+            {p.contract: p.filled_quantity for p in state.positions.values()}
+            if state
+            else {}
+        )
 
-        This excludes desired targets and unfilled working quantities. It does
-        not query the broker or scan historical fills.
-        """
-        contract_position = self._contract_positions.get(
-            qualified_contract(contract).conId
-        )
-        return (
-            contract_position.filled_quantity if contract_position is not None else 0.0
-        )
+    def quantity_for_contract_spec(self, contract_spec_key: str) -> float:
+        """Sum signed holdings across one contract specification's expiries."""
+        return sum(self.for_contract_spec(contract_spec_key).values(), 0.0)
+
+    def filled_quantity(self, contract: ibi.Contract) -> float:
+        """Return net filled exposure for one concrete conId."""
+        return self.by_contract().get(qualified_contract(contract), 0.0)
 
     def by_contract(self) -> dict[ibi.Contract, float]:
-        """Read non-flat accounted contract positions, without reconstructing history.
-
-        Both execution modes use this account-level view. Signal positions
-        are netted per concrete Contract; position ownership remains available
-        separately through by_signal(). The returned mapping is a copy.
-        """
-        return {
-            contract_position.contract: contract_position.filled_quantity
-            for contract_position in self._contract_positions.values()
-            if contract_position.filled_quantity
-        }
+        """Sum current owners, substituting physical movements during signal rolls."""
+        totals: defaultdict[ibi.Contract, float] = defaultdict(float)
+        for owner in self._contracts.values():
+            for held in owner.positions.values():
+                totals[held.contract] += held.filled_quantity
+        for state in self._signals.values():
+            if state.contract is not None and state.filled_quantity:
+                totals[state.contract] += state.filled_quantity
+        for roll in self._rolls.active_signal():
+            for participant in roll.participants:
+                # Subtract only the starting quantity on the logical Contract.
+                # Any intervening close remains on its actual endpoint.
+                current = self._signals.get(participant.signal_key or "")
+                if (
+                    current
+                    and current.contract is not None
+                    and current.position_id in (None, participant.position_id)
+                ):
+                    totals[current.contract] -= participant.filled_quantity
+                totals[roll.old_contract] += (
+                    participant.filled_quantity + participant.old_movement
+                )
+                totals[roll.new_contract] += participant.new_movement
+        return {contract: quantity for contract, quantity in totals.items() if quantity}
 
     def blocked_direction(self, signal_key: str) -> Literal[-1, 1] | None:
         """Return the persisted stopped direction for a signal."""
@@ -619,217 +612,22 @@ class PositionStore:
         state = self._signals.get(signal_key)
         return state.blocked_direction if state is not None else None
 
-    def _order_contribution(
-        self, info: OrderInfo, cutoffs: Mapping[int, datetime]
-    ) -> dict[ibi.Contract, float]:
-        """Calculate one unattributed order's contribution to account contract positions.
-
-        Positions already account for signal-attributed orders. Roll leg evidence
-        replaces the BAG fallback, rather than adding the same movement twice.
-        This runs on mutation/recovery, never on a position query.
-        """
-        if info.signal_key is not None:
-            return {}
-        return self._fill_contribution(info, cutoffs)
-
-    def _fill_contribution(
-        self, info: OrderInfo, cutoffs: Mapping[int, datetime]
-    ) -> dict[ibi.Contract, float]:
-        """Project concrete fill movement, sharing BAG/leg rules across both modes."""
-        quantities: defaultdict[int, float] = defaultdict(float)
-        contracts: dict[int, ibi.Contract] = {}
-        endpoints: tuple[ibi.Contract, ...] = ()
-        records = info.fills
-        if isinstance(info.trade.contract, ibi.Bag):
-            if info.role != "ROLL":
-                return {}
-            old = info.params.get("old_contract")
-            new = info.params.get("new_contract")
-            if not isinstance(old, ibi.Contract) or not isinstance(new, ibi.Contract):
-                raise ValueError(f"ROLL orderId={info.orderId} lacks old/new Contracts")
-            endpoints = (old, new)
-            legs = tuple(
-                r for r in records if r.contract.conId in (old.conId, new.conId)
-            )
-            records = legs or records
-        for record in records:
-            direction = fill_direction(record)
-            movements = (
-                ((endpoints[0], -direction), (endpoints[1], direction))
-                if endpoints
-                and record.contract.conId not in {c.conId for c in endpoints}
-                else ((record.contract, direction),)
-            )
-            for contract, signed in movements:
-                if not contract.conId:
-                    continue
-                cutoff = cutoffs.get(contract.conId)
-                if cutoff is not None and record.time < cutoff:
-                    continue
-                contracts[contract.conId] = contract
-                quantities[contract.conId] += record.execution.shares * signed
-        return {
-            contracts[con_id]: filled_quantity
-            for con_id, filled_quantity in quantities.items()
-            if filled_quantity
-        }
-
-    def _position_contribution(
-        self, state: SignalExecutionState, rolls: Sequence[RollState]
-    ) -> dict[ibi.Contract, float]:
-        """Count a position unless an unfinished roll owns its physical movement."""
-        if state.contract is None or not state.contract.conId:
-            return {}
-        quantity = state.filled_quantity
-        for roll in rolls:
-            if roll.stage is FutureRollStage.COMPLETE:
-                continue
-            for participant in roll.participants:
-                if participant.signal_key == state.signal_key:
-                    # Only intervening fills count here. Changing the logical
-                    # Contract alone must never move physical exposure.
-                    quantity -= participant.filled_quantity
-        return {state.contract: quantity} if quantity else {}
-
-    def _replace_contributions(
-        self,
-        changes: Mapping[tuple[str, str | int], dict[ibi.Contract, float]],
-        *,
-        persist: bool = True,
-    ) -> None:
-        """Apply changed accounting contributions through one contract-position path.
-
-        Replacing the prior contribution makes order re-saves and repeated roll
-        stages harmless. Only changed Contracts are persisted, after evidence.
-        """
-        deltas: defaultdict[int, float] = defaultdict(float)
-        contracts: dict[int, ibi.Contract] = {}
-        for owner, positions in changes.items():
-            previous = self._contributions.get(owner, {})
-            for multiplier, mapping in ((-1, previous), (1, positions)):
-                for contract, filled_quantity in mapping.items():
-                    contracts[contract.conId] = contract
-                    deltas[contract.conId] += multiplier * filled_quantity
-            if positions:
-                self._contributions[owner] = positions
-            else:
-                self._contributions.pop(owner, None)
-        for con_id, delta in deltas.items():
-            if not delta:
-                continue
-            current = self._contract_positions.get(con_id)
-            contract_position = ContractPosition(
-                contract=contracts[con_id],
-                filled_quantity=(
-                    current.filled_quantity if current is not None else 0.0
-                )
-                + delta,
-            )
-            self._contract_positions[con_id] = contract_position
-            if persist:
-                self._put_contract_position(contract_position)
-
-    def _rebuild(
-        self,
-        orders: Sequence[OrderInfo],
-        rolls: Sequence[RollState],
-        cutoffs: Mapping[int, datetime],
-    ) -> tuple[ContractPosition, ...]:
-        """Verify saved contract positions once at restore/reset, repairing partial writes.
-
-        Position state remains authoritative for signal execution corrections; fills
-        recover unattributed orders, and active rolls recover physical movement.
-        No second applied-execution ledger or multi-document transaction is
-        needed: order evidence precedes contract positions in the critical save queue.
-        """
-        saved = self._contract_positions
-        self._contract_positions = {}
-        self._contributions = {}
-        changes: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {
-            ("order", info.orderId): self._order_contribution(info, cutoffs)
-            for info in orders
-        }
-        changes.update(
-            {
-                ("signal", signal): self._position_contribution(state, rolls)
-                for signal, state in self._signals.items()
-            }
-        )
-        for state in rolls:
-            if state.stage is FutureRollStage.COMPLETE:
-                continue
-            if state.mode is ExecutionMode.SIGNAL:
-                changes[("roll", state.series_key)] = self._roll_contribution(state)
-            elif (
-                state.roll_order_id is not None
-                and state.current_participant
-                and ("order", state.roll_order_id) not in changes
-            ):
-                # The contract projection already includes the opening fills.
-                # Restore just the BAG under the same key as live updates.
-                participant = state.current_participant
-                changes[("order", state.roll_order_id)] = {
-                    state.old_contract: participant.old_movement,
-                    state.new_contract: participant.new_movement,
-                }
-        self._replace_contributions(changes, persist=False)
-        repaired = []
-        for con_id in sorted(saved.keys() | self._contract_positions.keys()):
-            previous = saved.get(con_id)
-            current = self._contract_positions.get(con_id)
-            if current is None and previous is not None:
-                current = replace(previous, filled_quantity=0.0, updated_at=utc_now())
-            if current is None:
-                continue
-            if (
-                previous is not None
-                and previous.filled_quantity == current.filled_quantity
-            ):
-                self._contract_positions[con_id] = previous
-            else:
-                self._contract_positions[con_id] = current
-                repaired.append(current)
-        return tuple(repaired)
-
-    def _put_contract_position(self, contract_position: ContractPosition) -> None:
-        """Persist a shared Contract position under its natural identity."""
-        self._writer.save(self._saver, contract_position.encode())
-
-    def _roll_contribution(self, state: RollState) -> dict[ibi.Contract, float]:
-        """Count starting exposure and confirmed endpoint movements once."""
-        old = sum(p.filled_quantity + p.old_movement for p in state.participants)
-        new = sum(p.new_movement for p in state.participants)
-        return {
-            contract: quantity
-            for contract, quantity in (
-                (state.old_contract, old),
-                (state.new_contract, new),
-            )
-            if quantity
-        }
-
-    def _after_fill(
-        self,
-        info: OrderInfo,
-        record: FillRecord,
-        *,
-        initial_checkpoint: frozenset[str] = frozenset(),
-    ) -> SignalExecutionState | None:
-        """Calculate a signal transition only when its checkpoint lacks the fill."""
-        if info.signal_key is not None and not isinstance(info.trade.contract, ibi.Bag):
-            state = self._signals.get(info.signal_key) or SignalExecutionState(
+    def _after_fill(self, info: OrderInfo, record: FillRecord) -> SignalExecutionState:
+        assert info.signal_key is not None
+        state = self._signals.get(info.signal_key)
+        if state is None:
+            state = SignalExecutionState(
                 position=SignalPosition(
                     signal_key=info.signal_key,
                     execution_model_name=info.execution_model_name,
                     contract=info.trade.contract,
+                    position_id=info.position_id,
                 ),
                 protection=ProtectionState(
-                    signal_key=info.signal_key, position_id=None
+                    signal_key=info.signal_key, position_id=info.position_id
                 ),
-                _applied_fill_keys=initial_checkpoint,
             )
-            return state.with_fill(info, record)
-        return None
+        return state.with_fill(info, record)
 
     def _new_position(
         self,
@@ -842,7 +640,7 @@ class PositionStore:
         metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalExecutionState:
-        """Construct a new position for Book to persist with an evidence checkpoint."""
+        """Assign a new identity before opening the signal position."""
 
         position = SignalPosition(
             signal_key=signal_key,

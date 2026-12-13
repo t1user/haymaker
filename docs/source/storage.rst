@@ -192,6 +192,33 @@ recovery guarantees.
 
 .. autoclass:: haymaker.blotter.Blotter
 
+Reading current positions from MongoDB
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Read only the ``state`` collection. These are persisted Book quantities. Queued
+writes can lag the running Book and IB's live net can differ from both.
+
+#. Read ``book:current`` and check ``schema_version`` (1), ``account`` and
+   ``execution_mode``. Missing metadata or a missing mode means unknown. A known
+   mode with no holdings has an empty balance. A null account is unverified.
+#. Select ``state_type`` equal to ``contract_execution`` for ``CONTRACT`` or
+   ``signal_execution`` for ``SIGNAL``. Unwind ``positions`` and sum signed
+   ``filled_quantity`` by ``conId``. Exclude targets and working orders.
+   Contract rolls already update both holdings directly.
+#. For ``SIGNAL``, read each ``roll`` whose stage differs from ``COMPLETE``,
+   including ``BLOCKED``. Match each participant by ``signal_key`` and
+   ``position_id``. Subtract its starting ``filled_quantity`` from its current
+   logical Contract only for a matching position. Always count the starting
+   amount on ``old_contract``. If a close cleared
+   the position ID, use ``pending_contract`` for the logical Contract. This
+   preserves intervening closes. Leave unrelated positions untouched. Add the
+   participant's signed ``old_movement`` and ``new_movement`` once at the respective
+   endpoints. The encoded Future's ID is in ``Future.conId``. Drop zero totals.
+#. Treat a pending write, reset marker or changing revisions as provisional.
+   Retry after the write settles. For a consistent point in time use a consistent
+   database snapshot or a settled export. A second marker check alone cannot
+   rule out an intervening operation.
+
 Custom Portfolio recovery
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

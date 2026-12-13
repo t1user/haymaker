@@ -152,8 +152,8 @@ and distinguish pre-existing failures from regressions.
   called by components or Controller. All owners share `PersistenceWriter`;
   never give them separate queues. Before the normal collection reads, check
   `reset_in_progress` and replay the single `pending_write_targets` slot in
-  `state`. Then read each collection once, delegate decoding and repair
-  dependent projections before trading. Reconnect keeps the running Book.
+  `state`. Then read each collection once, restore execution owners and validate
+  membership after qualification. Reconnect keeps the running Book.
   SyncCoordinator chooses safe broker corrections; SignalExecutionState defines their
   field changes and Book persists their accounting effects.
 - Persist complete Trade diagnostics and authoritative normalized
@@ -207,13 +207,13 @@ and distinguish pre-existing failures from regressions.
   aggregate BAG record. Store the first report-ready instant and local offset
   even with reporting disabled. Offer one detached row per resident order.
   Never read blotter history or require a blotter acknowledgement.
-- SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState keeps its ContractTarget and reset cutoff together.
+- SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState groups positions and concrete targets by registered declaration.
 - Physical collections are `orders`, `state`, `blotter`. State identities:
-  `signal_execution:{signal_key}`, `contract_position:{conId}`, `contract_execution:{conId}`, `roll:{series_key}`,
+  `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`, `book:current`, `roll:{series_key}`,
   `portfolio:{portfolio_key}`, `execution_safety:current`. Do not add snapshot/decision/lock collections
   without an explicit design change.
 - Queue Book mutations through one ordered critical DRAIN queue: order evidence
-  precedes derived projections. Capture detached final documents on the loop.
+  precedes dependent state. Capture detached final documents on the loop.
   Queue one operation per mutation. For multiple documents, prepare the slot,
   apply absolute replacements and clear the matching slot last. Confirm on the
   loop before drain completes. Only the latest required sequence confirms an
@@ -221,21 +221,18 @@ and distinguish pre-existing failures from regressions.
   Oversized resets use a durable marker and individually confirmed replacements.
   An interrupted oversized reset blocks startup pending offline completion and
   fresh broker flatness verification. Never split a fill.
-  Signal execution documents checkpoint applied fill keys atomically with quantity;
-  startup finishes only uncheckpointed fills, preserving corrections and resets.
-  Reject ambiguous order identities during restore and conversion.
-  Recover completed as well as active order evidence. An explicit reset
-  retains fills and persists concrete-target
-  cutoffs so old fills do not resurrect cleared contract exposure.
-- Both execution modes use maintained `ContractPosition` records through
-  `book.positions.filled_quantity(contract)` and `book.positions.by_contract()`;
-  `for_signal`/`by_signal` expose the separate signal execution position view.
-  Normal queries never scan fills.
-  Update contract positions with the underlying position/order/roll mutation, not on read.
-  Startup verifies the shared contract positions against durable accounting records and
-  repairs interrupted contract-position writes. Preserve signal execution broker corrections;
-  do not reconstruct corrected positions blindly from historical fills.
-  Controller enforces one execution mode when models register; futures rolling consumes that mode.
+  Deduplicate fills on the resident order and save the resulting absolute owner
+  state in the same operation. Retain correction and reset boundaries. Reject
+  ambiguous order identities during restore and conversion.
+- Both execution modes store signed `Position` values on their execution owners.
+  Query `book.positions.filled_quantity(contract)` or `by_contract()` for physical
+  net exposure. Only unfinished signal rolls substitute participant baselines
+  and signed endpoint movements. Preserve unrelated holders. Never rebuild
+  holdings from order history or persist a second aggregate.
+  Bind contract targets and orders to explicit registry membership. Use both
+  endpoints for BAGs. After composition publish the registered mode through
+  Book and persist the verified account even when flat. Missing mode is unknown.
+  Reject identity conflicts before strategy execution.
   Save initial protection inputs and stop registration with the corresponding
   order evidence. Keep unfinished signal roll movements in RollState, including
   blocked rolls. Use the current participant and generation for order attribution.

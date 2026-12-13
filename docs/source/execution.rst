@@ -888,16 +888,20 @@ Book and Controller ownership
 :class:`~haymaker.book.Book` owns order evidence, filled positions, accepted
 targets, saved protection inputs, rolls and optional blotter access. The
 :doc:`terminology` reference distinguishes their scopes. Both execution families
-read the same maintained contract positions; opposite signal positions can net
+read signed quantities from current execution owners. Opposite signals can net
 to zero without losing their individual attribution.
 
 .. code-block:: python
 
    position = self.book.positions.for_signal("breakout")  # SignalPosition or None
    positions = self.book.positions.by_signal()  # signal key -> SignalPosition
-   held = self.book.positions.for_contract(contract)  # ContractPosition or None
+   held = self.book.positions.for_contract(contract)  # Position or None
    quantity = self.book.positions.filled_quantity(contract)  # zero if unknown
    holdings = self.book.positions.by_contract()  # non-flat Contract -> filled quantity
+   # For contract execution, group expiries under the registered declaration.
+   key = self.contract_registry.contract_spec_key(contract)
+   expiries = self.book.positions.for_contract_spec(key)
+   total = self.book.positions.quantity_for_contract_spec(key)
    signal_target = self.book.targets.for_signal("breakout")
    contract_target = self.book.targets.for_contract(contract)
    protection = self.book.protection.for_signal("breakout")
@@ -916,16 +920,22 @@ Use coordinated Book mutations: ``apply_fill``, ``update_position``,
 mutation hooks. A custom Portfolio can save opaque normalized recovery mappings
 with ``book.portfolios.save(key, mapping)`` and ``load(key)``.
 
-The physical collections remain ``orders``, ``state`` and ``blotter``. State
-identities and matching ``state_type`` values are ``signal_execution:{signal_key}``,
-``contract_position:{conId}``, ``contract_execution:{conId}``,
-``roll:{series_key}`` and ``portfolio:{portfolio_key}``.
+Book stores orders, state and optional blotter rows in ``orders``, ``state`` and
+``blotter``. Each ``signal_execution:{signal_key}`` holds at most one position,
+its accepted target, protection and direction block. Protective flattening
+clears the opening target in the same operation as the fill. A reversal keeps
+held protection inputs separate from the next opening's inputs.
 
-SignalPosition, SignalTarget and ProtectionState share one internal recovery
-envelope. Its direction block and applied-fill checkpoint are persisted with
-all three records in one flat document. Protective flattening updates filled
-exposure, clears the target opening and checkpoints the fill together. A reversal
-keeps held protection inputs separate from the next opening's inputs.
+Each ``contract_execution:{contract_spec_key}`` groups positions and targets
+under the snapshotted declaration. A December holding of +2 and a March holding
+of +1 total +3. Closing December leaves March at +1. A roll of both December
+contracts into March leaves March at +3. A newer explicit March target wins
+over a planned transfer. Orders use registered membership, including both
+endpoints of a roll. Changing ACTIVE or NEXT never changes ownership.
+
+Live startup publishes the registered mode in ``book:current`` even when flat.
+Book retains the verified account across restarts. A conflict prevents strategy
+startup. See :doc:`storage` for current-state reads.
 
 A live execution without a registered order stops trading for offline review,
 even if the account nets flat. The sole exception is a verified full manual
@@ -955,18 +965,14 @@ to receive fills and fees while trading is disabled. A cached fill or completed
 Trade alone cannot establish a new order. Reconciliation checks active orders
 and net positions independently.
 
-Contract targets share an internal document with their reset cutoff and tombstone.
-Historical evidence remains available after reset; pre-reset fills cannot restore
-cleared exposure, while fills arriving after the clear are still accounted.
+An explicit reset retains order evidence and a cutoff for delayed executions.
+A new execution after the cutoff can change exposure.
 
-One ordered critical ``DRAIN`` writer saves order evidence before dependent state
-and contract positions. Its first failed write stops dependent work and prevents
-new broker submissions. Controller disables trading on a write failure.
-Startup first replays any prepared replacements in ``pending_write_targets``.
-It completes missing fill effects exactly once,
-then rebuilds contract positions from durable records without undoing accepted
-corrections. Ordinary queries never replay fills. BAG fallback and explicit roll
-legs represent the same movement and are never counted twice.
+One ordered critical ``DRAIN`` writer saves order evidence before dependent state.
+Its first failed write stops dependent work and prevents new broker submissions.
+Startup completes any prepared replacements in ``pending_write_targets`` before
+loading the owners. Neither startup nor ordinary position queries replay fills.
+Explicit roll legs replace the aggregate BAG movement as they arrive.
 
 Injected ``AbstractBaseSaver`` backends must raise on failure and return aware
 UTC datetimes. Startup repairs complete before the runtime loop starts.
@@ -1182,18 +1188,15 @@ Broker quantities cannot establish the cause of a discrepancy or its strategy
 attribution. Splits, assignments, expirations, transfers and other adjustments
 may require coordinated changes to contract identities, targets and protection.
 The policy controls mismatch-derived corrections, not genuine fill/commission
-accounting, order rebinding, startup projection repair or the existing
+accounting, order rebinding, interrupted writes or the existing
 manual/unknown-fill attribution rules. Matching net quantities alone cannot
 verify signal attribution or detect every external event.
 
 After failure, stop the application and let its critical persistence queue
-drain before backing up and repairing the database. Correct authoritative
-records coherently: signal position filled quantity, target, held/pending Contracts,
-position/protection inputs and fill checkpoints, plus related orders, rolls or
-Portfolio state where applicable. Do not edit only ``contract_position:{conId}``: startup
-rebuilds contract positions from accounting records. Contract execution holdings derive from order/fill
-evidence and cutoffs; arbitrary external adjustments need a separately designed
-durable representation, not fabricated fills.
+drain before backing up and repairing the database. Review the affected owner's
+positions, targets, correction boundaries and protection inputs together with
+related orders, rolls and Portfolio state. Preserve the actual broker evidence.
+Editing order history alone cannot change a saved holding.
 
 Restart the process with Book restoration enabled after repair. A supervisor
 reconnect neither reloads database changes nor clears the trading-disabled
@@ -1213,13 +1216,13 @@ latch. The default policy will fail again if the repaired state still disagrees.
 
 .. autoclass:: haymaker.book.ContractTarget
 
-.. autoclass:: haymaker.book.ContractPosition
+.. autoclass:: haymaker.book.Position
 
 .. autoclass:: haymaker.book.orders.OrderStore
    :members: by_id, by_perm_id, query, active
 
 .. autoclass:: haymaker.book.positions.PositionStore
-   :members: for_signal, for_contract, by_signal, signal_positions_for_contract, filled_quantity, by_contract
+   :members: for_signal, for_contract, by_signal, signal_positions_for_contract, filled_quantity, by_contract, for_contract_spec, quantity_for_contract_spec
 
 .. autoclass:: haymaker.book.targets.TargetStore
    :members: for_signal, for_contract, all
@@ -1280,9 +1283,9 @@ Trade diagnostics and fill/commission evidence from the source Trade records.
 Legacy conversion preserves the latest authoritative quantity, direction block,
 position identity and original bracket inputs, with ``legacy:<signal_key>`` model
 names. The adapted strategy must use those names and the same signal keys.
-Settled targets equal held quantities. Historical fills and legacy accounting
-keys become signal checkpoints, preserving reconciled corrections instead of
-replaying history over the snapshot. Newer or explicitly unaccounted fills,
+Settled targets equal held quantities. Converted orders retain historical fill evidence
+and legacy accounting keys. Book takes the reconciled quantity directly from
+the snapshot. Newer or explicitly unaccounted fills,
 missing snapshot signals, duplicate identities, multiple accounts and working
 non-protective orders are refused. Each held legacy position must have exactly
 one matching active stop; optional take-profits must match its quantity,
@@ -1301,8 +1304,7 @@ strategy startup. Run only one runtime against the account.
 The report distinguishes optional blotter totals from deduplicated Fill-level
 commission/P&L totals and includes signal/position order grouping even when
 blotter writing was disabled. No live schema fallback or dual writes exist.
-Derived contract position documents are rebuilt during validation: Book reconstructs
-them from the converted accounting records at startup.
+Validation restores the converted owners and checks the signed totals by conId.
 
 All old snapshot history and additional legacy fields remain in the source
 database; only the latest operational state is converted. Arctic libraries,

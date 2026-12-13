@@ -1,6 +1,6 @@
 """Collection locality must retain coordinated accounting and recovery semantics."""
 
-from runtime_helpers import signal_execution_state
+from runtime_helpers import FixtureRegistry, signal_execution_state
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -22,7 +22,7 @@ from haymaker.saver import MongoSaver
 from test_book import contract, fill, order_info, trade
 
 
-def test_by_signal_are_distinct_from_net_contract_contract_positions(book):
+def test_signal_holdings_are_distinct_from_contract_net(book):
     """Source positions stay discoverable even when opposing holdings net to zero."""
     for source, quantity in (("long", 2), ("short", -2)):
         book._update_signal_state(
@@ -80,7 +80,7 @@ def test_restoration_reads_each_physical_collection_once(
 
 
 def test_stale_target_cannot_change_accounting_cutoff(book):
-    """Recency rejection must happen before reset-boundary or contract_position changes."""
+    """Stale targets must leave holdings and reset boundaries intact."""
     opening = trade()
     book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening))
@@ -97,11 +97,11 @@ def test_stale_target_cannot_change_accounting_cutoff(book):
         target_created_at=timestamp - timedelta(days=1),
     )
     assert book.update_target(stale) is target
-    assert book.targets.cutoffs == {}
+    assert book.targets.for_contract(contract()) == target
     assert book.positions.filled_quantity(opening.contract) == 1
 
 
-async def test_all_owners_share_evidence_before_projection_order(
+async def test_all_owners_persist_evidence_before_holdings(
     order_saver, state_saver, monkeypatch
 ):
     """A single ordered writer preserves cross-collection call order."""
@@ -116,12 +116,26 @@ async def test_all_owners_share_evidence_before_projection_order(
 
     def record_state(document):
         """Observe each state owner through the same physical backend."""
-        writes.append((document["state_type"], document.get("filled_quantity")))
+        writes.append(
+            (
+                document["state_type"],
+                (
+                    document["positions"][0]["filled_quantity"]
+                    if document.get("positions")
+                    else None
+                ),
+            )
+        )
         save_state(document)
 
     monkeypatch.setattr(order_saver, "save", record_order)
     monkeypatch.setattr(state_saver, "save", record_state)
-    book = Book(order_saver=order_saver, state_saver=state_saver, save_async=True)
+    book = Book(
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=True,
+        contract_registry=FixtureRegistry(),
+    )
     opening = trade()
     book.save_order(order_info(opening))
     book.apply_fill(opening, fill(opening))
@@ -139,7 +153,6 @@ async def test_all_owners_share_evidence_before_projection_order(
         ("order", 0),
         ("order", 1),
         ("signal_execution", 1),
-        ("contract_position", 1),
         ("contract_execution", None),
         ("portfolio", None),
     ]

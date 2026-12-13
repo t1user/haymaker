@@ -27,7 +27,7 @@ os.environ.pop("HAYMAKER_DATALOADER_CONFIG_OVERRIDES", None)
 import ib_insync as ibi
 import pytest
 from ib_insync import Contract, ContractDetails
-from runtime_helpers import AtomRuntimeHarness
+from runtime_helpers import AtomRuntimeHarness, FixtureRegistry
 
 from haymaker.base import Atom as BaseAtom
 from haymaker.book import Book
@@ -183,6 +183,7 @@ def state_saver():
 @pytest.fixture
 def book(order_saver, state_saver):
     return Book(
+        contract_registry=FixtureRegistry(),
         order_saver=order_saver,
         state_saver=state_saver,
         save_async=False,
@@ -228,6 +229,15 @@ def atom_runtime_factory(monkeypatch, book):
                 )
             ),
         )
+        if isinstance(runtime.book, Book):
+            if (
+                contract_registry is not None
+                and isinstance(contract_registry, ContractRegistry)
+                and contract_registry.selectors
+            ):
+                runtime.book.contract_registry = contract_registry
+            elif runtime.book.contract_registry is None:
+                runtime.book.contract_registry = FixtureRegistry()
         return runtime.install(monkeypatch)
 
     return make

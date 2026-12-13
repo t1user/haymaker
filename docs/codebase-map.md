@@ -125,17 +125,17 @@ The research package is intentionally separate from live execution. It works dir
 - `haymaker/trader.py`: thin order placement/cancel/modify wrapper around `ib_insync.IB`.
 - `haymaker/book/`: typed order/fill evidence, SignalPosition, SignalTarget and ProtectionState
   coordinated by internal SignalExecutionState with one flat persistence document,
-  conId-keyed ContractTarget, per-series RollState, maintained conId-keyed
-  ContractPosition records shared by both execution modes, durable reset cutoffs,
+  ContractExecutionState per registered declaration with concrete targets,
+  signed Position values in both execution modes, per-series RollState, reset cutoffs,
   Portfolio recovery mappings, rejection tracking, active-order ownership queries,
   blotter access,
-  and one ordered critical persistence queue. Filled-position queries read current state;
-  reconstruction verifies/repairs contract positions at startup and explicit reset.
+  and one ordered critical persistence queue. Filled-position queries read current owners
+  and confirmed endpoint movements during unfinished signal rolls.
   Each named module owns its records, codecs, queries and persistence semantics:
   `orders.py`, `positions.py`, `targets.py`, `rolls.py`, `portfolio.py`.
   `persistence.py` owns the single shared fail-stop writer, not domain CRUD.
-  `core.py` coordinates accounting mutations, one-pass restoration and projection
-  repair. Callers query the named Book owners; accounting mutations remain Book
+  `core.py` coordinates accounting mutations, one-pass restoration and
+  ownership validation. Callers query the named Book owners; accounting mutations remain Book
   operations. SyncCoordinator chooses safe corrections and SignalExecutionState defines
   their field changes. Book performs no broker calls or allocation.
 - `haymaker/validators.py`: shared primitive normalization for aware datetimes,
@@ -392,7 +392,7 @@ reference and never suppresses the Signal.
     exactly one process-wide contract or signal futures-roll executor family.
 11. Controller registers complete OrderInfo immediately, applies normalized
     Fill evidence idempotently, attaches late CommissionReports regardless of
-    optional blotter configuration, updates Book projections, rebinds Trades,
+    optional blotter configuration, updates Book holdings, rebinds Trades,
     and sends signal/position-attributed blotter records when enabled. The
     global `controller.missing_brackets` option controls critical stop-loss
     reconciliation; take-profit orders are optional.

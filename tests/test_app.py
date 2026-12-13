@@ -15,6 +15,7 @@ from haymaker.config import LiveCommand, load_live_config
 from haymaker.components import StandardOrderRole
 from haymaker.controller.controller import SyncOutcome
 from haymaker.contract_registry import ContractRegistry
+from haymaker.enums import ExecutionMode
 from haymaker.databases import MongoService
 from haymaker.datastore import MarketDataStoreFactory, SignalFramePersistenceFactory
 from haymaker.runtime import InitData, LiveRuntime, RuntimeContext, StartupJobs
@@ -226,13 +227,15 @@ async def test_app_closes_runtime_tasks_and_queues(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_runtime_propagates_startup_failure() -> None:
+async def test_live_runtime_propagates_startup_failure(book) -> None:
     """Unexpected controller failures must reach the supervisor task."""
 
     async def initialize() -> None:
         """Supply the contract-initialization phase without broker requests."""
 
     class FailingController:
+        execution_mode = None
+
         def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
             pass
 
@@ -247,6 +250,7 @@ async def test_live_runtime_propagates_startup_failure() -> None:
             controller=FailingController(),
             future_roll_policies={},
             workload_generation=0,
+            book=book,
         ),
     )
 
@@ -255,16 +259,22 @@ async def test_live_runtime_propagates_startup_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_runtime_runs_startup_jobs_after_controller(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", list(ExecutionMode))
+async def test_live_runtime_runs_startup_jobs_after_controller(
+    monkeypatch, book, mode
+) -> None:
     """Live startup should start strategy jobs only after successful sync."""
 
     events: list[object] = []
 
     class FakeController:
+        execution_mode = mode
+
         def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
             events.append(("policies", dict(policies)))
 
         async def run(self) -> SyncOutcome:
+            assert book.execution_mode is mode
             events.append("controller")
             return SyncOutcome.OK
 
@@ -286,6 +296,7 @@ async def test_live_runtime_runs_startup_jobs_after_controller(monkeypatch) -> N
             controller=FakeController(),
             future_roll_policies={"manual": False},
             workload_generation=0,
+            book=book,
         ),
     )
     runtime.startup_jobs = cast(StartupJobs, FakeStartupJobs())
@@ -310,12 +321,15 @@ async def test_live_runtime_runs_startup_jobs_after_controller(monkeypatch) -> N
 async def test_live_runtime_skips_startup_jobs_after_unsuccessful_controller(
     monkeypatch,
     outcome,
+    book,
 ) -> None:
     """A failed or aborted reconciliation must not start the strategy."""
 
     events: list[str] = []
 
     class FakeController:
+        execution_mode = None
+
         def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
             pass
 
@@ -338,6 +352,7 @@ async def test_live_runtime_skips_startup_jobs_after_unsuccessful_controller(
             controller=FakeController(),
             future_roll_policies={},
             workload_generation=0,
+            book=book,
         ),
     )
     runtime.startup_jobs = cast(StartupJobs, FakeStartupJobs())

@@ -246,6 +246,7 @@ class LiveRuntime:
         )
         if self.book is None:
             self.book = self._create_book(self.config.book, blotter=blotter)
+        self.book.contract_registry = self.contract_registry
         self.book.prepare_live_writes()
         trader = Trader(self.ib)
         self.context = RuntimeContext(
@@ -359,6 +360,10 @@ class LiveRuntime:
             # Recovery builds price-sensitive protective orders before any
             # streamer starts; it needs actual Contract ticks, not fallbacks.
             await self.startup_jobs.init_data()
+            self.context.book.validate_ownership()
+            self.context.book.publish_identity(
+                mode=self.context.controller.execution_mode
+            )
             controller_outcome = await self.context.controller.run()
             if controller_outcome is not SyncOutcome.OK:
                 return

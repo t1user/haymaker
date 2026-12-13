@@ -26,6 +26,55 @@ from .persistence import utc_now, PersistenceWriter
 from .targets import ContractTarget
 
 
+def roll_endpoints(info: OrderInfo) -> tuple[ibi.Contract, ibi.Contract]:
+    """Verify that the declared endpoints match the actual calendar spread."""
+    old, new = info.params.get("old_contract"), info.params.get("new_contract")
+    if (
+        info.role != "ROLL"
+        or not isinstance(old, ibi.Contract)
+        or not isinstance(new, ibi.Contract)
+    ):
+        raise ValueError("BAG requires registered roll endpoints")
+    legs = info.trade.contract.comboLegs
+    if (
+        old.conId == new.conId
+        or not legs
+        or len(legs) != 2
+        or {(leg.conId, leg.ratio, leg.action) for leg in legs}
+        != {(old.conId, 1, "SELL"), (new.conId, 1, "BUY")}
+    ):
+        raise ValueError("Invalid roll direction, size or combo legs")
+    return old, new
+
+
+def roll_movements(info: OrderInfo) -> tuple[float, float]:
+    """Count explicit legs when present, otherwise use the aggregate BAG."""
+    old, new = roll_endpoints(info)
+    quantity = info.signed_total_quantity
+    aggregate = old_leg = new_leg = 0.0
+    for record in info.fills:
+        shares = finite_number(record.execution.shares, "roll execution quantity")
+        if shares <= 0:
+            raise ValueError("Invalid roll execution quantity")
+        movement = fill_direction(record) * shares
+        if record.contract.secType == "BAG":
+            aggregate += movement
+        elif record.contract.conId == old.conId:
+            old_leg += movement
+            movement = -movement
+        elif record.contract.conId == new.conId:
+            new_leg += movement
+        else:
+            raise ValueError("Unknown roll endpoint")
+        if movement * quantity <= 0:
+            raise ValueError("Invalid roll execution direction")
+    if max(abs(aggregate), abs(old_leg), abs(new_leg)) > abs(quantity):
+        raise ValueError("Excess roll executions")
+    if not old_leg and not new_leg:
+        old_leg, new_leg = -aggregate, aggregate
+    return old_leg, new_leg
+
+
 class FutureRollStage(StrEnum):
     """Record durable progress through one recoverable futures-series roll.
 
@@ -437,7 +486,12 @@ class RollState:
         ):
             raise ValueError("Inconsistent current roll order")
         participant = self.participants[index]
-        old_leg, new_leg = self._movements(info, participant)
+        if (
+            not participant.requires_trade
+            or participant.filled_quantity != info.signed_total_quantity
+        ):
+            raise ValueError("Invalid roll participant size or direction")
+        old_leg, new_leg = roll_movements(info)
         participants = list(self.participants)
         participants[index] = replace(
             participant, old_movement=old_leg, new_movement=new_leg
@@ -464,45 +518,6 @@ class RollState:
             stage=stage,
             reference_price=price,
         )
-
-    def _movements(
-        self, info: OrderInfo, participant: RollParticipant
-    ) -> tuple[float, float]:
-        """Validate one calendar spread before using aggregate or explicit fills."""
-        quantity = participant.filled_quantity
-        legs = info.trade.contract.comboLegs
-        old, new = self.old_contract.conId, self.new_contract.conId
-        if (
-            not participant.requires_trade
-            or quantity != info.signed_total_quantity
-            or not legs
-            or len(legs) != 2
-            or {(l.conId, l.ratio, l.action) for l in legs}
-            != {(old, 1, "SELL"), (new, 1, "BUY")}
-        ):
-            raise ValueError("Invalid roll direction, size or combo legs")
-        aggregate = old_leg = new_leg = 0.0
-        for record in info.fills:
-            shares = finite_number(record.execution.shares, "roll execution quantity")
-            if shares <= 0:
-                raise ValueError("Invalid roll execution quantity")
-            movement = fill_direction(record) * shares
-            if record.contract.secType == "BAG":
-                aggregate += movement
-            elif record.contract.conId == old:
-                old_leg += movement
-                movement = -movement
-            elif record.contract.conId == new:
-                new_leg += movement
-            else:
-                raise ValueError("Unknown roll endpoint")
-            if movement * quantity <= 0:
-                raise ValueError("Invalid roll execution direction")
-        if max(abs(aggregate), abs(old_leg), abs(new_leg)) > abs(quantity):
-            raise ValueError("Excess roll executions")
-        if not old_leg and not new_leg:
-            old_leg, new_leg = -aggregate, aggregate
-        return old_leg, new_leg
 
     def encode(self) -> dict[str, Any]:
         """Serialize the complete roll checkpoint and nested recovery records."""
@@ -644,7 +659,7 @@ class RollStore:
         )
 
     def active_signal(self) -> tuple[RollState, ...]:
-        """Return incomplete signal execution rolls that own broker projections."""
+        """Return unfinished signal rolls with physical endpoint movements."""
 
         return tuple(
             state

@@ -164,8 +164,9 @@ class SyncCoordinator:
             return False
         if self.controller.sync_interrupted() is not None:
             return False
+        changed = before != book.mutation_number
         self.controller.verify_broker_account(position_snapshot.positions)
-        if before != book.mutation_number:
+        if changed:
             self.needs_snapshot = True
             return False
         if position_snapshot.status is BrokerPositionStatus.SNAPSHOT_DISAGREEMENT:

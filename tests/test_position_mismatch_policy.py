@@ -18,7 +18,7 @@ from haymaker.book import (
     RollState,
     ContractTarget,
 )
-from haymaker.components import StandardOrderRole
+from haymaker.components import FutureRollExecutor, StandardOrderRole
 from haymaker.controller import Controller
 from haymaker.controller.controller import SyncOutcome
 from haymaker.controller.sync_coordinator import SyncCoordinator
@@ -211,7 +211,9 @@ async def test_active_work_defers_decision_until_it_settles(
             "new_contract": destination,
         }
     working = ibi.Trade(
-        contract=ibi.Bag() if role == "ROLL" else held,
+        contract=(
+            FutureRollExecutor.make_combo(held, destination) if role == "ROLL" else held
+        ),
         order=ibi.MarketOrder("BUY", 2, orderId=77, permId=177),
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=2),
     )
@@ -311,6 +313,7 @@ async def test_new_broker_contract_fails_without_partial_repair(
             position_id="position",
         )
     )
+    controller.book.publish_identity(account="DU123")
     before = deepcopy(state_saver.read({}))
     replacement = ibi.Stock("NEW", "SMART", "USD", conId=2)
     positions = (ibi.Position("DU123", replacement, 10, 100),)
@@ -371,6 +374,7 @@ async def test_correct_refuses_partial_or_ambiguous_reduction(
     monkeypatch.setattr(
         controller.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
     )
+    controller.verify_broker_account(tuple(positions))
     before = controller.book.mutation_number
     assert await controller.sync() is SyncOutcome.FAILED
     assert controller.book.mutation_number == before

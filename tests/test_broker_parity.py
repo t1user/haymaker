@@ -860,7 +860,9 @@ async def test_cancelled_bag_requires_balanced_leg_ratios(
         ]
     )
     current.orderStatus.status = "Cancelled"
-    info = runtime.book.save_order(order_info(current, signal_key=None))
+    info = runtime.book.save_order(
+        order_info(current, signal_key=None, role="LIQUIDATION")
+    )
     session = deepcopy(current)
     session.orderStatus.filled = 1
     cache = [fill(trade(), quantity=2)]
@@ -931,6 +933,7 @@ async def test_missing_stop_survives_retries_and_restore(
         return []
 
     runtime.ib.reqExecutionsAsync.side_effect = refresh
+    controller.verify_broker_account(tuple(runtime.ib.positions()))
     before = runtime.book.mutation_number
     assert await controller.sync() is SyncOutcome.FAILED
     assert runtime.book.mutation_number == before + 1

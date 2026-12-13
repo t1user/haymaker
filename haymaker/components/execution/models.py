@@ -258,7 +258,9 @@ class SerialTargetExecutionModel(ExecutionModel):
         state = self.book.targets.for_contract(contract)
         if state is None or state.execution_model_name != self.name:
             return
-        delta = state.target_quantity - self.book.positions.filled_quantity(contract)
+        key = self.book.targets.contract_spec_key(contract)
+        held = self.book.positions.for_contract_spec(key)
+        delta = state.target_quantity - held.get(contract, 0)
         if not delta:
             self._notify_target_reached(
                 PositionTarget(

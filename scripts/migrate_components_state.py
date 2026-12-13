@@ -20,7 +20,8 @@ import ib_insync as ibi
 from bson import json_util  # type: ignore
 from pymongo import MongoClient  # type: ignore
 
-from haymaker.book.positions import SignalExecutionState
+from haymaker.book.positions import SignalExecutionState, Position, encode_positions
+from haymaker.enums import ExecutionMode
 from haymaker.book import (
     Book,
     FillRecord,
@@ -189,6 +190,7 @@ def convert_order(
         "submitted_at": _submitted_at(trade),
         "execution_model_name": f"legacy:{signal_key}",
         "signal_key": signal_key,
+        "contract_spec_key": None,
         "position_id": params.get("position_id"),
         "params": tree(params),
         "fills": fills,
@@ -242,14 +244,38 @@ def convert_latest_strategy_snapshot(
             document.get("timestamp"),
             name=f"strategy {signal_key!r}",
         )
+        _validate_snapshot_fills(
+            signal_key,
+            orders,
+            snapshot_time=_legacy_timestamp(
+                document.get("timestamp"), name="whole-system snapshot"
+            ),
+        )
+        if quantity and (not isinstance(contract, ibi.Contract) or not contract.conId):
+            raise ValueError(
+                f"Held signal {signal_key!r} lacks a concrete Contract or position"
+            )
         converted.append(
             {
                 "state_key": f"signal_execution:{signal_key}",
                 "state_type": "signal_execution",
                 "signal_key": signal_key,
                 "execution_model_name": f"legacy:{signal_key}",
-                "contract": tree(contract),
-                "filled_quantity": quantity,
+                "positions": (
+                    encode_positions(
+                        {
+                            contract.conId: Position(
+                                contract=contract, filled_quantity=quantity
+                            )
+                        }
+                    )
+                    if quantity
+                    else []
+                ),
+                "pending_contract": (
+                    tree(contract) if not quantity and contract else None
+                ),
+                "fill_recovery_cutoff": None,
                 "target_quantity": quantity,
                 "target_created_at": snapshot_time,
                 "target_contract": tree(contract),
@@ -269,13 +295,6 @@ def convert_latest_strategy_snapshot(
                     for order in orders
                 ),
                 "updated_at": snapshot_time,
-                "applied_fill_keys": _position_fill_checkpoint(
-                    signal_key,
-                    orders,
-                    snapshot_time=_legacy_timestamp(
-                        document.get("timestamp"), name="whole-system snapshot"
-                    ),
-                ),
                 "revision": migration["migration_key"],
                 **migration,
             }
@@ -283,14 +302,13 @@ def convert_latest_strategy_snapshot(
     return converted
 
 
-def _position_fill_checkpoint(
+def _validate_snapshot_fills(
     signal_key: str,
     orders: Sequence[Mapping[str, Any]],
     *,
     snapshot_time: datetime | None = None,
-) -> list[str]:
-    """Treat converted state as the operator-selected accounting baseline."""
-    keys: set[str] = set()
+) -> None:
+    """Verify the stopped snapshot covers the converted execution evidence."""
     for order in orders:
         if order.get("signal_key") != signal_key:
             continue
@@ -301,7 +319,6 @@ def _position_fill_checkpoint(
             # accounting keys survive. Late recovery must not count them twice.
             if any(not isinstance(key, str) or not key for key in accounted):
                 raise ValueError(f"Signal {signal_key!r} has invalid legacy fill keys")
-            keys.update(accounted)
         for fill in order.get("fills", ()):
             record = FillRecord.decode(fill)
             if snapshot_time is not None and record.time > snapshot_time:
@@ -316,8 +333,6 @@ def _position_fill_checkpoint(
                     f"Signal {signal_key!r} has an unaccounted legacy fill "
                     f"{record.deduplication_key!r}; reconcile before migration"
                 )
-            keys.add(record.deduplication_key)
-    return sorted(keys)
 
 
 def convert_blotter(
@@ -447,7 +462,7 @@ def _require_unique(documents: Sequence[Mapping[str, Any]], field: str) -> None:
 
 
 class _ValidationSaver(AbstractBaseSaver):
-    """Keep Book restoration and projection repairs entirely in memory."""
+    """Keep Book restoration and identity publication entirely in memory."""
 
     def __init__(self, documents: Sequence[Mapping[str, Any]], identity: str) -> None:
         self.documents = {
@@ -519,27 +534,8 @@ def _validate_restoration(
                 f"Book restoration changes legacy signal {expected.signal_key!r}"
             )
     _validate_legacy_protection(book)
-    # Newly derived records describe the latest source evidence, rather than
-    # inventing a conversion-time trading event. This also makes retries stable.
-    evidence_times = [
-        decode_tree(row["updated_at"]) for row in states if row.get("updated_at")
-    ]
-    evidence_times.extend(info.submitted_at for info in book.orders.query())
-    evidence_times.extend(
-        record.time for info in book.orders.query() for record in info.fills
-    )
-    latest_evidence = max(evidence_times) if evidence_times else None
-    originals = {row["state_key"]: row for row in states}
-    restored_states = []
-    for row in state_saver.read():
-        original = originals.get(row["state_key"])
-        if original is None or row != original:
-            if latest_evidence is None:
-                raise ValueError("Rebuilt state lacks an honest evidence timestamp")
-            row["updated_at"] = latest_evidence
-            if original is not None:
-                row = {**original, **row}
-        restored_states.append(row)
+    book.publish_identity(mode=ExecutionMode.SIGNAL, account=next(iter(accounts), None))
+    restored_states = list(state_saver.read())
     return {
         "validated": True,
         "accounts": sorted(accounts),
@@ -687,7 +683,7 @@ def validation_report(
             "state": len(states),
             "blotter": len(blotter),
             "active_orders": sum(bool(order.get("active")) for order in orders),
-            "active_positions": sum(bool(state.get("quantity")) for state in states),
+            "active_positions": sum(bool(state.get("positions")) for state in states),
         },
         "totals": {
             "commission": commissions,

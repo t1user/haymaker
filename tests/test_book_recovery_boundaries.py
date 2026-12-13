@@ -248,7 +248,7 @@ async def test_failed_evidence_write_stops_dependent_projections(
 
 @pytest.mark.parametrize(
     "stop",
-    ["before", "prepare", "order", "signal_execution", "contract_position", "clear"],
+    ["before", "prepare", "order", "signal_execution", "clear"],
 )
 def test_fill_commit_boundaries(book, order_saver, state_saver, monkeypatch, stop):
     opening = trade()
@@ -293,7 +293,6 @@ def test_fill_commit_boundaries(book, order_saver, state_saver, monkeypatch, sto
         "prepare",
         "order",
         "signal_execution",
-        "contract_position",
         "clear",
     ]
     assert events == steps[: steps.index(stop) + 1]
@@ -426,9 +425,9 @@ async def test_two_fills_have_distinct_snapshots_and_ordered_confirmations(
         assert not book.order_write_confirmed(1)
         assert len(order_saver.read({})[0]["fills"]) == 1
         assert (
-            state_saver.read({"state_key": "signal_execution:alpha"})[0][
-                "filled_quantity"
-            ]
+            state_saver.read({"state_key": "signal_execution:alpha"})[0]["positions"][
+                0
+            ]["filled_quantity"]
             == 1
         )
         closing = asyncio.create_task(book.close())

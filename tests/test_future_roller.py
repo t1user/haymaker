@@ -587,7 +587,7 @@ def test_contract_roll_waits_for_active_target_adjustment(book):
     assert book.orders.by_id(controller.trades[-1].order.orderId).role == "ROLL"
 
 
-def test_contract_execution_transfer_recovery_after_only_first_target_was_written(
+def test_contract_execution_transfer_recovery_after_owner_write(
     book, monkeypatch, order_saver, state_saver
 ):
     """A crash between absolute writes cannot add to the destination twice."""
@@ -607,7 +607,7 @@ def test_contract_execution_transfer_recovery_after_only_first_target_was_writte
     original = state_saver.replace_book
 
     def interrupted(document, expected):
-        if document["state_key"] == "contract_execution:2":
+        if document["state_key"] == "roll:ng-series":
             raise RuntimeError("simulated process interruption")
         original(document, expected)
 
@@ -640,13 +640,13 @@ def test_partial_signal_roll_fill_projects_both_concrete_positions(book, monkeyp
     apply_fill(book, roll_trade, 1, "partial-roll")
 
     def no_query_reconstruction(*args):
-        """An in-flight roll must already have updated the shared contract positions."""
+        """Read confirmed movements directly from the unfinished roll."""
         raise AssertionError("position query reconstructed roll fills")
 
-    monkeypatch.setattr(book.positions, "_roll_contribution", no_query_reconstruction)
+    monkeypatch.setattr(book.orders, "query", no_query_reconstruction)
     assert book.positions.filled_quantity(old) == 1
     assert book.positions.filled_quantity(active) == 1
-    assert book.positions._for_signal("alpha").contract is old
+    assert book.positions._for_signal("alpha").contract == old
     assert book.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
 
 
@@ -864,7 +864,7 @@ def test_signal_roll_blocks_if_normalized_fill_evidence_is_missing(book):
     state = book.rolls.for_series("ng-series")
     assert state.stage is FutureRollStage.BLOCKED
     assert state.failure_reason == "Signal roll lacks complete normalized Fill evidence"
-    assert book.positions._for_signal("alpha").contract is old
+    assert book.positions._for_signal("alpha").contract == old
 
 
 def test_signal_roll_blocks_if_critical_stop_is_missing(book):
@@ -1197,7 +1197,7 @@ def test_replacement_fill_before_roll_advancement(
 
 
 def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_saver):
-    """The existing contract projection still uses the two pre-roll openings."""
+    """Restore both expiries from one owner without a resident BAG or OPEN."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_contract_position(book, old)
     persist_contract_position(book, active, quantity=3)
@@ -1208,9 +1208,13 @@ def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_sa
     combo = controller.trades[-1]
     combo.filledEvent.clear()
     apply_fill(book, combo, 2, "contract-bag")
-    del order_saver.store["orders"][combo.order.orderId]
+    order_saver.store["orders"].clear()
     fresh = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        contract_registry=book.contract_registry,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
     )
     assert fresh.positions.by_contract() == book.positions.by_contract() == {active: 5}
     controller.book = fresh
@@ -1222,3 +1226,64 @@ def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_sa
     assert fresh.targets.for_contract(active).target_quantity == 5
     assert fresh.positions.by_contract() == {active: 5}
     assert len(controller.trades) == 1
+
+
+@pytest.mark.parametrize("short", [-2, -3])
+async def test_signed_roll_movements_with_unrelated_holder(
+    book, order_saver, state_saver, short
+):
+    from runtime_helpers import read_positions
+    from helpers import wait_for_condition
+
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    book.publish_identity(mode=ExecutionMode.SIGNAL)
+    persist_bracket_position(book, old, signal_key="alpha", quantity=3)
+    persist_bracket_position(book, old, signal_key="beta", quantity=short)
+    persist_bracket_position(book, active, signal_key="other", quantity=4)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.set_policies({"alpha": True, "beta": True, "other": False})
+
+    def check(remaining, moved):
+        expected = {active: 4 + moved}
+        if remaining:
+            expected[old] = remaining
+        assert book.positions.by_contract() == expected
+        assert read_positions(state_saver) == {c.conId: q for c, q in expected.items()}
+        restored = Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            save_async=False,
+            restore=True,
+        )
+        assert restored.positions.by_contract() == expected
+
+    controller.ib.reqMktData = lambda *args: SimpleNamespace(marketPrice=lambda: 1.25)
+    controller.ib.cancelMktData = lambda combo: None
+    check(3 + short, 0)
+    roller.roll()
+    if short == -2:
+        for index, (remaining, moved) in enumerate(
+            ((0, 1), (-1, 2), (-2, 3), (-1, 2), (0, 1))
+        ):
+            assert await wait_for_condition(
+                lambda: any(
+                    isinstance(t.contract, ibi.Bag) and not t.isDone()
+                    for t in controller.trades
+                )
+            )
+            combo = next(
+                t
+                for t in controller.trades
+                if isinstance(t.contract, ibi.Bag) and not t.isDone()
+            )
+            apply_fill(book, combo, 1, f"leg-{index}")
+            check(remaining, moved)
+    else:
+        check(0, 0)
+        assert not any(isinstance(t.contract, ibi.Bag) for t in controller.trades)
+    assert await wait_for_condition(
+        lambda: book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    )
+    check(0, 3 + short)

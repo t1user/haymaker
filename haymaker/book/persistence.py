@@ -26,8 +26,8 @@ _MAX_BYTES = 16 * 1024 * 1024 - 1024  # Leave room for Mongo's generated _id.
 _STATE_IDS = {
     "execution_safety": "scope",
     "signal_execution": "signal_key",
-    "contract_execution": "conId",
-    "contract_position": "conId",
+    "contract_execution": "contract_spec_key",
+    "book": "scope",
     "portfolio": "portfolio_key",
     "roll": "series_key",
 }
@@ -51,8 +51,8 @@ def _destination(collection: str, document: Mapping[str, Any]) -> Destination:
         raise ValueError(f"Unknown Book state_type: {kind!r}")
     identity = document.get(_STATE_IDS[kind])
     key = document.get("state_key")
-    if kind == "execution_safety" and identity != "current":
-        raise ValueError("Invalid execution safety scope")
+    if kind in {"execution_safety", "book"} and identity != "current":
+        raise ValueError("Invalid Book state scope")
     if not identity or key != f"{kind}:{identity}":
         raise ValueError("Invalid Book state_key")
     return collection, key

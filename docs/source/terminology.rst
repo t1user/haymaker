@@ -15,7 +15,7 @@ here, in the interfaces and in the terminology test.
      - ``SignalPosition``
      - ``SignalTarget``
    * - Concrete contract
-     - ``ContractPosition``
+     - ``Position``
      - ``ContractTarget``
 
 A **signal**, identified by ``signal_key``, is a stable named stream. A
@@ -53,8 +53,11 @@ membership and ACTIVE/NEXT selection determine resolution.
 
 A qualified **contract** is identified by ``conId``. A futures **series** groups
 related expiries and retains ``series_key`` for selection and rolling.
-``ContractPosition`` always belongs to one concrete ``conId``, including stocks.
-A specification-wide query returns separate positions for its member contracts.
+``Position`` always belongs to one concrete ``conId``, including stocks.
+Contract execution groups these holdings and their concrete targets under the
+registered declaration's ``contract_spec_key``. Signal execution holds at most one
+Contract per signal. The aggregate for a concrete Contract sums signed holdings
+and accounts for confirmed movements during unfinished signal rolls.
 
 Target intent
 -------------

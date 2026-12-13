@@ -163,6 +163,7 @@ class Controller(Atom):
     def __post_init__(self) -> None:
         Atom.__init__(self)
         self.book.on_persistence_failure(self.disable_trading)
+        self._broker_account = self.book.account
         if reason := self.book.safety.review_reason:
             self.disable_trading(reason)
         self.future_roller = FutureRoller(self)
@@ -325,6 +326,7 @@ class Controller(Atom):
             )
         if accounts:
             self._broker_account = accounts.pop()
+            self.book.publish_identity(account=self._broker_account)
 
     @property
     def broker_ready(self) -> bool:
@@ -652,6 +654,7 @@ class Controller(Atom):
             and order.account != self._broker_account
         ):
             raise ValueError("Order account differs from the reconciled account")
+        self.book.order_owner(metadata)
         self.book.check_writable()
         reference = uuid4().hex
         order.orderRef = reference

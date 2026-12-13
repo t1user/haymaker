@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any, Literal, Concatenate, ParamSpec, TypeVar
 import ib_insync as ibi
 
 from ..misc import valid_trade_fill
-from ..validators import finite_number
+from ..validators import (
+    aware_datetime,
+    finite_number,
+    qualified_contract,
+    non_empty_string,
+)
+from ..contract_registry import ContractRegistry
 from ..enums import ExecutionMode
 from ..saver import AbstractBaseSaver, MongoSaver
 from .manual import ExecutionSafety, ManualClose
@@ -31,8 +37,8 @@ from .positions import (
     ProtectionStore,
     ProtectionState,
 )
-from .targets import ContractTarget, TargetStore
-from .rolls import RollState, RollStore, FutureRollStage
+from .targets import ContractTarget, TargetStore, ContractExecutionState
+from .rolls import RollState, RollStore, FutureRollStage, roll_endpoints, roll_movements
 from .portfolio import PortfolioStateStore
 from .persistence import (
     DEFAULT_ORDER_COLLECTION_NAME,
@@ -78,7 +84,8 @@ class Book:
         blotter: Optional reporting service, never an accounting dependency.
         save_async: Queue normal writes on one critical writer; defaults to True.
         max_rejected_orders: Per-model process rejection threshold; defaults to 3.
-        restore: Load and repair saved accounting before returning; defaults to False.
+        restore: Replay pending writes and load saved accounting before returning.
+        contract_registry: Qualified registry for contract execution ownership.
 
     Attributes:
         orders: Order queries and execution attribution.
@@ -100,6 +107,7 @@ class Book:
         save_async: bool = True,
         max_rejected_orders: int = 3,
         restore: bool = False,
+        contract_registry: ContractRegistry | None = None,
     ) -> None:
         """Assemble owners and finish any requested recovery before enabling queues."""
         order_saver = order_saver or MongoSaver(
@@ -111,10 +119,15 @@ class Book:
         self._writer = PersistenceWriter(order_saver, state_saver)
         self.safety = ExecutionSafety(state_saver, self._writer)
         self.orders = OrderStore(order_saver, self._writer)
-        self.positions = PositionStore(state_saver, self._writer)
+        self._state_saver = state_saver
+        self.contract_registry = contract_registry
+        self.execution_mode: ExecutionMode | None = None
+        self.account: str | None = None
+        self._reset_at: datetime | None = None
+        self.rolls = RollStore(state_saver, self._writer)
+        self.positions = PositionStore(state_saver, self._writer, self.rolls)
         self.targets = TargetStore(state_saver, self._writer, self.positions)
         self.protection = ProtectionStore(self.positions)
-        self.rolls = RollStore(state_saver, self._writer)
         self.portfolios = PortfolioStateStore(state_saver, self._writer)
         self.blotter = blotter
         self.max_rejected_orders = max_rejected_orders
@@ -122,8 +135,6 @@ class Book:
         if restore:
             self._writer.recover()
             self._restore_documents(order_saver.read({}), state_saver.read({}))
-            self._recover_position_fills()
-            self._repair_contract_positions()
         if save_async:
             self._writer.enable_async()
 
@@ -179,7 +190,7 @@ class Book:
         loaders: dict[str, Callable[[Mapping[str, Any]], None]] = {
             "execution_safety": self.safety._restore,
             "signal_execution": self.positions._restore_signal,
-            "contract_position": self.positions._restore_contract_position,
+            "book": self._restore_metadata,
             "contract_execution": self.targets._restore,
             "roll": self.rolls._restore,
             "portfolio": self.portfolios._restore,
@@ -195,26 +206,214 @@ class Book:
         """Persist reset tombstones without deleting order or execution evidence."""
         with self._writer.operation(reset=True):
             cleared_at = utc_now()
-            contracts = tuple(self.positions.by_contract())
+            # An accepted order may have no signal state yet at reset.
+            if self.orders.query():
+                self._reset_at = cleared_at
+                self._save_metadata()
             self.positions._clear(cleared_at)
-            self.targets._clear(contracts, cleared_at)
+            self.targets._clear(cleared_at)
             self.rolls._clear(cleared_at)
             self.portfolios._clear(cleared_at)
-            self._repair_contract_positions()
+
+    def _restore_metadata(self, data: Mapping[str, Any]) -> None:
+        if data["schema_version"] != 1:
+            raise ValueError("Unsupported Book schema")
+        self._reset_at = data["reset_at"]
+        if self._reset_at is not None:
+            aware_datetime(self._reset_at, "reset_at")
+        self.execution_mode = (
+            ExecutionMode(data["execution_mode"])
+            if data["execution_mode"] is not None
+            else None
+        )
+        self.account = (
+            non_empty_string(data["account"], "account")
+            if data["account"] is not None
+            else None
+        )
 
     @_operation
-    def _repair_contract_positions(self) -> None:
-        """Verify shared contract positions after loading/reset, never during a query."""
-        for contract_position in self.positions._rebuild(
-            self.orders.query(), self.rolls.all(), self.targets.cutoffs
+    def publish_identity(
+        self, *, mode: ExecutionMode | None = None, account: str | None = None
+    ) -> None:
+        """Publish the registered execution mode and verified account once known.
+
+        Raises:
+            ValueError: If either identity conflicts with the saved Book.
+        """
+        if mode is not None and (
+            not isinstance(mode, ExecutionMode)
+            or self.execution_mode not in (None, mode)
         ):
-            self.positions._put_contract_position(contract_position)
+            raise ValueError("Book execution mode conflict")
+        if account is not None and self.account not in (
+            None,
+            non_empty_string(account, "account"),
+        ):
+            raise ValueError("Book account conflict")
+        mode, account = mode or self.execution_mode, account or self.account
+        if (mode, account) == (self.execution_mode, self.account):
+            return
+        self.execution_mode, self.account = mode, account
+        self._save_metadata()
+
+    def _save_metadata(self) -> None:
+        self._writer.save(
+            self._state_saver,
+            {
+                "state_type": "book",
+                "state_key": "book:current",
+                "scope": "current",
+                "schema_version": 1,
+                "execution_mode": (
+                    self.execution_mode.value if self.execution_mode else None
+                ),
+                "account": self.account,
+                "reset_at": self._reset_at,
+            },
+        )
+
+    def _member_key(self, contract: ibi.Contract) -> str:
+        registry = self.contract_registry
+        con_id = qualified_contract(contract).conId
+        if registry is None:
+            raise ValueError("Contract execution requires a qualified ContractRegistry")
+        key = registry.contract_spec_key(contract)
+        if not any(
+            member.conId == con_id for member in registry.contracts_for(contract)
+        ):
+            raise ValueError(f"Unqualified member conId={con_id}")
+        return key
+
+    def _owner(self, contract: ibi.Contract) -> ContractExecutionState:
+        key = self._member_key(contract)
+        registry = self.contract_registry
+        assert registry is not None
+        con_id = contract.conId
+        for other in self.positions._contracts.values():
+            if other.contract_spec_key != key and (
+                con_id in other.positions or con_id in other.targets
+            ):
+                raise ValueError(f"Conflicting contract owner for conId={con_id}")
+        return self.positions._contracts.get(key) or ContractExecutionState(
+            contract_spec_key=key, contract_spec=registry.contract_spec_for(contract)
+        )
+
+    def order_owner(self, info: OrderInfo) -> ContractExecutionState | None:
+        """Resolve contract execution attribution before broker submission."""
+        if info.signal_key and info.contract_spec_key is not None:
+            raise ValueError("Conflicting order attribution")
+        if info.role == "UNKNOWN":
+            return None
+        if info.signal_key and not isinstance(info.trade.contract, ibi.Bag):
+            return None
+        if info.role == "LIQUIDATION":
+            return next(
+                (
+                    owner
+                    for owner in self.positions._contracts.values()
+                    if info.trade.contract.conId in owner.positions
+                    and owner.positions[info.trade.contract.conId].filled_quantity
+                    == -info.signed_total_quantity
+                ),
+                None,
+            )
+        if not isinstance(info.trade.contract, ibi.Bag):
+            return self._owner(info.trade.contract)
+        old, new = roll_endpoints(info)
+        owner = self._owner(old)
+        if self._owner(new).contract_spec_key != owner.contract_spec_key:
+            raise ValueError("Roll endpoints require one contract owner")
+        return None if info.signal_key else owner
+
+    @_operation
+    def validate_ownership(self) -> None:
+        """Verify restored holdings and pending work after qualification."""
+        registry = self.contract_registry
+        if registry is None:
+            raise ValueError("Missing ContractRegistry")
+        reserved = {
+            c.conId
+            for roll in self.rolls.all(active_only=True)
+            for c in (roll.old_contract, roll.new_contract)
+        }
+        for signal in self.positions._signal_states().values():
+            if signal.contract and (signal.position_id or signal.filled_quantity):
+                self._member_key(signal.contract)
+            if signal.target_quantity and signal.target_contract:
+                self._member_key(signal.target_contract)
+        for info in self.orders.query():
+            if info.trade.isDone() and not (
+                info.discrepancy
+                or info.review_reason
+                or (info.report_ready_at is None and info.required_quantity)
+            ):
+                continue
+            if info.signal_key:
+                if isinstance(info.trade.contract, ibi.Bag):
+                    self.order_owner(info)
+                else:
+                    self._member_key(info.trade.contract)
+                continue
+            if info.role in {"UNKNOWN", "LIQUIDATION"}:
+                continue
+            owner = self.order_owner(info)
+            if (
+                owner is None
+                or owner.contract_spec_key != info.contract_spec_key
+                or info.contract_spec_key not in self.positions._contracts
+            ):
+                raise ValueError("Missing or conflicting restored order owner")
+            if isinstance(info.trade.contract, ibi.Bag):
+                reserved.update(
+                    info.params[name].conId for name in ("old_contract", "new_contract")
+                )
+            else:
+                reserved.add(info.trade.contract.conId)
+        changes = []
+        for state in self.positions._contracts.values():
+            targets = dict(state.targets)
+            for con_id, target in state.targets.items():
+                if (
+                    not target.target_quantity
+                    and con_id not in state.positions
+                    and con_id not in reserved
+                ):
+                    try:
+                        members = registry.contracts_for(state.contract_spec)
+                    except KeyError:
+                        members = ()
+                    if not any(member.conId == con_id for member in members):
+                        del targets[con_id]
+            for contract in [p.contract for p in state.positions.values()] + [
+                t.contract for t in targets.values()
+            ]:
+                if self._member_key(contract) != state.contract_spec_key:
+                    raise ValueError("Restored contract membership changed")
+            if targets != state.targets:
+                changes.append(replace(state, targets=targets))
+        for roll in self.rolls.all(active_only=True):
+            for endpoint in (roll.old_contract, roll.new_contract):
+                if registry.series_key(endpoint) != roll.series_key:
+                    raise ValueError("Restored roll membership changed")
+        for state in changes:
+            self.targets._save(state)
 
     @_operation
     def save_order(self, info: OrderInfo) -> OrderInfo:
-        """Save order evidence before replacing its physical position contribution."""
+        """Register attribution and checkpoint any dependent protection or roll."""
         registering = self.orders.by_id(info.orderId) is None
+        owner = self.order_owner(info) if registering else None
+        if owner is not None:
+            if info.contract_spec_key not in (None, owner.contract_spec_key):
+                raise ValueError("Order owner changed")
+            info.contract_spec_key = owner.contract_spec_key
         self.orders._put(info)
+        if (
+            owner is not None
+            and owner.contract_spec_key not in self.positions._contracts
+        ):
+            self.targets._save(owner)
         if registering and info.role == "STOP_LOSS" and info.signal_key:
             state = self.positions._for_signal(info.signal_key)
             if (
@@ -230,12 +429,6 @@ class Book:
                         state, protection=replace(state.protection, stop_installed=True)
                     )
                 )
-        changes: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {
-            ("order", info.orderId): self.positions._order_contribution(
-                info, self.targets.cutoffs
-            )
-        }
-        self.positions._replace_contributions(changes)
         if info.role in {"ROLL", "STOP_LOSS", "TAKE_PROFIT"}:
             for roll in self.rolls.all(active_only=True):
                 updated = roll._with_order(info)
@@ -354,7 +547,7 @@ class Book:
     def correct_signal_position(
         self, signal_key: str, filled_quantity: float, corrected_at: datetime
     ) -> SignalPosition:
-        """Align filled and desired exposure, preserving blocks and checkpoints."""
+        """Align filled and desired exposure, preserving the direction block."""
         state = self.positions._for_signal(signal_key)
         if state is None:
             raise KeyError(signal_key)
@@ -362,65 +555,27 @@ class Book:
             state.corrected(filled_quantity, corrected_at)
         ).position
 
+    @_operation
     def _update_signal_state(self, state: SignalExecutionState) -> SignalExecutionState:
-        """Record authoritative signal state and update its shared net contribution."""
-        state = self.positions._checkpoint(
-            state, self.orders.received_fill_keys(state.signal_key)
-        )
-        return self._save_position(state)
+        current = self.positions._for_signal(state.signal_key)
+        if current and current.fill_recovery_cutoff and not state.fill_recovery_cutoff:
+            state = replace(state, fill_recovery_cutoff=current.fill_recovery_cutoff)
+        return self.positions._put_signal(state)
 
     @_operation
-    def _save_position(self, state: SignalExecutionState) -> SignalExecutionState:
-        """Commit a checkpoint before updating the aggregate position derived from it."""
-        self.positions._put_signal(state)
-        self.positions._replace_contributions(
-            {
-                ("signal", state.signal_key): self.positions._position_contribution(
-                    state, self.rolls.all(active_only=True)
-                )
-            }
-        )
-        return state
-
     def update_target(self, state: ContractTarget) -> ContractTarget:
-        """Accept a latest target, retaining any established accounting reset cutoff."""
-        return self.targets._put(state)
+        """Accept a concrete setpoint under its registered contract specification."""
+        return self.targets._put(self._owner(state.contract), state)
 
     @_operation
     def update_roll(self, state: RollState) -> RollState:
-        """Persist a roll checkpoint and replace all affected contributions together."""
-        previous = self.rolls.for_series(state.series_key)
+        """Persist a roll and any final contract target transfers together."""
         if state.stage is FutureRollStage.COMPLETE:
             if state.mode is ExecutionMode.CONTRACT:
                 for target in state.target_transfers:
                     self.update_target(target)
             state = state._released()
         self.rolls._put(state)
-        changes: dict[tuple[str, str | int], dict[ibi.Contract, float]] = {
-            ("roll", state.series_key): (
-                self.positions._roll_contribution(state)
-                if state.mode is ExecutionMode.SIGNAL
-                and state.stage is not FutureRollStage.COMPLETE
-                else {}
-            )
-        }
-        signals = {
-            p.signal_key
-            for roll in (previous, state)
-            if roll is not None
-            for p in roll.participants
-            if p.signal_key is not None
-        }
-        for signal in sorted(signals):
-            position = self.positions._for_signal(signal)
-            changes[("signal", signal)] = (
-                self.positions._position_contribution(
-                    position, self.rolls.all(active_only=True)
-                )
-                if position is not None
-                else {}
-            )
-        self.positions._replace_contributions(changes)
         return state
 
     def effective_quantity(self, signal_key: str) -> float:
@@ -614,7 +769,7 @@ class Book:
         """Conditionally apply one unseen Fill and persist evidence first.
 
         Returns:
-            ``True`` when the fill was new and projections changed, otherwise
+            ``True`` when the fill was new, otherwise
             ``False`` for a replayed execution.
         """
 
@@ -633,9 +788,8 @@ class Book:
         record = info._normalized_fill(trade, fill, previous)
         if not isinstance(trade.contract, ibi.Bag):
             fill_direction(record)
-        if previous is None:
-            if info.discrepancy:
-                self._verify_terminal_replay(info, [record])
+        if previous is None and key not in info.legacy_accounted_exec_ids:
+            self._verify_new_executions(info, [record])
             self._check_manual_fills(info, trade, [record])
         if record is previous and info._unchanged_trade(trade):
             return False
@@ -644,29 +798,56 @@ class Book:
             info.fills = tuple(
                 record if item is previous else item for item in info.fills
             )
-        received = (
-            self.orders.received_fill_keys(info.signal_key)
-            if info.signal_key and self.positions._for_signal(info.signal_key) is None
-            else frozenset()
-        )
+        before = self._bag_movement(info)
         new = info.add_fill(record)
-        # A replay can still carry a new status, fee, log or broker identity.
-        # Evidence must precede the signal checkpoint and net contract position.
         self.save_order(info)
-        # A signal first seen after an explicit clear starts beyond previously
-        # accounted evidence. Startup repairs intentionally omit this baseline.
-        state = self.positions._after_fill(info, record, initial_checkpoint=received)
-        if state is not None:
-            self._save_position(state)
-        if new:
-            self._after_manual_fill(info, record)
-        return new or state is not None
+        if new and key not in info.legacy_accounted_exec_ids:
+            self._apply_executions(info, [record], before)
+        return new
+
+    @staticmethod
+    def _bag_movement(info: OrderInfo) -> tuple[float, float]:
+        if info.contract_spec_key and isinstance(info.trade.contract, ibi.Bag):
+            return roll_movements(info)
+        return 0.0, 0.0
+
+    def _apply_executions(
+        self,
+        info: OrderInfo,
+        records: Sequence[FillRecord],
+        before: tuple[float, float],
+    ) -> None:
+        """Account new order-local evidence in the same absolute write."""
+        if not records:
+            return
+        if isinstance(info.trade.contract, ibi.Bag):
+            if info.contract_spec_key:
+                old, new = roll_movements(info)
+                self.targets._move(
+                    info.contract_spec_key,
+                    {
+                        info.params["old_contract"]: old - before[0],
+                        info.params["new_contract"]: new - before[1],
+                    },
+                )
+            return
+        if info.signal_key:
+            for record in sorted(records, key=lambda item: item.time):
+                self.positions._put_signal(self.positions._after_fill(info, record))
+        elif info.contract_spec_key:
+            delta = sum(
+                fill_direction(record) * record.execution.shares for record in records
+            )
+            self.targets._move(info.contract_spec_key, {info.trade.contract: delta})
+        elif info.role not in {"UNKNOWN", "LIQUIDATION"}:
+            raise ValueError("Missing contract execution owner")
+        self._after_manual_fill(info, records[-1])
 
     @_operation
     def recover_terminal_executions(
         self, info: OrderInfo, broker_fills: Sequence[ibi.Fill] = ()
     ) -> bool:
-        """Recover terminal evidence in one order write ahead of its projections.
+        """Recover terminal evidence with the affected owner.
 
         Args:
             info: The known terminal order, still bound to its current snapshot.
@@ -694,24 +875,24 @@ class Book:
 
         if tuple(records.values()) == info.fills:
             return False
-        additions = [records[key] for key in new_keys]
+        before = self._bag_movement(info)
+        additions = [
+            records[key]
+            for key in new_keys
+            if key not in info.legacy_accounted_exec_ids
+        ]
         if additions:
             info.execution_trade([record.to_fill() for record in additions])
-            self._verify_terminal_replay(info, additions)
+            self._verify_new_executions(info, additions)
             self._check_manual_fills(info, info.trade, additions)
         for record in additions:
             info.add_fill(record)
         info.fills = tuple(records.values())
         self.save_order(info)
-        for record in sorted(additions, key=lambda record: record.time):
-            updated = self.positions._after_fill(info, record)
-            if updated is not None:
-                self._save_position(updated)
-        if additions:
-            self._after_manual_fill(info, additions[-1])
+        self._apply_executions(info, additions, before)
         return True
 
-    def _verify_terminal_replay(
+    def _verify_new_executions(
         self, info: OrderInfo, additions: Sequence[FillRecord]
     ) -> None:
         """Reject historical fills when the position may already reflect them."""
@@ -729,23 +910,28 @@ class Book:
             raise ValueError(
                 f"Reconcile the correction before recovering order {info.orderId}"
             )
-        cutoffs = self.targets.cutoffs
+        boundaries = [self._reset_at]
+        if state is not None:
+            if (
+                state.filled_quantity
+                and not isinstance(info.trade.contract, ibi.Bag)
+                and state.contract != info.trade.contract
+            ):
+                raise ValueError("Execution conflicts with held signal Contract")
+            boundaries.append(state.fill_recovery_cutoff)
+            if info.position_id != state.position_id:
+                boundaries.append(state.updated_at)
+        elif info.contract_spec_key:
+            owner = self.positions._contracts.get(info.contract_spec_key)
+            if owner is None:
+                raise ValueError("Missing contract execution owner")
+            boundaries.append(owner.fill_recovery_cutoff)
+
         for evidence in additions:
             executed_at = evidence.execution.time or evidence.time
-            cutoff = cutoffs.get(evidence.contract.conId)
-            if (cutoff is not None and executed_at <= cutoff) or (
-                state is not None
-                and (
-                    (
-                        state.fill_recovery_cutoff is not None
-                        and executed_at <= state.fill_recovery_cutoff
-                    )
-                    or (
-                        info.position_id != state.position_id
-                        and state.position.updated_at is not None
-                        and executed_at <= state.position.updated_at
-                    )
-                )
+            if any(
+                boundary is not None and executed_at <= boundary
+                for boundary in boundaries
             ):
                 raise ValueError(
                     f"Execution {evidence.deduplication_key} for order {info.orderId} "
@@ -753,23 +939,6 @@ class Book:
                 )
             if not isinstance(info.trade.contract, ibi.Bag):
                 fill_direction(evidence)
-
-    def _recover_position_fills(self) -> None:
-        """Finish missing signal projections without replaying checkpointed fills."""
-        evidence = sorted(
-            (
-                (record.time, info.orderId, index, info, record)
-                for info in self.orders.query()
-                if info.signal_key is not None
-                and not isinstance(info.trade.contract, ibi.Bag)
-                for index, record in enumerate(info.fills)
-            ),
-            key=lambda item: item[:3],
-        )
-        for _, _, _, info, record in evidence:
-            state = self.positions._after_fill(info, record)
-            if state is not None:
-                self.positions._put_signal(state)
 
     @_operation
     def update_commission(

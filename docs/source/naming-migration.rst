@@ -20,5 +20,5 @@ Follow the settled-source, dry-run and fresh-target workflow in
 :ref:`state-conversion`. The standalone converter reads ``dev`` strategy
 snapshots, orders and blotter records. It preserves broker identifiers, fill
 and commission evidence, signal position identity and saved protection inputs.
-It reconstructs contract positions through Book restoration and verifies the
+It checks signed holdings through Book restoration and verifies the
 complete target readback. It refuses component Book records as source input.

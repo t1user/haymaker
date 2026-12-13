@@ -12,7 +12,7 @@ from haymaker.base import Atom
 from haymaker.enums import ExecutionMode
 from haymaker.book import (
     Book,
-    ContractPosition,
+    Position,
     ContractTarget,
     ProtectionState,
     SignalPosition,
@@ -67,7 +67,7 @@ def test_public_records_separate_filled_desired_and_protection(book, state_saver
 
     document = state_saver.read({"state_key": "signal_execution:alpha"})[0]
     assert "schema_version" not in document
-    assert document["filled_quantity"] == 1
+    assert document["positions"][0]["filled_quantity"] == 1
     assert document["target_quantity"] == -3
     assert document["protection_inputs"] == {"atr": 10}
     assert document["target_protection_inputs"] == {"atr": 20}
@@ -92,7 +92,7 @@ def test_contract_positions_keep_expiries_and_stocks_separate(book):
     assert book.positions.by_contract() == {contract(1): 2, contract(2): -1, stock: 4}
     for instrument, quantity in book.positions.by_contract().items():
         record = book.positions.for_contract(instrument)
-        assert isinstance(record, ContractPosition)
+        assert isinstance(record, Position)
         assert record.filled_quantity == quantity
         assert not hasattr(record, "target_quantity")
     assert book.positions.for_contract(contract(99)) is None

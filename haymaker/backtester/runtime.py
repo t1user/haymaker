@@ -167,6 +167,7 @@ class SimulationRuntime:
             futures_roll_margin_bdays=futures_roll_margin_bdays,
         )
         book = Book(
+            contract_registry=registry,
             order_saver=InMemorySaver("orderId"),
             state_saver=InMemorySaver("state_key"),
             save_async=False,

@@ -337,13 +337,15 @@ class ContractFutureRollExecutor(FutureRollExecutor):
     def holdings(self) -> tuple[RollHolding, ...]:
         """Return each non-flat concrete Future with its current target owner."""
         result = []
-        for contract, filled_quantity in self.book.positions.by_contract().items():
-            state = self.book.targets.for_contract(contract)
-            if (
-                isinstance(contract, ibi.Future)
-                and state is not None
-                and filled_quantity
-            ):
+        for state in self.book.targets.all():
+            contract = state.contract
+            if not isinstance(contract, ibi.Future):
+                continue
+            key = self.book.targets.contract_spec_key(contract)
+            filled_quantity = self.book.positions.for_contract_spec(key).get(
+                contract, 0
+            )
+            if filled_quantity:
                 result.append(
                     RollHolding(
                         contract=contract,

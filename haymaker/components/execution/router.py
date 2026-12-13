@@ -164,6 +164,9 @@ class ExecutionRouter(Atom):
             state = self.book.targets.for_contract(orders[0].trade.contract)
             if state is None:
                 return f"active TARGET_ADJUSTMENT for conId={con_id} has no recoverable ContractTarget"
+            key = self.book.targets.contract_spec_key(state.contract)
+            if any(info.contract_spec_key != key for info in orders):
+                return f"Active adjustment and target disagree on contract_spec for conId={con_id}"
             try:
                 selected = self._model_for_rules(self._target_from_state(state))
             except Exception as exc:

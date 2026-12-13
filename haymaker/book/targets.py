@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Collection
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any
 
 import ib_insync as ibi
@@ -16,13 +17,15 @@ from ..validators import (
     non_empty_string,
     qualified_contract,
 )
-from types import MappingProxyType
 from ..saver import AbstractBaseSaver
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .positions import PositionStore, SignalTarget
-
+from ..contract_registry import ContractRegistry
+from .positions import (
+    Position,
+    PositionStore,
+    SignalTarget,
+    encode_positions,
+    decode_positions,
+)
 from .persistence import utc_now, PersistenceWriter
 
 
@@ -62,8 +65,6 @@ class ContractTarget:
     def encode(self) -> dict[str, Any]:
         """Serialize accepted target fields for the shared recovery document."""
         return {
-            "state_key": f"contract_execution:{self.contract.conId}",
-            "state_type": "contract_execution",
             "execution_model_name": self.execution_model_name,
             "conId": self.contract.conId,
             "contract": tree(self.contract),
@@ -75,8 +76,6 @@ class ContractTarget:
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> ContractTarget:
         """Restore a concrete target; old keyed schemas require conversion."""
-        if data.get("state_key") != f"contract_execution:{data['conId']}":
-            raise ValueError("Old keyed target schema requires standalone conversion")
         target = cls(
             execution_model_name=str(data["execution_model_name"]),
             contract=decode_tree(data["contract"]),
@@ -92,34 +91,60 @@ class ContractTarget:
 
 @dataclass(frozen=True, kw_only=True)
 class ContractExecutionState:
-    """Keep a target, its reset cutoff and tombstone in one atomic document."""
+    """Hold the declaration's expiries and independently superseded targets."""
 
-    target: ContractTarget
-    fill_evidence_start_at: datetime | None = None
-    cleared: bool = False
+    contract_spec_key: str
+    contract_spec: ibi.Contract
+    positions: Mapping[int, Position] = field(default_factory=dict)
+    targets: Mapping[int, ContractTarget] = field(default_factory=dict)
+    fill_recovery_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
-        if self.fill_evidence_start_at is not None:
-            aware_datetime(self.fill_evidence_start_at, "fill_evidence_start_at")
+        if ContractRegistry.hash_contract(self.contract_spec) != self.contract_spec_key:
+            raise ValueError("Contract declaration does not match contract_spec_key")
+        if self.fill_recovery_cutoff is not None:
+            aware_datetime(self.fill_recovery_cutoff, "fill_recovery_cutoff")
+        for name in ("positions", "targets"):
+            items = getattr(self, name)
+            if any(key != item.contract.conId for key, item in items.items()):
+                raise ValueError("Inconsistent Contract membership")
+            object.__setattr__(self, name, MappingProxyType(dict(items)))
 
     def encode(self) -> dict[str, Any]:
         return {
-            **self.target.encode(),
-            "fill_evidence_start_at": self.fill_evidence_start_at,
-            "cleared": self.cleared,
+            "state_key": f"contract_execution:{self.contract_spec_key}",
+            "state_type": "contract_execution",
+            "contract_spec_key": self.contract_spec_key,
+            "contract_spec": tree(self.contract_spec),
+            "positions": encode_positions(self.positions),
+            "targets": [target.encode() for _, target in sorted(self.targets.items())],
+            "fill_recovery_cutoff": self.fill_recovery_cutoff,
         }
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> ContractExecutionState:
+        targets = {}
+        for row in data["targets"]:
+            target = ContractTarget.decode(row)
+            if target.contract.conId in targets:
+                raise ValueError("Duplicate contract target")
+            targets[target.contract.conId] = target
+        # Generic Contract.create specializes by secType, which changes the
+        # declaration string used as the registry key.
+        spec = decode_tree(data["contract_spec"])
+        if "Contract" in data["contract_spec"]:
+            spec = ibi.Contract(**vars(spec))
         return cls(
-            target=ContractTarget.decode(data),
-            fill_evidence_start_at=decode_tree(data.get("fill_evidence_start_at")),
-            cleared=bool(data.get("cleared", False)),
+            contract_spec_key=data["contract_spec_key"],
+            contract_spec=spec,
+            positions=decode_positions(data["positions"]),
+            targets=targets,
+            fill_recovery_cutoff=decode_tree(data["fill_recovery_cutoff"]),
         )
 
 
 class TargetStore:
-    """Query accepted targets; signal records share the position-state owner."""
+    """Read the latest signal and concrete targets from their execution owners."""
 
     def __init__(
         self,
@@ -130,18 +155,7 @@ class TargetStore:
         self._saver = saver
         self._writer = writer
         self._positions = positions
-        self._items: dict[int, ContractExecutionState] = {}
-
-    @property
-    def cutoffs(self) -> Mapping[int, datetime]:
-        """Expose read-only reset boundaries used by position accounting."""
-        return MappingProxyType(
-            {
-                key: state.fill_evidence_start_at
-                for key, state in self._items.items()
-                if state.fill_evidence_start_at is not None
-            }
-        )
+        self._items = positions._contracts
 
     def for_signal(self, signal_key: str) -> SignalTarget | None:
         """Return the accepted signal target, if one exists."""
@@ -150,63 +164,82 @@ class TargetStore:
 
     def for_contract(self, contract: ibi.Contract) -> ContractTarget | None:
         """Return the latest setpoint for one qualified concrete Contract."""
-        state = self._items.get(qualified_contract(contract).conId)
-        return state.target if state is not None and not state.cleared else None
+        con_id = qualified_contract(contract).conId
+        return next(
+            (
+                state.targets[con_id]
+                for state in self._items.values()
+                if con_id in state.targets
+            ),
+            None,
+        )
 
-    def _put(self, target: ContractTarget) -> ContractTarget:
-        current = self.for_contract(target.contract)
+    def contract_spec_key(self, contract: ibi.Contract) -> str:
+        """Return the declaration owning a concrete target, raising KeyError if absent."""
+        con_id = qualified_contract(contract).conId
+        for key, state in self._items.items():
+            if con_id in state.targets:
+                return key
+        raise KeyError(f"No target owner for conId={con_id}")
+
+    def _save(self, state: ContractExecutionState) -> None:
+        self._writer.save(self._saver, state.encode())
+        self._items[state.contract_spec_key] = state
+
+    def _put(
+        self, state: ContractExecutionState, target: ContractTarget
+    ) -> ContractTarget:
+        current = state.targets.get(target.contract.conId)
         if current is not None and (
             target == current or target.target_created_at < current.target_created_at
         ):
             return current
-        state = ContractExecutionState(
-            target=target,
-            fill_evidence_start_at=self.cutoffs.get(target.contract.conId),
+        self._save(
+            replace(state, targets={**state.targets, target.contract.conId: target})
         )
-        self._writer.save(self._saver, state.encode())
-        self._items[target.contract.conId] = state
         return target
+
+    def _move(self, key: str, deltas: Mapping[ibi.Contract, float]) -> None:
+        state = self._items[key]
+        positions = dict(state.positions)
+        for contract, delta in deltas.items():
+            previous = positions.get(contract.conId)
+            quantity = (previous.filled_quantity if previous else 0) + delta
+            if quantity:
+                positions[contract.conId] = Position(
+                    contract=contract, filled_quantity=quantity
+                )
+            else:
+                positions.pop(contract.conId, None)
+        if positions != state.positions:
+            self._save(replace(state, positions=positions))
 
     def _restore(self, document: Mapping[str, Any]) -> None:
         state = ContractExecutionState.decode(document)
-        self._items[state.target.contract.conId] = state
+        if state.contract_spec_key in self._items or any(
+            (state.positions.keys() | state.targets.keys())
+            & (other.positions.keys() | other.targets.keys())
+            for other in self._items.values()
+        ):
+            raise ValueError("Overlapping contract execution owners")
+        self._items[state.contract_spec_key] = state
 
-    def _clear(self, contracts: Collection[ibi.Contract], cleared_at: datetime) -> None:
-        targets = {target.contract.conId: target for target in self.all()}
-        for contract in contracts:
-            targets.setdefault(
-                contract.conId,
-                ContractTarget(
-                    execution_model_name="reset",
-                    contract=contract,
-                    target_quantity=0,
-                    target_created_at=cleared_at,
-                ),
+    def _clear(self, cleared_at: datetime) -> None:
+        for state in self._items.values():
+            self._save(
+                replace(
+                    state, positions={}, targets={}, fill_recovery_cutoff=cleared_at
+                )
             )
-        for target in targets.values():
-            state = ContractExecutionState(
-                target=replace(
-                    target,
-                    target_quantity=0,
-                    target_created_at=cleared_at,
-                    updated_at=cleared_at,
-                ),
-                fill_evidence_start_at=cleared_at,
-                cleared=True,
-            )
-            self._writer.save(self._saver, state.encode())
-            self._items[target.contract.conId] = state
 
     def all(
         self, execution_model_name: str | None = None
     ) -> tuple[ContractTarget, ...]:
-        """Return accepted contract targets, optionally restricted by owner."""
+        """Return accepted concrete targets, optionally restricted by model."""
         return tuple(
-            state.target
+            target
             for state in self._items.values()
-            if not state.cleared
-            and (
-                execution_model_name is None
-                or state.target.execution_model_name == execution_model_name
-            )
+            for target in state.targets.values()
+            if execution_model_name is None
+            or target.execution_model_name == execution_model_name
         )

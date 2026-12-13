@@ -1,4 +1,4 @@
-from runtime_helpers import replace_signal_state
+from runtime_helpers import replace_signal_state, read_positions
 
 """Independent real-Controller roll scenarios, driven only at the IB boundary."""
 
@@ -185,25 +185,37 @@ def rolling(atom_runtime_factory, monkeypatch):
 
 @pytest.mark.parametrize("newer_target", [False, True])
 async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
-    rolling, newer_target
+    rolling, newer_target, state_saver
 ):
     """Physical combo legs and concrete targets agree after resumed completion."""
     runtime, broker, controller, (old, active, next_) = rolling
     model = SerialTargetExecutionModel(name="serial")
+    book = runtime.book
+    book.publish_identity(mode=controller.execution_mode)
+    key = runtime.contract_registry.contract_spec_key(old)
     for contract, quantity in ((old, 2), (active, 1)):
         model.onData(PositionTarget(contract=contract, target_quantity=quantity))
         await broker.fill(broker.submitted[-1])
+    assert book.positions.quantity_for_contract_spec(key) == 3
+    assert book.positions.for_contract_spec(key) == {old: 2, active: 1}
+    assert read_positions(state_saver) == {old.conId: 2, active.conId: 1}
+    [doc] = state_saver.read({"state_type": "contract_execution"})
+    assert doc["contract_spec_key"] == key
+    for field in ("positions", "targets"):
+        assert [row["conId"] for row in doc[field]] == [old.conId, active.conId]
     notifications = []
     controller.future_roller.completedEvent += notifications.append
     controller.future_roller.roll()
     combo = broker.submitted[-1]
     assert isinstance(combo.contract, ibi.Bag)
+    assert book.orders.by_id(combo.order.orderId).contract_spec_key == key
     if newer_target:
         model.onData(PositionTarget(contract=active, target_quantity=5))
         assert broker.submitted[-1] is combo
     await broker.fill(combo, 1)
     assert runtime.book.positions.filled_quantity(old) == broker.quantities[old] == 1
     assert notifications == []
+    assert read_positions(state_saver) == {old.conId: 1, active.conId: 2}
     # Exercise recovery without the Trade's filledEvent callback.
     await broker.fill(combo, 1, notify_filled=False)
     controller.future_roller.recover()
@@ -213,6 +225,8 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert runtime.book.targets.for_contract(active).target_quantity == (
         5 if newer_target else 3
     )
+    assert book.positions.for_contract_spec(key) == {active: 3}
+    assert read_positions(state_saver) == {active.conId: 3}
     if newer_target:
         adjustment = broker.submitted[-1]
         assert adjustment.contract == active

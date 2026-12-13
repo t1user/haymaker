@@ -95,8 +95,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   `positions_for_contract_spec` queries filled holdings via registry membership;
   it does not reconstruct desired per-signal allocations from broker net fills.
 - Use `book.positions.filled_quantity(contract)` and `book.positions.by_contract()` in
-  either execution mode. They read maintained filled positions; do not add mode-specific
-  quantity stores or query-time execution replay to components.
+  either execution mode. They include confirmed movements during signal rolls.
+  For contract execution, `for_contract_spec(key)` and `quantity_for_contract_spec(key)`
+  on `book.positions` give the breakdown and signed total under one declaration.
+  Route, supersede and converge targets per concrete Contract. Keep working
+  orders separate from holdings.
 - Optional `PortfolioStateMixin` exposes explicit `load_state/save_state` under
   `portfolio_key`, defaulting to Book. Persist normalized recovery mappings,
   not raw Signals. Custom backends are allowed but own their lifecycle and

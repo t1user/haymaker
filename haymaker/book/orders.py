@@ -249,6 +249,8 @@ class OrderInfo:
         role: Standard or custom order role.
         submitted_at: Time the controller accepted the submission.
         execution_model_name: Stable configured model identity.
+        contract_spec_key: Registered declaration for contract execution.
+        legacy_accounted_exec_ids: Converted executions included in the opening balance.
         signal_key: Optional signal execution input identity.
         position_id: Optional independently managed position identity.
         params: Diagnostic inputs captured at submission.
@@ -264,6 +266,8 @@ class OrderInfo:
     role: str
     submitted_at: datetime
     execution_model_name: str
+    contract_spec_key: str | None = None
+    legacy_accounted_exec_ids: frozenset[str] = frozenset()
     signal_key: str | None = None
     position_id: str | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
@@ -572,6 +576,8 @@ class OrderInfo:
             "discrepancy": self.discrepancy,
             "submitted_at": self.submitted_at,
             "execution_model_name": self.execution_model_name,
+            "contract_spec_key": self.contract_spec_key,
+            "legacy_accounted_exec_ids": sorted(self.legacy_accounted_exec_ids),
             "signal_key": self.signal_key,
             "position_id": self.position_id,
             "params": params,
@@ -616,6 +622,10 @@ class OrderInfo:
             discrepancy=data["discrepancy"],
             submitted_at=decode_tree(data["submitted_at"]),
             execution_model_name=str(data["execution_model_name"]),
+            contract_spec_key=data["contract_spec_key"],
+            legacy_accounted_exec_ids=frozenset(
+                data.get("legacy_accounted_exec_ids", ())
+            ),
             signal_key=data.get("signal_key"),
             position_id=data.get("position_id"),
             params=params,
@@ -660,11 +670,10 @@ class OrderStore:
         self._items: dict[int, OrderInfo] = {}
         self._by_perm_id: dict[int, OrderInfo] = {}
         self._bound: dict[int, OrderInfo] = {}
-        self._received_keys: defaultdict[str, set[str]] = defaultdict(set)
         self._rejections: defaultdict[str, int] = defaultdict(int)
 
     def _put(self, info: OrderInfo) -> None:
-        """Persist order evidence before the coordinator updates projections."""
+        """Persist order evidence before the coordinator updates holdings."""
         if not info.orderId:
             raise ValueError("Cannot persist an order with orderId 0")
         previous = self.match_trade(info.trade)
@@ -697,21 +706,9 @@ class OrderStore:
         self._bound[id(info.trade)] = info
         if info.permId:
             self._by_perm_id[info.permId] = info
-        self._index_fills(info)
-
-    def _index_fills(self, info: OrderInfo) -> None:
-        """Maintain signal checkpoints without scanning historical orders on update."""
-        if info.signal_key is not None and not isinstance(info.trade.contract, ibi.Bag):
-            self._received_keys[info.signal_key].update(
-                record.deduplication_key for record in info.fills
-            )
-
-    def received_fill_keys(self, signal_key: str) -> frozenset[str]:
-        """Return evidence already received for one signal."""
-        return frozenset(self._received_keys.get(signal_key, ()))
 
     def _restore(self, order_documents: Sequence[Mapping[str, Any]]) -> None:
-        """Reject ambiguous records before rebuilding positions."""
+        """Reject ambiguous records before restoring execution state."""
         for document in order_documents:
             info = OrderInfo.decode(document)
             if not info.orderId:
@@ -738,6 +735,11 @@ class OrderStore:
         info = local or permanent
         if info is not None:
             info._validate_identity(order)
+            if (
+                info.contract_spec_key
+                and trade.contract.conId != info.trade.contract.conId
+            ):
+                raise OrderIdentityError("Order Contract changed")
             if permanent is not None and permanent is not info:
                 raise OrderIdentityError(
                     "Broker orderId and permId identify different orders"

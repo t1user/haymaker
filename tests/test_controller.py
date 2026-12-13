@@ -2935,7 +2935,10 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
 ):
     runtime, controller, trader = controller_runtime
     runtime.book = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=True
+        contract_registry=runtime.book.contract_registry,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=True,
     )
     started, release = Event(), Event()
     save = order_saver.save
@@ -3065,3 +3068,25 @@ async def test_orphan_cache_vs_live_execution(
     runtime.book = restored
     restarted = Controller(trader=trader, position_mismatch_policy="correct")
     assert await restarted.sync() is SyncOutcome.FAILED
+
+
+def test_emergency_residual_does_not_guess_signal(controller_runtime, monkeypatch):
+    runtime, controller, trader = controller_runtime
+    runtime.book._update_signal_state(
+        signal_execution_state(
+            signal_key="alpha",
+            execution_model_name="brackets",
+            contract=contract(),
+            filled_quantity=1,
+            position_id="position",
+        )
+    )
+    monkeypatch.setattr(
+        runtime.ib, "positions", lambda: [ibi.Position("account", contract(), 3, 100)]
+    )
+    monkeypatch.setattr(runtime.ib, "reqGlobalCancel", Mock())
+    controller.execute_emergency_reset()
+    [liquidation] = trader.trades
+    assert liquidation.order.totalQuantity == 3
+    info = runtime.book.orders.by_id(liquidation.order.orderId)
+    assert info.signal_key is info.position_id is info.contract_spec_key is None

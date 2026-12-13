@@ -55,7 +55,16 @@ class Reset:
 
         submissions_accepted = True
         logical_contracts: set[int] = set()
+        # During a roll the logical Contract may already have moved. Liquidate
+        # both physical endpoints from the fresh residual snapshot below.
+        rolling = {
+            endpoint.conId
+            for roll in self.controller.book.rolls.active_signal()
+            for endpoint in (roll.old_contract, roll.new_contract)
+        }
         for signal_key, state in self.controller.book.positions.by_signal().items():
+            if state.contract is not None and state.contract.conId in rolling:
+                continue
             if state.filled_quantity and state.contract is not None:
                 logical_trade = self.controller.trade(
                     state.contract,
@@ -85,6 +94,7 @@ class Reset:
         residual_trades: list[ibi.Trade] = []
         for position in positions:
             if position.position and position.contract.conId not in logical_contracts:
+                target = self.controller.book.targets.for_contract(position.contract)
                 residual_trade = self.controller.trade(
                     position.contract,
                     _liquidation_order(
@@ -94,10 +104,9 @@ class Reset:
                     ),
                     role=StandardOrderRole.LIQUIDATION,
                     execution_model_name=(
-                        self.controller.book.orders.owner_for_contract(
-                            position.contract
-                        )
-                        or "reset_liquidation"
+                        target.execution_model_name
+                        if target is not None
+                        else "reset_liquidation"
                     ),
                 )
                 if residual_trade is not None:
@@ -228,19 +237,20 @@ class EmergencyReset:
             states = self.controller.book.positions.signal_positions_for_contract(
                 position.contract
             )
-            state = states[0] if len(states) == 1 else None
+            state = None
+            if (
+                len(states) == 1
+                and states[0].filled_quantity == position.position
+                and self.controller.book.rolls.for_signal(states[0].signal_key) is None
+            ):
+                state = states[0]
+            target = self.controller.book.targets.for_contract(position.contract)
+            model = target.execution_model_name if target else "nuke_liquidation"
             self.controller._submit_registered_trade(
                 position.contract,
                 _liquidation_order(position.position),
                 role=StandardOrderRole.LIQUIDATION,
-                execution_model_name=(
-                    state.execution_model_name
-                    if state is not None
-                    else self.controller.book.orders.owner_for_contract(
-                        position.contract
-                    )
-                    or "nuke_liquidation"
-                ),
+                execution_model_name=state.execution_model_name if state else model,
                 signal_key=state.signal_key if state is not None else None,
                 position_id=state.position_id if state is not None else None,
             )

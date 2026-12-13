@@ -486,7 +486,10 @@ def test_models_collection_copy_preserves_source_and_restores_existing_protectio
         state_saver.save(document)
         if document["state_type"] == "signal_execution":
             assert document["source_collection"] == "models"
+            assert "positions" in document and "applied_fill_keys" not in document
         else:
+            assert document["state_key"] == "book:current"
+            assert document["execution_mode"] == "SIGNAL"
             assert document["source_collection"] == "state"
     book = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
