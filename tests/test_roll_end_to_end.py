@@ -310,6 +310,9 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
     await settle_events()
     state = runtime.book.positions._for_signal("alpha")
     assert state.contract == active
+    assert state.protection.entry_contract == old
+    assert state.protection.entry_price == 100
+    assert state.protection.price_adjustment == combo.orderStatus.avgFillPrice
     assert state.position_id == position_id
     assert state.target_contract == (next_ if reverse_during_roll else old)
     assert state.protection_inputs == {"atr": 5}

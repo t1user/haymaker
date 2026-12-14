@@ -185,6 +185,12 @@ The single-field partial index on ``terminated`` uses
 unfinished order. A partial unique index on ``orderRef`` covers generated
 nonempty references. Imported references may repeat.
 
+A signal execution document keeps the original ``entry_contract``,
+``entry_quantity`` and weighted ``entry_price``. The signed ``price_adjustment``
+is zero for a verified entry and accumulates each roll spread in the same
+write that changes the held Contract. A null adjustment means the price
+basis is unknown. A surviving stop can remain valid in that case.
+
 After pending replay Book reads current state and requests only
 ``{"terminated": false}`` from the order saver. Reconnect and periodic sync
 use memory. The archive stays in ``orders`` for offline inspection. A rejected

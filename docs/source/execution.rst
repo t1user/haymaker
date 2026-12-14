@@ -755,7 +755,9 @@ The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages
 and offsets stay unchanged. A normal roll preserves the working trail level
-when IB supplies it.
+when IB supplies it. Book keeps the original entry price and a cumulative
+signed adjustment. To recover entry-relative terms, calculate the original
+leg first, then translate its absolute prices by that adjustment.
 
 Before submitting work, bracket rolling waits for OPEN/CLOSE orders of all
 unprocessed signals, then refreshes their quantities and net allocation from
@@ -1366,6 +1368,10 @@ Legacy conversion preserves the latest authoritative quantity and applicable
 direction block. A held signal retains its position identity, Contract and
 bracket inputs. A flat signal starts with a zero target and no pending entry.
 Its next entry gets a new identity and uses the new target's inputs.
+The converter saves a price basis only when the original stop memo matches
+a unique complete OPEN for the same signal, position and Contract. A memo
+copied through a legacy roll cannot establish the intervening spreads.
+Missing evidence leaves the basis unknown and preserves valid surviving exits.
 Converted models use ``legacy:<signal_key>`` names. The adapted strategy must use those names and the same signal keys.
 Settled targets equal held quantities. Converted orders retain historical fill evidence
 and legacy accounting keys. Book takes the reconciled quantity directly from

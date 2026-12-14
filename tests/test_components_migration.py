@@ -1108,3 +1108,50 @@ async def test_settled_flat_conversion_starts_new_short_with_fresh_inputs(
     await broker.fill(entry, price=100)
     assert book.positions.blocked_direction("alpha") is None
     assert broker.submitted[1].order.auxPrice == 124
+
+
+@pytest.mark.parametrize(
+    "evidence", ["verified", "rolled", "different_open", "wrong_price", "wrong_owner"]
+)
+def test_conversion_requires_attributed_entry_and_matching_memo(evidence):
+    client = migration_client()
+    source = client["legacy"]
+    snapshot = source["strategies"].documents[0]["alpha"]
+    memo = dict(
+        strategy="alpha",
+        position_id="position",
+        action="BUY",
+        amount=1,
+        price=100,
+        contract=legacy_trade().contract,
+        vol_field_name="atr",
+        vol_field_value=5,
+    )
+    if evidence == "rolled":
+        memo["contract"] = ibi.Future("ES", conId=99, exchange="CME")
+    if evidence == "different_open":
+        source["orders"].documents[0]["params"]["position_id"] = "earlier"
+    if evidence == "wrong_price":
+        memo["price"] = 101
+    if evidence == "wrong_owner":
+        memo["position_id"] = "earlier"
+    snapshot["params"] = tree({"stop-loss": memo})
+    apply_fake(client)
+    state = next(
+        row
+        for row in client["fresh"]["state"].documents
+        if row.get("signal_key") == "alpha"
+    )
+    assert state["stop_installed"] and state["protection_inputs"] == {"atr": 5}
+    if evidence == "verified":
+        assert state["entry_price"] == 100
+        assert state["entry_quantity"] == 1
+        assert decode_tree(state["entry_contract"]) == legacy_trade().contract
+        assert state["price_adjustment"] == 0
+    else:
+        assert (
+            state["entry_price"]
+            is state["entry_contract"]
+            is state["price_adjustment"]
+            is None
+        )

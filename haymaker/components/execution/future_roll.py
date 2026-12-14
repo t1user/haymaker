@@ -853,27 +853,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.reference_price is None or not participant._balanced():
             self._block(state, "Signal roll lacks complete normalized Fill evidence")
             return
-        position = self.book.positions.for_signal(participant.signal_key)
-        if (
-            position is None
-            or position.position_id != participant.position_id
-            or position.filled_quantity != participant.filled_quantity
-        ):
-            self._block(state, "Signal position changed while roll was in flight")
-            return
-        if position.contract is None:
-            self._block(state, "Signal position has no held Contract")
-            return
-        if position.contract.conId == state.old_contract.conId:
-            self.book.update_position(
-                replace(
-                    position,
-                    contract=state.new_contract,
-                    updated_at=datetime.now(timezone.utc),
-                )
-            )
-        elif position.contract.conId != state.new_contract.conId:
-            self._block(state, "Signal position moved to an unexpected Contract")
+        try:
+            self.book.transfer_signal_position(state)
+        except ValueError as exc:
+            self._block(state, str(exc))
             return
         protections = tuple(
             info

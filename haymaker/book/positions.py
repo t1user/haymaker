@@ -174,6 +174,7 @@ class ProtectionState:
         entry_contract: Concrete Contract of the complete entry.
         entry_quantity: Signed entry size, zero until verified.
         entry_price: Quantity-weighted entry execution price.
+        price_adjustment: Cumulative signed roll spreads, or None if unknown.
         stop_installed: Whether initial stop registration has occurred.
     """
 
@@ -183,6 +184,7 @@ class ProtectionState:
     entry_contract: ibi.Contract | None = None
     entry_quantity: float = 0
     entry_price: float | None = None
+    price_adjustment: float | None = None
     stop_installed: bool = False
 
     def _with_entry(self, info: OrderInfo, position: SignalPosition) -> ProtectionState:
@@ -211,6 +213,7 @@ class ProtectionState:
             entry_contract=position.contract,
             entry_quantity=quantity,
             entry_price=finite_number(status.avgFillPrice, "entry_price"),
+            price_adjustment=0.0,
         )
 
     def __post_init__(self) -> None:
@@ -222,7 +225,13 @@ class ProtectionState:
                 raise ValueError("Entry protection requires a position identity")
             qualified_contract(self.entry_contract, "entry_contract")
             finite_number(self.entry_price, "entry_price")
-        elif self.entry_price is not None or self.entry_contract is not None:
+            if self.price_adjustment is not None:
+                finite_number(self.price_adjustment, "price_adjustment")
+        elif (
+            self.entry_price is not None
+            or self.entry_contract is not None
+            or self.price_adjustment is not None
+        ):
             raise ValueError("Incomplete protection entry")
         non_empty_string(self.signal_key, "signal_key")
         object.__setattr__(
@@ -435,6 +444,7 @@ class SignalExecutionState:
             ),
             "entry_quantity": self.protection.entry_quantity,
             "entry_price": self.protection.entry_price,
+            "price_adjustment": self.protection.price_adjustment,
             "stop_installed": self.protection.stop_installed,
             "updated_at": self.updated_at,
             "fill_recovery_cutoff": self.fill_recovery_cutoff,
@@ -480,6 +490,7 @@ class SignalExecutionState:
                 entry_contract=decode_tree(data["entry_contract"]),
                 entry_quantity=data["entry_quantity"],
                 entry_price=data["entry_price"],
+                price_adjustment=data["price_adjustment"],
                 stop_installed=data["stop_installed"],
             ),
             blocked_direction=data.get("blocked_direction"),

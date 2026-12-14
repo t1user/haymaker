@@ -1116,3 +1116,55 @@ def test_contract_execution_rejects_duplicate_and_overlapping_holdings(
             restore=True,
             save_async=False,
         )
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_roll_price_basis_survives_transfer_retry_and_second_roll(
+    book, order_saver, state_saver, physical
+):
+    entry = trade(quantity=1)
+    book.save_order(order_info(entry))
+    book.apply_fill(entry, fill(entry))
+    assert book.protection.for_signal("alpha").price_adjustment == 0
+    for old, new, spread, expected in [(1, 2, 1.25, 1.25), (2, 3, -2, -0.75)]:
+        roll = RollState(
+            series_key="es",
+            mode=ExecutionMode.SIGNAL,
+            executor_name="signal-roll",
+            old_contract=contract(old),
+            new_contract=contract(new),
+            participants=(
+                RollParticipant(
+                    signal_key="alpha",
+                    execution_model_name="brackets",
+                    position_id="position-1",
+                    filled_quantity=1,
+                    requires_trade=physical,
+                    old_movement=-int(physical),
+                    new_movement=int(physical),
+                ),
+            ),
+            stage=FutureRollStage.ROLL_FILLED,
+            reference_price=spread,
+        )
+        book.update_roll(roll)
+        book.transfer_signal_position(roll)
+        book = Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            save_async=False,
+            restore=True,
+        )
+        recovered = book.rolls.for_series("es")
+        book.transfer_signal_position(recovered)
+        protection = book.protection.for_signal("alpha")
+        assert protection.entry_price == 5000 and protection.entry_contract == contract(
+            1
+        )
+        assert protection.price_adjustment == expected
+        assert book.positions.for_signal("alpha").contract == contract(new)
+        book.update_roll(replace(recovered, stage=FutureRollStage.COMPLETE))
+    close = trade(order_id=2, side="SELL", quantity=1, con_id=3)
+    book.save_order(order_info(close, role="CLOSE"))
+    book.apply_fill(close, fill(close, exec_id="closing"))
+    assert book.protection.for_signal("alpha").price_adjustment is None

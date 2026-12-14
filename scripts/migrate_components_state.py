@@ -233,6 +233,7 @@ def convert_latest_strategy_snapshot(
     *,
     source_database: str,
     installed_stops: set[tuple[str, str]] | None = None,
+    entries: Mapping[str, tuple[ibi.Contract, float, float] | None] | None = None,
     source_collection: str = "strategies",
 ) -> list[dict[str, Any]]:
     """Convert useful latest strategy state and skip historical snapshots."""
@@ -273,6 +274,7 @@ def convert_latest_strategy_snapshot(
             raise ValueError(
                 f"Held signal {signal_key!r} lacks a concrete Contract or position"
             )
+        entry = (entries or {}).get(signal_key) if quantity else None
         converted.append(
             {
                 "state_key": f"signal_execution:{signal_key}",
@@ -300,9 +302,10 @@ def convert_latest_strategy_snapshot(
                 "position_id": position_id,
                 "blocked_direction": blocked_direction,
                 "protection_inputs": tree(protection_inputs),
-                "entry_contract": None,
-                "entry_quantity": 0,
-                "entry_price": None,
+                "entry_contract": tree(entry[0]) if entry else None,
+                "entry_quantity": entry[1] if entry else 0,
+                "entry_price": entry[2] if entry else None,
+                "price_adjustment": 0.0 if entry else None,
                 "stop_installed": bool(quantity)
                 and (signal_key, position_id) in (installed_stops or set()),
                 "updated_at": snapshot_time,
@@ -550,6 +553,7 @@ def _scan_source(
             source_database=plan.source,
             source_collection=collection,
             installed_stops=plan.stops,
+            entries=plan.entries,
         )
     return digest.hexdigest(), counts
 
@@ -611,6 +615,7 @@ class _Plan:
         self.account: str | None = None
         self.states: list[dict[str, Any]] = []
         self.stops: set[tuple[str, str]] = set()
+        self.entries: dict[str, tuple[ibi.Contract, float, float] | None] = {}
         db.executescript("""
         CREATE TABLE records (kind TEXT, identity TEXT, provenance TEXT UNIQUE,
             unfinished INTEGER, body BLOB, seen INTEGER DEFAULT 0, PRIMARY KEY(kind,identity));
@@ -711,6 +716,46 @@ class _Plan:
             raise ValueError(
                 f"Unproven accounted quantity or incomplete evidence on orderId={info.orderId}; review before conversion"
             )
+
+        if (
+            info.signal_key
+            and info.position_id
+            and info.fills
+            and info.role in {"OPEN", "ROLL"}
+        ):
+            state = snapshot[info.signal_key]
+            if state.get("position_id") == info.position_id and state.get("position"):
+                # At most one candidate per held signal, independent of archive size.
+                key = info.signal_key
+                if key in self.entries or info.role == "ROLL":
+                    self.entries[key] = None
+                else:
+                    self.entries[key] = self._verified_entry(info, decode_tree(state))
+
+    @staticmethod
+    def _verified_entry(
+        info: OrderInfo, state: Mapping[str, Any]
+    ) -> tuple[ibi.Contract, float, float] | None:
+        """Cross-check the original dev stop memo against a complete attributed OPEN."""
+        memo = (state.get("params") or {}).get("stop-loss")
+        if not isinstance(memo, Mapping):
+            return None
+        trade = info.execution_trade()
+        quantity = state["position"]
+        price = trade.orderStatus.avgFillPrice
+        if (
+            info.signed_total_quantity != quantity
+            or trade.orderStatus.filled != abs(quantity)
+            or trade.contract != state["active_contract"]
+            or memo.get("strategy") != info.signal_key
+            or memo.get("position_id") != info.position_id
+            or memo.get("contract") != trade.contract
+            or memo.get("action") != trade.order.action
+            or memo.get("amount") != abs(quantity)
+            or memo.get("price") != price
+        ):
+            return None
+        return trade.contract, quantity, price
 
     def finish(self, digest: str) -> None:
         if self.account is None and self.stops:

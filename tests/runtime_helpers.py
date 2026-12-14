@@ -188,6 +188,7 @@ def signal_execution_state(**fields: Any) -> SignalExecutionState:
         "entry_contract": None,
         "entry_quantity": 0,
         "entry_price": None,
+        "price_adjustment": None,
         "stop_installed": False,
         "updated_at": datetime.now(timezone.utc),
         **fields,

@@ -645,6 +645,49 @@ class Book:
             )
         return self._update_signal_state(state).position
 
+    def transfer_signal_position(self, roll: RollState) -> None:
+        """Move the filled participant and its protection basis in one write.
+
+        A retry on the destination has already applied the spread. An unknown
+        adjustment stays unknown even when this roll supplies a price.
+        """
+        participant = roll.current_participant
+        if (
+            roll.mode is not ExecutionMode.SIGNAL
+            or roll.stage is not FutureRollStage.ROLL_FILLED
+            or self.rolls.for_series(roll.series_key) != roll
+            or not participant
+            or not participant.signal_key
+            or not participant.position_id
+            or not participant._balanced()
+            or roll.reference_price is None
+        ):
+            raise ValueError("Invalid signal roll transfer")
+        state = self.positions._for_signal(participant.signal_key)
+        if (
+            not state
+            or state.position_id != participant.position_id
+            or state.execution_model_name != participant.execution_model_name
+            or state.filled_quantity != participant.filled_quantity
+        ):
+            raise ValueError("Signal position changed while roll was in flight")
+        if state.contract == roll.new_contract:
+            return
+        if state.contract != roll.old_contract:
+            raise ValueError("Signal position moved to an unexpected Contract")
+        adjustment = state.protection.price_adjustment
+        if adjustment is not None:
+            adjustment += finite_number(roll.reference_price, "roll reference price")
+        self._update_signal_state(
+            replace(
+                state,
+                position=replace(
+                    state.position, contract=roll.new_contract, updated_at=utc_now()
+                ),
+                protection=replace(state.protection, price_adjustment=adjustment),
+            )
+        )
+
     def update_signal_target(self, target: SignalTarget) -> SignalTarget:
         """Accept a signal setpoint without changing the held position inputs."""
         current = self.positions._for_signal(target.signal_key)
