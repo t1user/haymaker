@@ -399,8 +399,10 @@ reference and never suppresses the Signal.
     Fill evidence idempotently, attaches late CommissionReports regardless of
     optional blotter configuration, updates Book holdings, rebinds Trades,
     and sends signal/position-attributed blotter records when enabled. The
-    global `controller.missing_brackets` option controls critical stop-loss
-    reconciliation; take-profit orders are optional.
+    model installs any missed initial protection after roll recovery.
+    SyncCoordinator then calls `sync_brackets` to apply
+    `controller.missing_brackets`. Removal waits for incompatible exits to
+    cancel and requests a fresh position comparison before submitting a close.
 12. The app-lifetime futures-roll timer asks FutureRoller to evaluate policies.
     Default PastToActiveRollPolicy selects only selector past_contracts; custom
     triggers/destinations use the full date-refreshed chain. A durable RollState is

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import asyncio
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -140,53 +139,21 @@ class BracketSync:
         )
         return protected >= abs(quantity)
 
-
-class BracketSyncAction(ABC):
-    """Apply one configured missing-bracket policy."""
-
-    def __init__(self, controller: Controller) -> None:
-        self.controller = controller
-        self.bracket_sync = BracketSync(controller)
-
-    async def run(self) -> bool:
-        """Return False if remediation needs a fresh broker comparison."""
-        self.sync()
-        return True
-
-    @abstractmethod
-    def sync(self) -> None:
-        """Apply the concrete policy."""
-
-    @classmethod
-    def from_policy(
-        cls, policy: MissingBracketsPolicy, controller: Controller
-    ) -> BracketSyncAction:
-        actions: dict[str, type[BracketSyncAction]] = {
-            "ignore": IgnoreBracketSyncAction,
-            "warn": WarnBracketSyncAction,
-            "remove": RemoveBracketSyncAction,
-        }
-        try:
-            action = actions[policy]
-        except KeyError as exc:
-            raise ValueError(f"Unknown missing-brackets policy: {policy!r}") from exc
-        return action(controller)
-
     def report(self) -> None:
-        for signal_key, info in self.bracket_sync.obsolete_brackets:
+        for signal_key, info in self.obsolete_brackets:
             log.error(
                 "Obsolete bracket for %s: %s orderId=%s",
                 signal_key,
                 info.role,
                 info.orderId,
             )
-        for issue in self.bracket_sync.missing_brackets:
+        for issue in self.missing_brackets:
             log.error(
                 "Missing stop for %s position=%s",
                 issue.state.signal_key,
                 issue.state.filled_quantity,
             )
-        for protection in self.bracket_sync.exposed_positions:
+        for protection in self.exposed_positions:
             log.error(
                 "Broker position lacks stop protection: %s %s",
                 protection.contract.localSymbol,
@@ -194,82 +161,66 @@ class BracketSyncAction(ABC):
             )
 
 
-class IgnoreBracketSyncAction(BracketSyncAction):
-    """Skip all bracket checks."""
+def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
+    """Check that the remaining exits can share a close's OCA group."""
+    groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
+    return len(groups) <= 1 and all(
+        info.signal_key == state.signal_key
+        and info.position_id == state.position_id
+        and info.execution_model_name == state.execution_model_name
+        and info.trade.contract == state.contract
+        and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
+        and info.trade.remaining() == abs(state.filled_quantity)
+        and info.trade.order.ocaGroup
+        and info.trade.order.ocaType in {1, 2, 3}
+        and info.active
+        and not (info.discrepancy or info.review_reason or info.execution_gap())
+        for info in exits
+    )
 
-    def __init__(self, controller: Controller) -> None:
-        self.controller = controller
 
-    def sync(self) -> None:
-        pass
-
-
-class WarnBracketSyncAction(BracketSyncAction):
-    """Report bracket findings without changing broker or Book state."""
-
-    def sync(self) -> None:
-        self.report()
-
-
-class RemoveBracketSyncAction(BracketSyncAction):
-    """Close missing-bracket signals and cancel obsolete brackets."""
-
-    async def run(self) -> bool:
-        """Reconcile again after incompatible exits finish before closing."""
-        cancelled: list[ibi.Trade] = []
-        for issue in self.bracket_sync.missing_brackets:
-            state = issue.state
-            exits = [info.trade for info in issue.existing_orders]
-            groups = {(trade.order.ocaGroup, trade.order.ocaType) for trade in exits}
-            incompatible = (
-                any(
-                    trade.contract != state.contract
-                    or trade.order.action
-                    != ("SELL" if state.filled_quantity > 0 else "BUY")
-                    or trade.remaining() != abs(state.filled_quantity)
-                    or not trade.order.ocaGroup
-                    or trade.order.ocaType not in {1, 2, 3}
-                    for trade in exits
-                )
-                or len(groups) > 1
-                or any(
-                    info.position_id != state.position_id
-                    or info.execution_model_name != state.execution_model_name
-                    for info in issue.existing_orders
-                )
-            )
-            if incompatible:
-                for trade in exits:
-                    self.controller.cancel(trade)
-                    cancelled.append(trade)
-        if cancelled:
-
-            async def confirmed() -> None:
-                while any(not trade.isDone() for trade in cancelled):
-                    await asyncio.sleep(0.01)
-
-            try:
-                await asyncio.wait_for(
-                    confirmed(), self.controller.broker_request_timeout
-                )
-            except asyncio.TimeoutError as exc:
-                raise BracketSyncError(
-                    "Protective exit cancellation unconfirmed"
-                ) from exc
-            # A fill can race cancellation, including a partial fill before
-            # cancellation of the remainder. Recheck exposure before closing.
-            return False
-        self.sync()
+async def sync_brackets(controller: Controller) -> bool:
+    """Apply the configured policy. Return False to request a fresh comparison."""
+    policy = controller.missing_brackets
+    if policy == "ignore":
         return True
+    findings = BracketSync(controller)
+    findings.report()
+    if policy == "warn":
+        return True
+    if policy != "remove":
+        raise ValueError(f"Unknown missing-brackets policy: {policy!r}")
+    return await _remove(controller, findings)
 
-    def sync(self) -> None:
-        self.report()
-        for issue in self.bracket_sync.missing_brackets:
-            self.controller.close_position_for_signal(
-                issue.state.signal_key,
-                role=EMERGENCY_CLOSE,
-            )
-        for _, info in self.bracket_sync.obsolete_brackets:
-            self.controller.cancel(info.trade)
-        if self.bracket_sync.local_records_issue:
-            raise BracketSyncError()
+
+async def _remove(controller: Controller, findings: BracketSync) -> bool:
+    cancelled = []
+    for issue in findings.missing_brackets:
+        if not compatible_exits(issue.state, issue.existing_orders):
+            for info in issue.existing_orders:
+                controller.cancel(info.trade)
+                cancelled.append(info.trade)
+    if cancelled:
+
+        async def confirmed() -> None:
+            while any(not trade.isDone() for trade in cancelled):
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(confirmed(), controller.broker_request_timeout)
+        except asyncio.TimeoutError as exc:
+            raise BracketSyncError("Protective exit cancellation unconfirmed") from exc
+        # A fill can race cancellation, including a partial fill of the remainder.
+        return False
+
+    for issue in findings.missing_brackets:
+        if controller.book.positions.for_signal(issue.state.signal_key) != issue.state:
+            return False
+        controller.close_position_for_signal(
+            issue.state.signal_key, role=EMERGENCY_CLOSE
+        )
+    for _, info in findings.obsolete_brackets:
+        controller.cancel(info.trade)
+    if findings.local_records_issue:
+        raise BracketSyncError("Missing or obsolete protection requires review")
+    return True

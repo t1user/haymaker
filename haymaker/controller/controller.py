@@ -32,7 +32,7 @@ from haymaker.trader import Trader
 
 from .future_roller import FutureRoller
 from .reset import EmergencyReset, Reset
-from .sync_brackets import MissingBracketsPolicy
+from .sync_brackets import MissingBracketsPolicy, compatible_exits
 from ..flex import FlexClient
 from .sync_coordinator import SyncBrokenStateError, SyncCoordinator, SyncRequests
 
@@ -1353,38 +1353,18 @@ class Controller(Atom):
         if self.book.orders.outstanding_adjustments(signal_key=signal_key):
             raise SyncBrokenStateError(f"Unsettled adjustment for {signal_key!r}")
         exits = tuple(
-            info.trade
-            for info in self.book.orders.active(signal_key=signal_key)
+            info
+            for info in self.book.orders.query(signal_key=signal_key)
             if info.role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
+            and info.unsettled
         )
+        if not compatible_exits(state, exits):
+            raise SyncBrokenStateError(f"Unsafe protective exits for {signal_key!r}")
         action = "BUY" if state.filled_quantity < 0 else "SELL"
-        for trade in exits:
-            if (
-                trade.contract != state.contract
-                or trade.order.action != action
-                or trade.remaining() != abs(state.filled_quantity)
-                or not trade.order.ocaGroup
-                or trade.order.ocaType not in {1, 2, 3}
-            ):
-                self.cancel(trade)
-                if not trade.isDone():
-                    raise SyncBrokenStateError(
-                        "Unsafe protective exit cancellation unconfirmed for "
-                        f"{signal_key!r}"
-                    )
-        groups = {
-            (trade.order.ocaGroup, trade.order.ocaType)
-            for trade in exits
-            if trade.isActive()
-        }
-        if len(groups) > 1:
-            raise SyncBrokenStateError(
-                f"Conflicting protective OCA groups for {signal_key!r}"
-            )
         options = {}
-        if groups:
-            group, oca_type = groups.pop()
-            options = {"ocaGroup": group, "ocaType": oca_type}
+        if exits:
+            order = exits[0].trade.order
+            options = {"ocaGroup": order.ocaGroup, "ocaType": order.ocaType}
         self.trade(
             state.contract,
             ibi.MarketOrder(

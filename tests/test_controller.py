@@ -28,7 +28,7 @@ from haymaker.controller.controller import ControllerError, SyncOutcome
 from haymaker.controller.reset import Reset
 from haymaker.controller.sync_brackets import (
     BracketSync,
-    BracketSyncAction,
+    sync_brackets,
     BracketSyncError,
 )
 from haymaker.controller.sync_coordinator import (
@@ -1003,21 +1003,21 @@ def test_bracket_sync_take_profit_does_not_protect_broker_position(
     assert len(BracketSync(controller).exposed_positions) == 1
 
 
-def test_ignore_bracket_policy_does_not_query_broker_or_book(
+async def test_ignore_bracket_policy_does_not_query_broker_or_book(
     controller_runtime,
 ):
     runtime, controller, _ = controller_runtime
     controller.ib.positions = Mock(
         side_effect=AssertionError("broker must not be queried")
     )
-    runtime.book.position_states = Mock(
+    runtime.book.positions.by_signal = Mock(
         side_effect=AssertionError("Book must not be queried")
     )
 
-    BracketSyncAction.from_policy("ignore", controller).sync()
+    assert await sync_brackets(controller)
 
 
-def test_remove_bracket_policy_closes_source_missing_required_stop(
+async def test_remove_bracket_policy_closes_source_missing_required_stop(
     controller_runtime,
 ):
     runtime, controller, _ = controller_runtime
@@ -1035,8 +1035,9 @@ def test_remove_bracket_policy_closes_source_missing_required_stop(
     controller.ib.positions = Mock(return_value=[])
     controller.close_position_for_signal = Mock()
 
+    controller.missing_brackets = "remove"
     with pytest.raises(BracketSyncError):
-        BracketSyncAction.from_policy("remove", controller).sync()
+        await sync_brackets(controller)
 
     controller.close_position_for_signal.assert_called_once_with(
         "alpha",
@@ -1044,7 +1045,7 @@ def test_remove_bracket_policy_closes_source_missing_required_stop(
     )
 
 
-def test_remove_bracket_policy_defers_missing_stop_during_active_open(
+async def test_remove_bracket_policy_defers_missing_stop_during_active_open(
     controller_runtime,
 ):
     runtime, controller, _ = controller_runtime
@@ -1070,12 +1071,13 @@ def test_remove_bracket_policy_defers_missing_stop_during_active_open(
     controller.ib.positions = Mock(return_value=[])
     controller.close_position_for_signal = Mock()
 
-    BracketSyncAction.from_policy("remove", controller).sync()
+    controller.missing_brackets = "remove"
+    assert await sync_brackets(controller)
 
     controller.close_position_for_signal.assert_not_called()
 
 
-def test_remove_bracket_policy_cancels_obsolete_bracket(
+async def test_remove_bracket_policy_cancels_obsolete_bracket(
     controller_runtime,
 ):
     runtime, controller, _ = controller_runtime
@@ -1096,13 +1098,14 @@ def test_remove_bracket_policy_cancels_obsolete_bracket(
     controller.ib.positions = Mock(return_value=[])
     controller.cancel = Mock()
 
+    controller.missing_brackets = "remove"
     with pytest.raises(BracketSyncError):
-        BracketSyncAction.from_policy("remove", controller).sync()
+        await sync_brackets(controller)
 
     controller.cancel.assert_called_once_with(bracket)
 
 
-def test_remove_bracket_policy_defers_obsolete_bracket_during_active_close(
+async def test_remove_bracket_policy_defers_obsolete_bracket_during_active_close(
     controller_runtime,
 ):
     runtime, controller, _ = controller_runtime
@@ -1130,7 +1133,8 @@ def test_remove_bracket_policy_defers_obsolete_bracket_during_active_close(
     controller.ib.positions = Mock(return_value=[])
     controller.cancel = Mock()
 
-    BracketSyncAction.from_policy("remove", controller).sync()
+    controller.missing_brackets = "remove"
+    assert await sync_brackets(controller)
 
     controller.cancel.assert_not_called()
 
@@ -2314,37 +2318,35 @@ async def test_unknown_broker_orders_can_be_left_active_by_config(
     controller, trade, monkeypatch
 ):
     cancelled = []
-    bracket_checked = []
+    bracket_checked = AsyncMock()
     set_broker_state(controller, monkeypatch, open_trades=(trade,))
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         controller, "cancel", lambda broker_trade: cancelled.append(broker_trade)
     )
     monkeypatch.setattr(
-        BracketSyncAction,
-        "from_policy",
-        staticmethod(lambda policy, controller: bracket_checked.append(policy)),
+        "haymaker.controller.sync_coordinator.sync_brackets",
+        bracket_checked,
     )
     controller.cancel_unknown_trades = False
 
     with pytest.raises(SyncBrokenStateError, match="Unknown broker orders"):
         await SyncCoordinator(controller).run()
     assert cancelled == []
-    assert bracket_checked == []
+    bracket_checked.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_unknown_broker_orders_skip_bracket_correction(
     controller, trade, monkeypatch
 ):
-    bracket_checked = []
+    bracket_checked = AsyncMock()
     set_broker_state(controller, monkeypatch, open_trades=(trade,))
     monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        BracketSyncAction,
-        "from_policy",
-        staticmethod(lambda policy, controller: bracket_checked.append(policy)),
+        "haymaker.controller.sync_coordinator.sync_brackets",
+        bracket_checked,
     )
     controller.cancel_unknown_trades = False
     controller._restart_before_correction = False
@@ -2352,7 +2354,7 @@ async def test_unknown_broker_orders_skip_bracket_correction(
     result = await controller.sync()
 
     assert result is SyncOutcome.FAILED
-    assert bracket_checked == []
+    bracket_checked.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2362,12 +2364,11 @@ async def test_open_trade_refresh_does_not_skip_bracket_sync(
     old_trade = deepcopy(trade)
     info = save_active_order(controller, old_trade)
     broker_trade = deepcopy(old_trade)
-    selected = Mock(return_value=Mock(run=AsyncMock()))
+    selected = AsyncMock(return_value=True)
     set_broker_state(controller, monkeypatch, open_trades=(broker_trade,))
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        BracketSyncAction,
-        "from_policy",
+        "haymaker.controller.sync_coordinator.sync_brackets",
         selected,
     )
 
@@ -2375,8 +2376,7 @@ async def test_open_trade_refresh_does_not_skip_bracket_sync(
 
     assert result
     assert info.trade is broker_trade
-    selected.assert_called_once_with(controller.missing_brackets, controller)
-    selected.return_value.run.assert_awaited_once()
+    selected.assert_awaited_once_with(controller)
 
 
 @pytest.mark.parametrize(
@@ -2595,13 +2595,8 @@ async def test_sync_preserves_unmatched_local_order_and_retries(
     set_broker_state(controller, monkeypatch)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        BracketSyncAction,
-        "from_policy",
-        staticmethod(
-            lambda policy, controller: (_ for _ in ()).throw(
-                AssertionError("bracket sync should not run")
-            )
-        ),
+        "haymaker.controller.sync_coordinator.sync_brackets",
+        AsyncMock(side_effect=AssertionError("bracket sync should not run")),
     )
 
     caplog.clear()
@@ -2790,13 +2785,8 @@ async def test_sync_coordinator_raises_for_broken_bracket_state(
     set_broker_state(controller, monkeypatch)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        BracketSyncAction,
-        "from_policy",
-        staticmethod(
-            lambda policy, controller: (_ for _ in ()).throw(
-                BracketSyncError("broken bracket state")
-            )
-        ),
+        "haymaker.controller.sync_coordinator.sync_brackets",
+        AsyncMock(side_effect=BracketSyncError("broken bracket state")),
     )
 
     with pytest.raises(SyncBrokenStateError, match="bracket sync failed"):

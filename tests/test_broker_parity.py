@@ -1031,7 +1031,7 @@ async def test_live_fill_invalidates_snapshot(controller_runtime, monkeypatch, d
         deliver()
         return []
 
-    async def brackets():
+    async def brackets(_controller):
         if not info.fills:
             deliver()
         return True
@@ -1043,8 +1043,8 @@ async def test_live_fill_invalidates_snapshot(controller_runtime, monkeypatch, d
         ib.reqExecutionsAsync.side_effect = history
     if during == "brackets":
         monkeypatch.setattr(
-            "haymaker.controller.sync_coordinator.BracketSyncAction.from_policy",
-            Mock(return_value=Mock(run=brackets)),
+            "haymaker.controller.sync_coordinator.sync_brackets",
+            brackets,
         )
     assert await controller.sync() is SyncOutcome.OK
     assert ib.reqPositionsAsync.await_count == 2

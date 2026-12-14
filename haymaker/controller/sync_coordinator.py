@@ -50,7 +50,7 @@ from haymaker.book.manual import ManualClose
 from haymaker.book.orders import EMERGENCY_CLOSE
 from haymaker.components.messages import StandardOrderRole
 
-from .sync_brackets import BracketSyncAction, BracketSyncError
+from .sync_brackets import BracketSyncError, sync_brackets
 from .sync_routines import OrderSync, PositionSync
 
 if TYPE_CHECKING:
@@ -301,12 +301,8 @@ class SyncCoordinator:
 
         self.controller.recover_protection()
         try:
-            action = BracketSyncAction.from_policy(
-                self.controller.missing_brackets,
-                self.controller,
-            )
             before = book.mutation_number
-            settled = await action.run()
+            settled = await sync_brackets(self.controller)
         except BracketSyncError as exc:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
         self.needs_snapshot = not settled or before != book.mutation_number
