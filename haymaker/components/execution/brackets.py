@@ -11,6 +11,7 @@ from uuid import uuid4
 import ib_insync as ibi
 
 from ...enums import ExecutionMode
+from ...book.orders import EMERGENCY_CLOSE
 from ...book import OrderInfo, SignalPosition, SignalTarget, RollState
 from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
@@ -518,6 +519,10 @@ class BracketExecutionModel(ExecutionModel):
         if self.book.safety.for_signal(
             self.signal_key
         ) or self.book.safety.for_contract(target.contract):
+            return False
+        if self.book.orders.outstanding_adjustments(
+            signal_key=self.signal_key, role=EMERGENCY_CLOSE
+        ):
             return False
         effective = self.book.effective_quantity(self.signal_key)
         expected = self._expected_intent(effective, target.target_quantity)

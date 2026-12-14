@@ -1341,6 +1341,8 @@ class Controller(Atom):
         if state is None or not state.filled_quantity or state.contract is None:
             log.error("Attempt to close zero or unknown signal %s", signal_key)
             return
+        if self.book.orders.outstanding_adjustments(signal_key=signal_key):
+            raise SyncBrokenStateError(f"Unsettled adjustment for {signal_key!r}")
         exits = tuple(
             info.trade
             for info in self.book.orders.active(signal_key=signal_key)

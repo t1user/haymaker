@@ -32,6 +32,8 @@ from ..validators import (
     qualified_contract,
 )
 
+EMERGENCY_CLOSE = "MISSING_BRACKET_EMERGENCY_CLOSE"
+
 
 def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
     """Calculate report quantity/price from executions, including leg-only BAGs."""
@@ -1023,7 +1025,8 @@ class OrderStore:
                 role=role,
                 execution_model_name=execution_model_name,
             )
-            if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT"} and info.unsettled
+            if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT", EMERGENCY_CLOSE}
+            and info.unsettled
         )
 
     def owner_for_contract(

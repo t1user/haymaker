@@ -30,7 +30,14 @@ from ..contract_registry import ContractRegistry
 from ..enums import ExecutionMode
 from ..saver import AbstractBaseSaver, MongoSaver
 from .manual import ExecutionSafety, ManualClose
-from .orders import OrderInfo, FillRecord, OrderStore, _execution_key, fill_direction
+from .orders import (
+    EMERGENCY_CLOSE,
+    OrderInfo,
+    FillRecord,
+    OrderStore,
+    _execution_key,
+    fill_direction,
+)
 from .positions import (
     SignalExecutionState,
     SignalPosition,
@@ -505,11 +512,22 @@ class Book:
         """Register Controller cleanup for confirmed terminations."""
         self._on_eviction = callback
 
+    def incomplete_emergency_close(self, info: OrderInfo) -> bool:
+        """Keep a cancelled emergency exit resident while its position remains."""
+        if info.role != EMERGENCY_CLOSE or not info.signal_key:
+            return False
+        state = self.positions.for_signal(info.signal_key)
+        return bool(
+            state and state.position_id == info.position_id and state.filled_quantity
+        )
+
     def _outstanding_reason(self, info: OrderInfo) -> str | None:
         if info._awaiting_positions:
             return "positions"
         if info._awaiting_session:
             return "session"
+        if self.incomplete_emergency_close(info):
+            return "emergency"
         if reason := info._incomplete_reason():
             return reason
         if not info._unchanged_trade(info.trade):

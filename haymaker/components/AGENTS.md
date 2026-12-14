@@ -170,6 +170,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   price; broker-maintained trailing state may be lost. Remaining missing-stop
   handling follows `controller.missing_brackets` (ignore/warn/remove, default
   ignore). Do not imply all missing protection automatically disables trading.
+- An emergency close under `remove` reserves the holding until flat. Its
+  final fill clears the target and protection without blocking a direction.
+  A winning protective exit retains its direction block. An incomplete
+  emergency close fails reconciliation and requires review.
 - Order options follow built-in fallback < global defaults < model constructor.
   StandardOrderRole values are conventions; custom strings remain valid.
 

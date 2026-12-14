@@ -62,12 +62,12 @@ def entry_path(atom_runtime_factory):
 def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
     """Restore a fresh graph, using executions rather than completed Trade history."""
 
-    def restart(runtime, broker):
+    def restart(runtime, broker, *, save_async=False):
         """Detach all old model callbacks and restore the actual saved documents."""
         book = Book(
             order_saver=order_saver,
             state_saver=state_saver,
-            save_async=False,
+            save_async=save_async,
             restore=True,
         )
         replacement = broker.restarted()
@@ -291,15 +291,63 @@ async def test_missing_stop_exit_cannot_reverse_exposure(
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.cancelOrder(broker.submitted[1].order)
-    fresh, replacement, controller, _ = restart_entry(runtime, broker)
+    fresh, replacement, controller, _ = restart_entry(runtime, broker, save_async=True)
     assert await controller.run() is SyncOutcome.FAILED
+    assert controller._trading_disabled
     take_profit, close = replacement.submitted[2:]
     assert close.order.ocaGroup == take_profit.order.ocaGroup
     winning, other = (close, take_profit) if winner == "close" else (take_profit, close)
-    await replacement.fill(winning)
+    item = await replacement.fill(winning)
+    await replacement.commission(winning, item)
     assert other.orderStatus.status == ibi.OrderStatus.Cancelled
     assert replacement.positions() == []
-    assert fresh.book.positions._for_signal("alpha").filled_quantity == 0
+    await fresh.book.close()
+    cold, session, restarted, model = restart_entry(fresh, replacement)
+    assert await restarted.run() is SyncOutcome.OK
+    model.onStart({})
+    state = cold.book.positions._for_signal("alpha")
+    assert state.filled_quantity == state.target_quantity == 0
+    assert state.position_id is state.target_contract is None
+    assert not state.protection_inputs and not state.target_protection_inputs
+    assert state.protection.entry_price is None and not state.protection.stop_installed
+    assert state.blocked_direction == (1 if winner == "take_profit" else None)
+    if winner == "close":
+        assert state.contract is None
+    assert len(session.submitted) == 4 and not session.openTrades()
+    model.onData(
+        PositionTarget(
+            contract=close.contract,
+            signal_key="alpha",
+            target_quantity=-3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 7},
+        )
+    )
+    assert len(session.submitted) == 5
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_partial_emergency_close_requires_review(
+    entry_path, restart_entry, cancel
+):
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0])
+    for exit_trade in broker.openTrades():
+        broker.cancelOrder(exit_trade.order)
+    fresh, session, controller, _ = restart_entry(runtime, broker)
+    assert await controller.run() is SyncOutcome.FAILED
+    close = session.submitted[-1]
+    item = await session.fill(close, 1)
+    await session.commission(close, item)
+    if cancel:
+        session.cancelOrder(close.order)
+    cold, next_session, restarted, model = restart_entry(fresh, session)
+    assert await restarted.run() is SyncOutcome.FAILED
+    assert cold.book.positions.for_signal("alpha").filled_quantity == 2
+    assert len(next_session.submitted) == len(session.submitted)
+    if not cancel:
+        await next_session.fill(next_session.submitted[-1])
+        assert cold.book.targets.for_signal("alpha").target_quantity == 0
 
 
 @pytest.mark.parametrize("defect", ["quantity", "side", "contract"])
@@ -310,7 +358,7 @@ async def test_inadequate_stop_is_removed_and_position_closed(
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
-    if defect == "filled_quantity":
+    if defect == "quantity":
         stop.order.totalQuantity = stop.orderStatus.remaining = 1
     elif defect == "side":
         stop.order.action = "BUY"

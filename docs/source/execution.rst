@@ -1175,7 +1175,14 @@ position's contract, side, identity and remaining stop quantity. Optional
 take-profit absence is permitted. Emergency closes share the surviving exits'
 OCA group. Incompatible exits must first confirm cancellation within
 ``broker_request_timeout``; otherwise reconciliation fails without submitting
-an independent close. Active entries, closes and rolls retain their sequencing.
+an independent close. Controller compares fresh positions after cancellation.
+Active entries, closes and rolls retain their sequencing.
+
+Remediation disables trading. The final emergency fill clears the target and
+protection, preserving any direction block. If the protective exit fills
+first, its normal direction block applies. The signal stays flat until a new
+target arrives. An incomplete emergency close blocks startup. Check the
+remaining position and broker orders before resuming.
 
 Only one account/subaccount is supported per process. Broker position comparison
 uses account and concrete conId. Multiple managed accounts, snapshots or order

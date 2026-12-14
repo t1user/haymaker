@@ -24,7 +24,7 @@ from ..validators import (
 from ..saver import AbstractBaseSaver
 from .metadata import DecisionMetadata, encode_metadata, decode_metadata
 from .persistence import utc_now, PersistenceWriter
-from .orders import FillRecord, OrderInfo, fill_direction
+from .orders import EMERGENCY_CLOSE, FillRecord, OrderInfo, fill_direction
 
 if TYPE_CHECKING:
     from .rolls import RollStore
@@ -333,16 +333,19 @@ class SignalExecutionState:
         quantity = old_quantity + record.execution.shares * fill_direction(record)
         blocked = self.blocked_direction
         protective_exit = quantity == 0 and info.role in {"STOP_LOSS", "TAKE_PROFIT"}
-        manual_exit = quantity == 0 and bool(old_quantity) and info.role == "MANUAL"
+        emergency_exit = quantity == 0 and info.role == EMERGENCY_CLOSE
+        clear_target = (
+            protective_exit
+            or emergency_exit
+            or (quantity == 0 and bool(old_quantity) and info.role == "MANUAL")
+        )
         if protective_exit and old_quantity:
             blocked = 1 if old_quantity > 0 else -1
         elif info.role == "OPEN" and quantity != 0:
             blocked = None
-        closed = manual_exit or (
-            quantity == 0 and info.role in {"CLOSE", "STOP_LOSS", "TAKE_PROFIT"}
-        )
+        closed = clear_target or (quantity == 0 and info.role == "CLOSE")
         target = self.target
-        if protective_exit or manual_exit:
+        if clear_target:
             target = SignalTarget(
                 signal_key=self.signal_key,
                 execution_model_name=self.execution_model_name,
@@ -351,7 +354,7 @@ class SignalExecutionState:
             )
         position = replace(
             self.position,
-            contract=info.trade.contract,
+            contract=None if emergency_exit else info.trade.contract,
             filled_quantity=quantity,
             position_id=None if closed else self.position_id,
             updated_at=utc_now(),

@@ -47,6 +47,7 @@ from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
+from haymaker.book.orders import EMERGENCY_CLOSE
 from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncAction, BracketSyncError
@@ -233,6 +234,11 @@ class SyncCoordinator:
                             "Stale protective exit after Flex recovery"
                         )
             book.confirm_recovered_positions()
+        for info in book.orders.query(role=EMERGENCY_CLOSE):
+            if info.unsettled or book.incomplete_emergency_close(info):
+                raise SyncBrokenStateError(
+                    f"Emergency close incomplete for {info.signal_key!r} orderId={info.orderId}"
+                )
         position_errors = self._defer_active_position_errors(position_sync.errors)
 
         if any(book.safety.for_contract(contract) for contract in position_sync.errors):

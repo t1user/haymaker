@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import ib_insync as ibi
 
 from haymaker.book import OrderInfo, SignalPosition
+from haymaker.book.orders import EMERGENCY_CLOSE
 from haymaker.components.messages import StandardOrderRole
 
 if TYPE_CHECKING:
@@ -266,7 +267,7 @@ class RemoveBracketSyncAction(BracketSyncAction):
         for issue in self.bracket_sync.missing_brackets:
             self.controller.close_position_for_signal(
                 issue.state.signal_key,
-                role="MISSING_BRACKET_EMERGENCY_CLOSE",
+                role=EMERGENCY_CLOSE,
             )
         for _, info in self.bracket_sync.obsolete_brackets:
             self.controller.cancel(info.trade)
