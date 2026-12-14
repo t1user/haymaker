@@ -35,6 +35,60 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
 - Explain deletions. Do not execute database migrations or change production
   configuration as part of implementation.
 
+## Implementation plans
+
+- Give each multi-stage implementation plan its own directory directly
+  under `docs/agents/plans/`. Routine task planning does not require a saved plan.
+- Split each plan into ordered stages. Save each stage in a separate numbered
+  Markdown file, such as `stage-01-order-identity.md`. Each file in the plan
+  directory represents exactly one stage. Each stage represents one logical
+  commit.
+- Plans record design decisions and implementation work. Keep authoritative
+  project documentation and applicable `AGENTS.md` files current separately.
+- When creating a new directory start the name with a consequitive number 
+  following the last number already used in that directory
+
+### Access and scope
+
+- Exclude `docs/agents/plans/` from general repository searches. Do not
+  browse, read, search or reference it without explicit user instruction,
+  except for the design history questions described below.
+- When the user identifies a plan or one of its stages, limit access to that
+  plan's directory. References to other plans do not grant access to them.
+- When the user asks what past decisions led to a particular design, you
+  may read and cite the relevant historical plan even if the user did not
+  name it. If needed, inspect plan directory names to identify it. If the
+  choice is ambiguous, ask the user before opening any plan.
+- When preparing, reviewing or implementing a plan, read all its stages to
+  understand the design, dependencies and sequence. Implement only the
+  stages the user requests.
+
+### Creating and maintaining plans
+
+- In each stage file, document the agreed design, scope, dependencies,
+  implementation requirements and validation criteria. Give the stage
+  enough context for execution in a separate session.
+- Revise drafts as the user makes decisions. Distinguish agreed decisions
+  from proposals and open questions.
+- During implementation, follow the approved design. Discuss material
+  deviations with the user and obtain agreement before implementing them.
+- As you implement agreed changes, update all affected stage files, including
+  earlier and later stages, to reflect the revised design and actual code.
+  Record significant changes and their rationale. Leave unrelated stages
+  untouched.
+- End each stage with one commit after the required checks pass and before
+  starting the next stage. Follow the commit rules under Workflow and scope.
+  Explicit authorization to commit each stage covers all requested stages.
+  Without commit authorization, leave the stage uncommitted for review.
+
+### Historical plans
+
+- Completed or superseded plans are immutable. Never modify, rename or
+  delete their files or directories. Create a new plan for subsequent
+  design changes.
+- Historical plans never override current user requirements, repository
+  instructions, architecture documentation or the implementation.
+
 ## Where to look
 
 - For strategy composition or component changes, read
@@ -52,8 +106,10 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
   profiles and CLI overrides.
 - Read [log-review guidance](docs/log-review-guidance.md) before reviewing logs;
   apply its general evidence discipline without expanding the requested scope.
-- Dashboard is experimental and should not be inspected. The event-driven
-  backtester is also experimental; do not imply it certifies live recovery.
+- Dashboard is experimental and should not be inspected.
+- Exclude the event-driven backtester from all work, including planning,
+  reviews, implementation and validation. Do not inspect, modify or rely on
+  its code, tests or documentation.
 
 ## Validation
 

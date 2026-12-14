@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"
+	"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+
+<html xmlns="http://www.w3.org/1999/xhtml">
+
+<head>
+<title>01-broker-order-identity.html</title>
+<meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>
+
+</head>
+
+<body>
+
+<h1 id="stage-01.-fix-broker-order-identity-and-assign-orderref">Stage
+01. Fix broker order identity and assign orderRef</h1>
+<p>Start here.</p>
+<p>One PR, one commit. Suggested subject
+<code>Keep broker order IDs stable and tag each submission [llm]</code>.</p>
+<h2 id="what-this-sequence-delivers">What this sequence delivers</h2>
+<p>Book restores current execution state and unfinished orders once.
+During trading, Controller consults Book in memory and compares it with
+IB. A completed order leaves memory after its last required write
+succeeds. Historical accounting belongs in an offline Flex audit.</p>
+<p>The baseline is <code>components-model-refactor</code> at
+<code>836c4f2</code>. Use <code>dev</code> at <code>99faaca</code> for
+the production behavior and conversion examples. Each stage builds on
+the previous commit. Keep the sequence on the development branch until
+stage 14. Intermediate commits must pass their tests. They are
+unsuitable for production cutover on their own.</p>
+<ul>
+<li><a href="01-broker-order-identity.md">01 · Fix broker order identity
+and assign orderRef</a></li>
+<li><a href="02-decision-metadata.md">02 · Preserve the accepted signal
+decision</a></li>
+<li><a href="03-confirmed-writes.md">03 · Confirm and recover ordered
+Book writes</a></li>
+<li><a href="04-callbacks-and-blotter.md">04 · Serialize fill accounting
+and make blotter write-only</a></li>
+<li><a href="05-live-executions.md">05 · Handle live exceptions and full
+manual closes</a></li>
+<li><a href="06-reconciliation.md">06 · Reconcile known orders across
+retries</a></li>
+<li><a href="07-protection-and-rolls.md">07 · Make protection and roll
+recovery independent of order history</a></li>
+<li><a href="08-position-ownership.md">08 · Store positions with their
+execution owner</a></li>
+<li><a href="09-order-termination.md">09 · Retire completed orders and
+bound startup reads</a></li>
+<li><a href="10-flex-input.md">10 · Fetch and validate Flex execution
+reports</a></li>
+<li><a href="11-flex-recovery.md">11 · Resolve known execution gaps with
+Flex</a></li>
+<li><a href="12-conversion.md">12 · Convert settled dev data in bounded
+batches</a></li>
+<li><a href="13-flex-audit.md">13 · Audit historical accounting
+offline</a></li>
+<li><a href="14-cutover-verification.md">14 · Prove recovery and scale
+before cutover</a></li>
+</ul>
+<h2 id="how-to-resolve-conflicting-requirements">How to resolve
+conflicting requirements</h2>
+<p>The decisions in this thread take precedence over both files in
+<code>docs/agents/</code>. The two inputs are
+<code>components_refactor_outstanding.md</code> and
+<code>offline-stop-accounting.md</code>. The plan includes the evidence
+and tests needed to implement the decisions without those files.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Problem in the handoffs</th>
+<th>Decision and alternative</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>An external reader needs net holdings even when flat</td>
+<td>Stage 08 publishes the mode and a recipe for grouping current state
+by <code>conId</code>. A second stored <code>ContractPosition</code>
+would duplicate each fill and roll write. Delete it.</td>
+</tr>
+<tr>
+<td>Two cancelled orders can hide offsetting missing fills</td>
+<td>Stages 06 and 09 enforce the larger verified quantity while the
+orders are resident. Once retired, even a matching historical Trade
+cannot reopen an order. Stage 13 covers that limit.</td>
+</tr>
+<tr>
+<td>A missing stop explains a plausible position difference</td>
+<td>Preserve the unresolved order and evidence. A guessed correction
+risks counting the same move twice. Stages 06 and 11 require executions
+or reviewed offline repair.</td>
+</tr>
+<tr>
+<td>A report can contain every recent execution</td>
+<td>Stage 11 uses it only for known gaps. Stage 13 covers unknown
+offline activity separately. No historical Mongo lookup, execution cache
+or callback hold.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="checks-for-every-implementation-pr">Checks for every
+implementation PR</h2>
+<ul>
+<li>Start with the focused tests in its file. Use
+<code>.venv/bin/python</code>, <code>tests/runtime_helpers.py</code> and
+the existing broker fakes. Test restoration in a fresh Book without
+replaying transient callbacks. Keep the shared fixtures and affected
+callers green in the same commit.</li>
+<li>Before a commit run <code>.venv/bin/python -m pytest</code> and
+<code>.venv/bin/python -m mypy haymaker</code>. Check changed Python
+with project Black, following the repository’s sandbox rules. Run
+<code>.venv/bin/python -m sphinx -n -W --keep-going -b html docs/source /tmp/haymaker-docs</code>
+for documentation changes. Check the staged diff for secrets.</li>
+<li>Change the owning guides and tests with each behavior change. Use
+<code>docs/source/terminology.rst</code>. Keep the converter’s emitted
+schema and fake tests aligned at every schema change. Use one current
+schema on this branch. No compatibility reader for intermediate
+commits.</li>
+<li>No live requests, production changes, real conversions, credentials
+in fixtures or changes to <code>.env</code>. Commit subjects are
+suggestions for later implementation.</li>
+</ul>
+<h2 id="stage-01-changes">Stage 01 changes</h2>
+<ol type="1">
+<li>In <code>haymaker/book/orders.py</code> capture the first accepted
+nonzero <code>orderId</code> independently of the mutable Trade. Keep
+the accepted client and nonzero <code>permId</code>. Allow the initial
+zero <code>permId</code> to become known. Use a resident lookup by order
+ID with verified permanent ID fallback. Check both identities before
+changing any object or index. Preserve actual execution IDs and
+accumulated logs.</li>
+<li>On reconnect under the same username and client, allow a fresh Trade
+with zero order ID to bind by a known permanent ID. Keep the saved key.
+Fail on different nonzero order IDs for one permanent ID, conflicting
+permanent IDs or an incompatible client. Preserve original evidence. In
+<code>haymaker/controller/sync_routines.py</code> remove both
+unconditional order ID assignments in
+<code>handle_inactive_trades</code> and
+<code>resolve_completed_trades</code>. Validate before binding a
+replacement, including when a Trade is already present in the IB cache.
+Remove renumbering, <code>previous_order_ids</code>, position rekeying
+and superseded-record inference. Reject ambiguous source data in
+conversion.</li>
+<li>In <code>Controller._submit_registered_trade</code> set
+<code>order.orderRef = uuid4().hex</code> once per new submission before
+<code>trader.trade</code>. Reserve the field for Haymaker. Cover
+entries, exits, each protective child, adjustments, rolls, copied
+replacements, reset and emergency reset. A true modification retains its
+reference. Imported and manual orders keep their actual reference,
+including blank.</li>
+<li>Save the reference on <code>OrderInfo</code> and in its encoded
+document. Preserve it across a sparse broker rebind. Flag conflicting
+nonempty references. Runtime matching still uses broker IDs. UUID
+generation needs no durable counter or pre-send I/O.</li>
+<li>Keep attribution validation and the in-memory writer health check
+before submission. After submission register the Trade, queue the
+initial write and bind required callbacks before returning in the same
+turn. Preserve the deferred <code>newOrderEvent</code> check. A crash
+before the first durable write can lose attribution. Never resubmit
+solely because a record is absent.</li>
+</ol>
+<h2 id="acceptance">Acceptance</h2>
+<p>Run
+<code>.venv/bin/python -m pytest tests/test_book_collections.py tests/test_controller.py tests/test_broker_parity.py tests/test_roll_end_to_end.py</code>.</p>
+<ul>
+<li>Replace the renumbering expectation with the conflict cases.
+Reproduce the NQ example, saved order 81586 returning with zero ID and
+permanent ID 1429084320. Recover once, retaining the execution’s
+original broker fields.</li>
+<li>Capture references at fake broker entry and after restore. A fresh
+child and its replacement differ. A modification matches. Exercise
+synchronous event emission, submission rejection and a stalled writer.
+Prove the caller can attach callbacks before the event loop
+resumes.</li>
+<li>Update the identity sections of <code>AGENTS.md</code> and the
+execution guide. Document the <a
+href="https://interactivebrokers.github.io/tws-api/modifying_orders.html">IB
+binding limitation</a> for a different username.</li>
+</ul>
+<p>Next step · <a href="02-decision-metadata.md">02 · Preserve the
+accepted signal decision</a></p>
+
+</body>
+</html>

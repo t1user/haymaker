@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"
+	"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+
+<html xmlns="http://www.w3.org/1999/xhtml">
+
+<head>
+<title>14-cutover-verification.html</title>
+<meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>
+
+</head>
+
+<body>
+
+<h1 id="stage-14.-prove-recovery-and-scale-before-cutover">Stage 14.
+Prove recovery and scale before cutover</h1>
+<p><a href="01-broker-order-identity.md">Plan and shared checks</a> ·
+Requires <a href="13-flex-audit.md">13 · Audit historical accounting
+offline</a>.</p>
+<p>One PR, one commit. Suggested subject
+<code>Exercise bounded recovery and document cutover checks [llm]</code>.</p>
+<h2 id="outcome">Outcome</h2>
+<p>This PR adds cross-stage regression tests, an opt-in scale check and
+the cutover procedure. Its deliverables are repeatable checks and
+recorded results on test data. Deployment and production conversion are
+separate operator decisions.</p>
+<h2 id="prove-the-cost-is-bounded">Prove the cost is bounded</h2>
+<ol type="1">
+<li>Build a deterministic fixture with fixed current owners and
+unfinished orders. Vary only the archived count across zero, ten
+thousand and one million. Use a lazy fake cursor in automated tests.
+Fail if code enumerates completed documents, issues an empty order
+filter, reads blotter, consults historical Mongo during sync or retains
+historical execution identities. Count actual decodes and reads
+independently of elapsed time.</li>
+<li>Add an opt-in benchmark using a disposable isolated Mongo database
+with synthetic orders, never a production URI. Collect
+<code>explain("executionStats")</code> for the exact restore query.
+Record the index, returned rows, documents and keys examined, wall time
+and peak process memory. Measure initial index construction separately.
+Reject a collection scan or work proportional to the archive. Keep
+routine conversion tests on fakes only.</li>
+<li>Run repeated submissions, fills, commissions and acknowledgements.
+Inspect Book orders, model and roll bindings, callbacks, pending writer
+depth, timing handles and live blotter buffers after collection. A
+completed cycle must return to the same resident counts. Report IB
+library session storage separately. Vary current session fills
+independently of archived orders to expose accidental nested scans.</li>
+<li>Time the path to <code>trader.trade</code> and return to the caller
+with a blocked saver. Confirm there is no Mongo, Flex or blotter wait.
+Verify a clean sync has no persistence writes, no request for historical
+executions and no Flex traffic. Record timings as measurements. Use
+structural read and mutation assertions as pass criteria.</li>
+</ol>
+<h2 id="end-to-end-recovery-matrix">End-to-end recovery matrix</h2>
+<p>Extend <code>tests/signal_execution_harness.py</code> and the
+existing broker-boundary tests. Construct fresh runtimes with persisted
+records. Recreate both cold startup and same-process reconnect.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Scenario</th>
+<th>Required observation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fill, commission or status arrives during startup or a sync
+await</td>
+<td>No callback hold. One application, fresh comparison and no stale
+success.</td>
+</tr>
+<tr>
+<td>Crash before prepare, after each target or around the final
+marker</td>
+<td>Replay restores the exact state where possible. Any undurable gap
+remains subject to broker evidence and the documented audit limit.</td>
+</tr>
+<tr>
+<td>Delayed commission, disabled blotter or optional output failure</td>
+<td>A known fee is retained. Only required writes block eviction. An
+absent order’s commission is ignored.</td>
+</tr>
+<tr>
+<td>Two known offsetting execution gaps, then two unknown offline
+trades</td>
+<td>The first prevents success until resolved. The second can pass
+operational sync and appears in the Flex audit.</td>
+</tr>
+<tr>
+<td>Unmatched genuine live fill, intentional reduction or partial
+cancellation</td>
+<td>Trading stops for review. A verified full manual close clears the
+correct target and exits.</td>
+</tr>
+<tr>
+<td>Known missing stop across retries</td>
+<td>Preserve evidence, use one IB refresh, then one configured Flex
+query. Test both a blank and an exact reference.</td>
+</tr>
+<tr>
+<td>Opposing signals, concurrent expiries, BAG then legs, roll
+restart</td>
+<td>Logical owners, target transfer, physical totals and translated
+stops agree after every transition.</td>
+</tr>
+<tr>
+<td>Reset, explicit clear and emergency reset</td>
+<td>No stale execution resurrects cleared exposure. Ordinary reset
+requires terminal prior orders, complete liquidation and fresh flat
+confirmation. Emergency reset never clears Book.</td>
+</tr>
+<tr>
+<td>Writer failure, rejected insert, cancelled sync, repeated reconnect
+or shutdown</td>
+<td>No false acknowledgement, duplicate timer, automatic re-enablement
+or abandoned critical write.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="acceptance-and-release-checklist">Acceptance and release
+checklist</h2>
+<ul>
+<li>Add <code>tests/test_bounded_recovery.py</code>. Run
+<code>.venv/bin/python -m pytest tests/test_bounded_recovery.py tests/test_signal_execution_end_to_end.py tests/test_contract_execution_end_to_end.py tests/test_roll_end_to_end.py tests/test_bracket_recovery.py tests/test_broker_parity.py tests/test_components_migration.py</code>,
+then all shared checks in stage 01. Record actual results and any
+skipped environment-dependent measurements.</li>
+<li>Check every public example, root and component guide,
+storage/configuration guide, terminology and conversion instructions
+against the final code. Remove claims that Book restores terminal
+history, that fills rebuild current positions or that blotter guarantees
+completeness. Include troubleshooting for outstanding orders and review
+conditions.</li>
+<li>Before a later deployment, verify the intended username, client ID,
+account, execution mode, selector membership, fresh target, backup,
+query coverage and report time zone. Verify representative generated
+references survive a round trip through the intended Flex profile. Keep
+automatic Flex recovery disabled until verified.</li>
+<li>Reconcile, settle, flush and stop the old runtime. Review a new
+dry-run against the actual legacy collection. Resolve discrepancies
+before a separately authorized conversion. Verify target readback, cold
+restore, pending work, broker open orders, positions and protection
+before permitting strategy work. Never run two writers.</li>
+<li>If verification fails before any new trading, preserve both
+databases and recheck the broker before considering the old runtime.
+After any new order or fill, the old snapshot is stale. Disable trading,
+preserve evidence and reconcile the intervening activity before any
+rollback. Never point the old runtime at the new schema.</li>
+</ul>
+
+</body>
+</html>
