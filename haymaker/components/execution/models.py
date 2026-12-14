@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -113,25 +112,6 @@ class ExecutionModel(Atom, ABC):
     def recover(self) -> None:
         """Resume persisted work after startup."""
 
-    def _defer(self, callback: Any, *args: Any) -> None:
-        """Run convergence after current broker-event callbacks settle."""
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            callback(*args)
-            return
-
-        def converge() -> None:
-            try:
-                callback(*args)
-            except Exception as exc:
-                self.controller.disable_trading(
-                    f"Deferred execution failed for {self.name}: {exc}"
-                )
-
-        loop.call_soon(converge)
-
     def _notify_target_reached(self, target: PositionTarget) -> None:
         """Emit once per live accepted setpoint, after its Book projection settles."""
         identity = target.signal_key or target.contract.conId
@@ -139,19 +119,6 @@ class ExecutionModel(Atom, ABC):
         if self._reached.get(identity) != version:
             self._reached[identity] = version
             self.targetReachedEvent.emit(target)
-
-    def _bind_once(
-        self,
-        trade: ibi.Trade,
-        *,
-        filled: Any,
-        cancelled: Any,
-    ) -> None:
-        """Bind callbacks once for the current live Trade object."""
-
-        self.book.bind_order_events(
-            trade, id(self), filledEvent=filled, cancelledEvent=cancelled
-        )
 
 
 class SerialTargetExecutionModel(ExecutionModel):
@@ -228,7 +195,7 @@ class SerialTargetExecutionModel(ExecutionModel):
     def recover(self) -> None:
         """Resume persisted concrete targets, rebinding active broker work."""
         for state in self.book.targets.all(self.name):
-            for info in self.book.orders.active(
+            for info in self.book.orders.outstanding_adjustments(
                 contract=state.contract, role=StandardOrderRole.TARGET_ADJUSTMENT
             ):
                 self._bind_adjustment(info.trade)
@@ -236,10 +203,9 @@ class SerialTargetExecutionModel(ExecutionModel):
 
     def _bind_adjustment(self, trade: ibi.Trade) -> None:
         """Resume convergence after the broker's current adjustment terminates."""
-        self._bind_once(
-            trade,
-            filled=lambda _trade: self._defer(self._converge, trade.contract),
-            cancelled=lambda _trade: self._defer(self._converge, trade.contract),
+        contract = trade.contract
+        self.controller.bind_adjustment(
+            trade, id(self), lambda: self._converge(contract)
         )
 
     def _converge(self, contract: ibi.Contract) -> None:
@@ -248,7 +214,7 @@ class SerialTargetExecutionModel(ExecutionModel):
             or self.book.rolls.for_contract(contract) is not None
         ):
             return
-        if self.book.orders.active(
+        if self.book.orders.outstanding_adjustments(
             contract=contract, role=StandardOrderRole.TARGET_ADJUSTMENT
         ):
             return

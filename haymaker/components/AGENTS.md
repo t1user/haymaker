@@ -121,6 +121,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   when a completed order has already left Book. A recovered Flex execution
   does not emit a Trade event. Recover protection and convergence from
   reconciled Book state even when the original Trade still says Submitted.
+- Use `book.orders.outstanding_adjustments` to reserve a target through
+  unconfirmed cancellation and missing execution details. Fees and write
+  confirmations alone do not delay convergence. Bind through Controller so
+  either late execution accounting or a successful sync resumes the current
+  target. Protect a completed OPEN before acting on a pending reversal.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct

@@ -388,3 +388,23 @@ async def test_invalid_or_stale_decision_leaves_accepted_target(position):
         "atr": 5,
         "metadata": {},
     }
+
+
+async def test_split_open_and_close_protect_before_reversal(position):
+    runtime, broker, signal, model, _ = position
+    signal.onData(observation(1))
+    (entry,) = broker.submitted
+    signal.onData(observation(-1))
+    opening = await broker.fill(entry, withhold_execution=True)
+    assert broker.submitted == [entry]
+    await broker.deliver_execution(entry, opening)
+    assert [
+        runtime.book.orders.by_id(t.order.orderId).role for t in broker.submitted
+    ] == ["OPEN", "STOP_LOSS", "TAKE_PROFIT", "CLOSE"]
+    close = broker.submitted[-1]
+    closing = await broker.fill(close, withhold_execution=True)
+    assert len(broker.submitted) == 4
+    await broker.deliver_execution(close, closing)
+    assert len(broker.submitted) == 5
+    assert broker.submitted[-1].order.action == "SELL"
+    assert broker.submitted[-1].order.totalQuantity == 2

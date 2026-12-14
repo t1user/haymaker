@@ -21,6 +21,11 @@ from test_flex_recovery import missing
 
 from haymaker.blotter import Blotter
 from haymaker.book import Book, OrderInfo
+from haymaker.components import (
+    BracketExecutionModel,
+    FixedStop,
+    TakeProfitAsStopMultiple,
+)
 from haymaker.controller import Controller
 from haymaker.controller.controller import SyncOutcome
 from haymaker.details_processor import Details
@@ -265,6 +270,7 @@ async def test_cancelled_sync_then_cold_restart(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not controller.broker_ready
+    assert not broker.openTrades()
     assert not runtime.book.orders.by_id(1)
     fresh = broker.restarted()
     monkeypatch.setattr(fresh, "isConnected", lambda: True)
@@ -273,6 +279,15 @@ async def test_cancelled_sync_then_cold_restart(
     )
     new = atom_runtime_factory(ib=fresh, book_=restored)
     restarted = new.bind_controller(Controller(trader=new.trader))
+    new.contract_registry.details.data[entry.contract] = Mock(
+        minTick=0.25, is_open=Mock(return_value=True)
+    )
+    BracketExecutionModel(
+        "alpha",
+        name="brackets",
+        stop=FixedStop(2),
+        take_profit=TakeProfitAsStopMultiple(2, 2),
+    )
     for _ in range(2):
         assert await restarted.sync() is SyncOutcome.OK
         assert restored.positions.filled_quantity(entry.contract) == 2

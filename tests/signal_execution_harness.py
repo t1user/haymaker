@@ -131,6 +131,7 @@ class PositionBroker(ibi.IB):
         *,
         notify_filled: bool = True,
         notify_events: bool = True,
+        withhold_execution: bool = False,
         price: float = 100,
     ) -> ibi.Fill:
         """Execute shares and OCA, optionally withholding all events while offline."""
@@ -170,10 +171,14 @@ class PositionBroker(ibi.IB):
             sum(item.execution.shares * item.execution.price for item in trade.fills)
             / trade.orderStatus.filled
         )
+        if withhold_execution:
+            trade.fills.pop()
         if notify_events:
-            self.execDetailsEvent.emit(trade, fill)
+            if not withhold_execution:
+                self.execDetailsEvent.emit(trade, fill)
             self.orderStatusEvent.emit(trade)
-            trade.fillEvent.emit(trade, fill)
+            if not withhold_execution:
+                trade.fillEvent.emit(trade, fill)
         await settle_events()
         if complete:
             if trade.order.ocaGroup:
@@ -184,6 +189,13 @@ class PositionBroker(ibi.IB):
                 trade.filledEvent.emit(trade)
         await settle_events()
         return fill
+
+    async def deliver_execution(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
+        """Deliver a withheld execution without repeating status or broker movement."""
+        trade.fills.append(fill)
+        self.execDetailsEvent.emit(trade, fill)
+        trade.fillEvent.emit(trade, fill)
+        await settle_events()
 
     async def commission(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Deliver a delayed commission without changing broker quantity."""

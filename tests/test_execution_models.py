@@ -967,7 +967,7 @@ def test_router_blocks_unroutable_active_adjustment(
     assert "cannot be routed: No ExecutionModel matched" in caplog.text
 
 
-def test_router_suppresses_live_model_change_until_order_is_terminal(
+async def test_router_suppresses_live_model_change_until_order_is_accounted(
     execution_runtime,
     caplog,
 ):
@@ -997,8 +997,11 @@ def test_router_suppresses_live_model_change_until_order_is_terminal(
     assert "target suppressed" in caplog.text
 
     working.orderStatus.status = ibi.OrderStatus.Filled
+    controller.onOrderStatusEvent(working)
     router.onData(flatten)
-
+    assert other.accepted == []
+    apply_fill(controller, working, working.order.totalQuantity)
+    router.onData(flatten)
     assert other.accepted == [flatten]
 
 

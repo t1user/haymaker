@@ -201,3 +201,56 @@ async def test_manual_close_reserves_only_one_expiry(contract_execution, monkeyp
     assert await runtime.controller.sync()
     assert not runtime.book.safety.pending()
     assert model.accept(PositionTarget(contract=first.contract, target_quantity=1))
+
+
+@pytest.mark.parametrize("delivery", ["live", "history", "missing", "cancel"])
+async def test_adjustment_waits_for_execution(
+    contract_execution, monkeypatch, delivery
+):
+    runtime, broker, portfolio, model, _ = contract_execution
+    reached = []
+    model.targetReachedEvent += reached.append
+    portfolio.onData(signal("alpha", 101, 2))
+    (first,) = broker.submitted
+    partial = delivery == "cancel"
+    item = await broker.fill(first, 1 if partial else 2, withhold_execution=True)
+    if partial:
+        broker.cancelOrder(first.order)
+        await settle_events()
+    assert broker.submitted == [first] and not reached
+    assert runtime.book.positions.filled_quantity(first.contract) == 0
+    assert runtime.book.orders.outstanding_adjustments(contract=first.contract)
+    if delivery != "live":
+        portfolio.onData(signal("alpha", 101, 3))
+        assert broker.submitted == [first]
+    if delivery in {"history", "missing"}:
+        monkeypatch.setattr(broker, "isConnected", lambda: True)
+        runtime.controller.sync_resync_delay = 0
+
+        async def history():
+            if delivery == "history":
+                first.fills.append(item)
+            return list(first.fills)
+
+        monkeypatch.setattr(broker, "reqExecutionsAsync", history)
+        outcome = await runtime.controller.sync()
+        await settle_events()
+        if delivery == "missing":
+            assert not outcome
+            await broker.deliver_execution(first, item)
+            assert broker.submitted == [first] and not reached
+            return
+        assert outcome
+    else:
+        await broker.deliver_execution(first, item)
+    assert all(
+        info.orderId != first.order.orderId
+        for info in runtime.book.orders.outstanding_adjustments()
+    )
+    if delivery == "live":
+        assert broker.submitted == [first]
+        assert [t.target_quantity for t in reached] == [2]
+    else:
+        assert not reached
+        assert len(broker.submitted) == 2
+        assert broker.submitted[1].order.totalQuantity == (2 if partial else 1)

@@ -541,6 +541,7 @@ class BracketExecutionModel(ExecutionModel):
             and (
                 state.filled_quantity
                 or self.book.orders.active(signal_key=self.signal_key)
+                or self.book.orders.outstanding_adjustments(signal_key=self.signal_key)
             )
         ):
             raise ValueError(
@@ -573,7 +574,9 @@ class BracketExecutionModel(ExecutionModel):
                     f"Persisted signal {self.signal_key!r} requires missing "
                     f"model {state.execution_model_name!r}"
                 )
-            for info in self.book.orders.active(signal_key=self.signal_key):
+            for info in self.book.orders.outstanding_adjustments(
+                signal_key=self.signal_key
+            ):
                 if info.execution_model_name != self.name:
                     continue
                 if info.role == StandardOrderRole.OPEN:
@@ -658,13 +661,10 @@ class BracketExecutionModel(ExecutionModel):
             for info in orders
         ):
             raise RuntimeError("Unresolved order evidence prevents initial brackets")
-        if self.book.rolls.for_signal(self.signal_key) is not None or any(
-            info.role == StandardOrderRole.STOP_LOSS
-            or (
-                info.active
-                and info.role in {StandardOrderRole.OPEN, StandardOrderRole.CLOSE}
-            )
-            for info in orders
+        if (
+            self.book.rolls.for_signal(self.signal_key) is not None
+            or self.book.orders.outstanding_adjustments(signal_key=self.signal_key)
+            or any(info.role == StandardOrderRole.STOP_LOSS for info in orders)
         ):
             return None
         return state, orders
@@ -727,16 +727,7 @@ class BracketExecutionModel(ExecutionModel):
             or accepted.execution_model_name != self.name
         ):
             return
-        active_adjustments = tuple(
-            info
-            for info in self.book.orders.active(signal_key=self.signal_key)
-            if info.role
-            in {
-                StandardOrderRole.OPEN,
-                StandardOrderRole.CLOSE,
-            }
-        )
-        if active_adjustments:
+        if self.book.orders.outstanding_adjustments(signal_key=self.signal_key):
             return
         current = state.filled_quantity
         target = accepted.target_quantity
@@ -843,20 +834,15 @@ class BracketExecutionModel(ExecutionModel):
     def _bind_entry(self, trade: ibi.Trade) -> None:
         """Restore entry-fill bracket creation and cancellation handling."""
 
-        self._bind_once(
-            trade,
-            filled=self._on_entry_filled,
-            cancelled=lambda _trade: self._defer(self._converge),
-        )
+        info = self.book.orders.match_trade(trade)
+        if info is not None:
+            order_id, position_id = info.orderId, info.position_id
+            self.controller.bind_adjustment(
+                trade, id(self), lambda: self._complete_entry(order_id, position_id)
+            )
 
     def _bind_convergence(self, trade: ibi.Trade) -> None:
-        """Restore convergence after a close completes or is cancelled."""
-
-        self._bind_once(
-            trade,
-            filled=lambda _trade: self._defer(self._converge),
-            cancelled=lambda _trade: self._defer(self._converge),
-        )
+        self.controller.bind_adjustment(trade, id(self), self._converge)
 
     def _active_signal_oca_options(self) -> dict[str, Any]:
         """Return the shared OCA identity of this position's active brackets."""
@@ -879,15 +865,6 @@ class BracketExecutionModel(ExecutionModel):
             )
         return {"ocaGroup": groups.pop(), "ocaType": self.oca_type}
 
-    def _on_entry_filled(self, trade: ibi.Trade) -> None:
-        """Run initial installation after Controller's fill accounting settles."""
-
-        if trade.filled() < trade.order.totalQuantity:
-            return
-        info = self.book.orders.match_trade(trade)
-        if info is not None and info.trade is trade:
-            self._defer(self._complete_entry, info.orderId, info.position_id)
-
     def _complete_entry(self, order_id: int, position_id: str | None) -> None:
         """Install protection before resuming a newer close or reversal target."""
         state = self.book.positions.for_signal(self.signal_key)
@@ -897,14 +874,14 @@ class BracketExecutionModel(ExecutionModel):
             info = self.book.orders.by_id(order_id)
             if info is None:
                 self.recover_protection()
-            else:
+            elif info.execution_trade().orderStatus.status == ibi.OrderStatus.Filled:
                 self.ensure_entry_brackets(info.trade)
         except Exception as exc:
             self.controller.disable_trading(
                 f"Initial bracket installation failed for {self.signal_key!r}: {exc}"
             )
             return
-        self._defer(self._converge)
+        self._converge()
 
     def ensure_entry_brackets(self, entry_trade: ibi.Trade) -> None:
         """Install missing initial protection using accounted entry executions.

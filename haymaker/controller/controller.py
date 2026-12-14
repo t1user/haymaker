@@ -126,6 +126,9 @@ class Controller(Atom):
     _restart_before_correction: bool = True
     _sync_abort_event: asyncio.Event | None = field(default=None, repr=False)
     _future_roll_timer: ev.Event | None = field(default=None, init=False, repr=False)
+    _adjustment_callbacks: dict[int, dict[object, Callable[[], None]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _protection_recovery: dict[str, Callable[[], None]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -309,6 +312,7 @@ class Controller(Atom):
     def suspend_broker_work(self) -> None:
         """Defer roll discovery until reconciliation completes again."""
         self.broker_generation += 1
+        self._adjustment_callbacks.clear()
         self._broker_ready = False
 
     def verify_broker_account(
@@ -498,7 +502,11 @@ class Controller(Atom):
         async with self._sync_lock:
             if self._trading_disabled:
                 return SyncOutcome.FAILED
-            return await self._sync_attempts()
+            outcome = await self._sync_attempts()
+        if outcome is SyncOutcome.OK:
+            for order_id in tuple(self._adjustment_callbacks):
+                self._resume_adjustment(order_id)
+        return outcome
 
     def sync_interrupted(self) -> SyncOutcome | None:
         """Return the reason a pass cannot use its broker snapshot."""
@@ -869,7 +877,14 @@ class Controller(Atom):
                     f"Unexplained live execution orderId={trade.order.orderId}"
                 )
             else:
+                waiting = (
+                    info.orderId in self._adjustment_callbacks
+                    and info.terminal
+                    and info.execution_gap()
+                )
                 self.register_position(trade, fill)
+                if waiting:
+                    self._resume_adjustment(info.orderId)
         except (ValueError, TypeError) as exc:
             self.disable_trading(str(exc))
             if isinstance(exc, OrderIdentityError):
@@ -889,6 +904,58 @@ class Controller(Atom):
         self.check_commission_completion(info)
         if live and info.role == StandardOrderRole.MANUAL:
             self._schedule_manual_check(info)
+
+    def bind_adjustment(
+        self, trade: ibi.Trade, owner: object, callback: Callable[[], None]
+    ) -> None:
+        """Resume an adjustment owner after both termination and accounting.
+
+        Keep the callback across a Trade rebind or eviction during sync.
+        Workload startup rebinds outstanding orders after a disconnect.
+        """
+        order_id = trade.order.orderId
+        self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
+
+        def completed(_trade: ibi.Trade) -> None:
+            self._resume_adjustment(order_id)
+
+        self.book.bind_order_events(
+            trade, owner, filledEvent=completed, cancelledEvent=completed
+        )
+
+    def _resume_adjustment(self, order_id: int) -> None:
+        if order_id not in self._adjustment_callbacks:
+            return
+
+        def resume() -> None:
+            if (
+                self._trading_disabled
+                or self._sync_lock.locked()
+                or self.reset
+                or self.zero
+                or self.nuke
+            ):
+                return
+            if self._sync_abort_event is not None and self._sync_abort_event.is_set():
+                return
+            info = self.book.orders.by_id(order_id)
+            if info is not None and info.unsettled:
+                return
+            for callback in self._adjustment_callbacks.pop(order_id, {}).values():
+                try:
+                    callback()
+                except Exception as exc:
+                    self.disable_trading(
+                        f"Deferred adjustment failed for orderId={order_id}: {exc}"
+                    )
+                    return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            resume()
+        else:
+            loop.call_soon(resume)
 
     def _schedule_manual_check(self, info: OrderInfo) -> None:
         close = self.book.safety.for_contract(info.trade.contract)
@@ -1073,22 +1140,11 @@ class Controller(Atom):
     ) -> tuple[OrderInfo, ...]:
         """Return only orders whose completion can converge this target."""
 
-        roles = {
-            StandardOrderRole.OPEN,
-            StandardOrderRole.CLOSE,
-            StandardOrderRole.TARGET_ADJUSTMENT,
-        }
-        if target.signal_key is None:
-            orders = self.book.orders.active(
-                contract=target.contract,
-                execution_model_name=execution_model_name,
-            )
-        else:
-            orders = self.book.orders.active(
-                signal_key=target.signal_key,
-                execution_model_name=execution_model_name,
-            )
-        return tuple(info for info in orders if info.role in roles)
+        return self.book.orders.outstanding_adjustments(
+            contract=target.contract if target.signal_key is None else None,
+            signal_key=target.signal_key,
+            execution_model_name=execution_model_name,
+        )
 
     def _target_is_latest(
         self, target: PositionTarget, execution_model_name: str

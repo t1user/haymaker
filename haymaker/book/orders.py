@@ -415,6 +415,16 @@ class OrderInfo:
         return quantity < self.required_quantity
 
     @property
+    def unsettled(self) -> bool:
+        """Whether broker activity or execution evidence still blocks new work."""
+        return bool(
+            self.review_reason
+            or self.discrepancy
+            or not self.terminal
+            or self.execution_gap()
+        )
+
+    @property
     def terminal(self) -> bool:
         """Full execution evidence can resolve an absence without an IB status."""
         return self.trade.isDone() or self.execution_resolution is not None
@@ -992,6 +1002,30 @@ class OrderStore:
             active_only=True,
         )
 
+    def outstanding_adjustments(
+        self,
+        *,
+        signal_key: str | None = None,
+        contract: ibi.Contract | None = None,
+        role: str | None = None,
+        execution_model_name: str | None = None,
+    ) -> tuple[OrderInfo, ...]:
+        """Find adjustments still working or awaiting execution accounting.
+
+        Filter by signal or concrete Contract and optionally by role and owner.
+        A pending fee or write alone does not reserve the target.
+        """
+        return tuple(
+            info
+            for info in self.query(
+                signal_key=signal_key,
+                contract=contract,
+                role=role,
+                execution_model_name=execution_model_name,
+            )
+            if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT"} and info.unsettled
+        )
+
     def owner_for_contract(
         self,
         contract: ibi.Contract,
@@ -1012,9 +1046,11 @@ class OrderStore:
         """
 
         con_id = qualified_contract(contract).conId
+        orders = (
+            self.outstanding_adjustments if role == "TARGET_ADJUSTMENT" else self.active
+        )
         candidates = {
-            info.execution_model_name
-            for info in self.active(contract=contract, role=role)
+            info.execution_model_name for info in orders(contract=contract, role=role)
         }
         return self._one_active_order_model(candidates, f"conId={con_id}")
 

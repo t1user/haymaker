@@ -152,7 +152,9 @@ class ExecutionRouter(Atom):
     def _working_order_block_reason(self) -> str | None:
         """Check active contract adjustments against the current routing rules."""
         grouped: dict[int, list[OrderInfo]] = {}
-        for info in self.book.orders.active(role=StandardOrderRole.TARGET_ADJUSTMENT):
+        for info in self.book.orders.outstanding_adjustments(
+            role=StandardOrderRole.TARGET_ADJUSTMENT
+        ):
             if info.signal_key is not None:
                 return f"Active TARGET_ADJUSTMENT orderId={info.orderId} has signal attribution"
             grouped.setdefault(info.trade.contract.conId, []).append(info)
@@ -180,7 +182,7 @@ class ExecutionRouter(Atom):
 
         assignments: list[ContractTarget] = []
         for state in self.book.targets.all():
-            if self.book.orders.active(
+            if self.book.orders.outstanding_adjustments(
                 contract=state.contract,
                 role=StandardOrderRole.TARGET_ADJUSTMENT,
             ):
