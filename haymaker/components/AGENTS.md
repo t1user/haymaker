@@ -203,6 +203,9 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Save old exit terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
   Release temporary state with final target transfers and retain schedule markers.
+- Add the signed spread once to absolute exit prices, including fixed
+  stop prices, triggers and any explicit trailing stop level. Keep distances
+  and offsets unchanged, including TRAIL `auxPrice`.
 - After movement, replace protection; the new critical stop must be active
   before roll completion, while take-profit replacement is optional.
 

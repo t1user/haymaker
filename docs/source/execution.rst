@@ -751,6 +751,12 @@ adjustment. After moving a position, the executor cancels its old protection and
 installs an active replacement stop before advancing. Take-profit replacement
 is optional and best effort.
 
+The signed spread is the new expiry's price minus the old expiry's price.
+The executor adds it once to fixed stop and limit prices, explicit trailing
+stop levels, triggers and adjusted stop prices. Trailing distances, percentages
+and offsets stay unchanged. A normal roll preserves the working trail level
+when IB supplies it.
+
 Before submitting work, bracket rolling waits for OPEN/CLOSE orders of all
 unprocessed signals, then refreshes their quantities and net allocation from
 Book. Positions that closed while waiting are skipped; changed position identity

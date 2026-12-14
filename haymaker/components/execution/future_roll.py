@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from functools import partial
 from itertools import combinations
 from math import isclose, isnan
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
 import eventkit as ev  # type: ignore
@@ -1170,10 +1170,18 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 * info.params["sl_points"],
                 info.params["min_tick"],
             )
-        for field_name in ("lmtPrice", "trailStopPrice", "adjustedStopPrice"):
-            if options.get(field_name):
-                options[field_name] += roll_price
+        _translate_exit_prices(options, roll_price)
         return ibi.Order(**options)
+
+
+def _translate_exit_prices(options: dict[str, Any], spread: float) -> None:
+    """Translate absolute prices once. TRAIL auxPrice is a distance."""
+    fields = ["lmtPrice", "trailStopPrice", "triggerPrice", "adjustedStopPrice"]
+    if options.get("orderType") in {"STP", "STP LMT"}:
+        fields.append("auxPrice")
+    for name in fields:
+        if options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE:
+            options[name] += spread
 
 
 __all__ = [

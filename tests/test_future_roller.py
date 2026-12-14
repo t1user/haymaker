@@ -1074,7 +1074,8 @@ def test_restart_roll_without_terminal_history(
     assert not resumed.recover()
     assert len(controller.trades) == 4
     replacement, profit = controller.trades[-2:]
-    assert replacement.order.auxPrice == stop.order.auxPrice
+    assert stop.order.auxPrice == 2.5
+    assert replacement.order.auxPrice == 3.75
     assert profit.order.lmtPrice == 13.25
     assert replacement.order.ocaGroup == profit.order.ocaGroup != stop.order.ocaGroup
     assert replacement.order.totalQuantity == profit.order.totalQuantity == 2
@@ -1290,3 +1291,33 @@ async def test_signed_roll_movements_with_unrelated_holder(
         lambda: book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
     )
     check(0, 3 + short)
+
+
+@pytest.mark.parametrize("side,spread", [("SELL", 1.25), ("BUY", -1.25)])
+@pytest.mark.parametrize("kind", ["STP", "STP LMT", "TRAIL", "FIX PEGGED"])
+def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
+    original = ibi.Order(
+        orderId=10,
+        permId=11,
+        action=side,
+        totalQuantity=2,
+        orderType=kind,
+        auxPrice=2.5,
+        triggerPrice=5,
+        adjustedStopPrice=4,
+        adjustedTrailingAmount=1.5,
+        trailStopPrice=0,
+        lmtPriceOffset=0.25,
+    )
+    terms = ProtectionTerms(
+        original, {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25}
+    )
+    new = SignalFutureRollExecutor._replacement_order(terms, spread, "new")
+    assert new.action == side and new.totalQuantity == 2
+    assert new.orderId == new.permId == 0
+    assert new.orderType == ("TRAIL" if kind == "FIX PEGGED" else kind)
+    assert new.auxPrice == (2.5 + spread if kind.startswith("STP") else 2.5)
+    assert new.triggerPrice == 5 + spread and new.adjustedStopPrice == 4 + spread
+    assert new.trailStopPrice == spread and new.adjustedTrailingAmount == 1.5
+    assert new.lmtPrice == ibi.util.UNSET_DOUBLE and new.lmtPriceOffset == 0.25
+    assert original.triggerPrice == 5 and original.trailStopPrice == 0
