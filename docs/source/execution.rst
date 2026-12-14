@@ -1353,9 +1353,11 @@ The converter accepts strategy snapshots, orders and blotter records produced
 by ``dev``. It refuses component Book records as source input. It preserves
 Trade diagnostics and fill/commission evidence from the source Trade records.
 
-Legacy conversion preserves the latest authoritative quantity, direction block,
-position identity and original bracket inputs, with ``legacy:<signal_key>`` model
-names. The adapted strategy must use those names and the same signal keys.
+Legacy conversion preserves the latest authoritative quantity and applicable
+direction block. A held signal retains its position identity, Contract and
+bracket inputs. A flat signal starts with a zero target and no pending entry.
+Its next entry gets a new identity and uses the new target's inputs.
+Converted models use ``legacy:<signal_key>`` names. The adapted strategy must use those names and the same signal keys.
 Settled targets equal held quantities. Converted orders retain historical fill evidence
 and legacy accounting keys. Book takes the reconciled quantity directly from
 the snapshot. Newer or explicitly unaccounted fills,

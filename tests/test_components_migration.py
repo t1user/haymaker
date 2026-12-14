@@ -169,9 +169,19 @@ def test_latest_strategy_conversion_preserves_position_and_lock():
 
     assert states[0]["state_type"] == "signal_execution"
     assert states[0]["signal_key"] == "alpha"
-    assert states[0]["position_id"] == "position"
-    assert states[0]["blocked_direction"] == -1
-    assert states[0]["protection_inputs"] == {"atr": 5}
+    state = states[0]
+    assert (
+        state["position_id"]
+        is state["pending_contract"]
+        is state["target_contract"]
+        is None
+    )
+    assert state["blocked_direction"] == -1
+    assert state["protection_inputs"] == state["target_protection_inputs"] == {}
+    assert state["target_created_at"] == timestamp
+    assert not state["positions"] and state["target_quantity"] == 0
+    assert state["entry_price"] is state["entry_contract"] is None
+    assert not state["stop_installed"]
 
 
 def test_latest_strategy_conversion_recovers_custom_bracket_field():
@@ -1041,3 +1051,60 @@ def test_readback_refuses_corruption_or_source_drift(monkeypatch, drift):
         ]
         == 0
     )
+
+
+async def test_settled_flat_conversion_starts_new_short_with_fresh_inputs(
+    atom_runtime_factory, order_saver, state_saver
+):
+    from signal_execution_harness import PositionBroker
+    from haymaker.components import (
+        BracketExecutionModel,
+        FixedStop,
+        PositionTarget,
+        TargetIntent,
+    )
+    from haymaker.controller import Controller
+
+    client = migration_client()
+    snapshot = client["legacy"]["strategies"].documents[0]
+    snapshot["alpha"].update(position=0, lock=1, params={"open": {"atr": 5}})
+    old_stop = client["legacy"]["orders"].documents[1]
+    stop = decode_tree(old_stop["trade"])
+    stop.orderStatus.status = ibi.OrderStatus.Cancelled
+    old_stop["trade"] = tree(stop)
+    before = deepcopy(snapshot)
+    first = convert_latest_strategy_snapshot(snapshot, source_database="legacy")
+    apply_fake(client)
+    assert snapshot == before
+    assert first == convert_latest_strategy_snapshot(snapshot, source_database="legacy")
+    for row in client["fresh"]["state"].documents:
+        state_saver.save(row)
+    for row in client["fresh"]["orders"].documents:
+        assert row["position_id"] == "position"
+        order_saver.save(row)
+    book = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    broker = PositionBroker()
+    runtime = atom_runtime_factory(ib=broker, book_=book)
+    runtime.bind_controller(Controller(trader=runtime.trader))
+    model = BracketExecutionModel("alpha", name="legacy:alpha", stop=FixedStop(2))
+    model.recover()
+    assert not broker.submitted
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=stop.contract,
+            target_quantity=-1,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 12},
+        )
+    )
+    (entry,) = broker.submitted
+    info = book.orders.by_id(entry.order.orderId)
+    assert info.position_id and info.position_id != "position"
+    assert info.params["atr"] == 12
+    assert book.positions.blocked_direction("alpha") == 1
+    await broker.fill(entry, price=100)
+    assert book.positions.blocked_direction("alpha") is None
+    assert broker.submitted[1].order.auxPrice == 124

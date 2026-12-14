@@ -249,8 +249,16 @@ def convert_latest_strategy_snapshot(
         quantity = float(state.get("position", 0.0))
         lock = state.get("lock")
         blocked_direction = int(lock) if not quantity and lock in (-1, 1) else None
-        params = dict(state.get("params") or {})
-        protection_inputs = _legacy_protection_inputs(params)
+        if quantity:
+            position_id = state.get("position_id") or None
+            protection_inputs = _legacy_protection_inputs(
+                dict(state.get("params") or {})
+            )
+        else:
+            # A settled flat snapshot can still describe its previous entry.
+            contract = None
+            position_id = None
+            protection_inputs = {}
         migration = provenance(
             source_database=source_database,
             source_collection=source_collection,
@@ -282,24 +290,21 @@ def convert_latest_strategy_snapshot(
                     if quantity
                     else []
                 ),
-                "pending_contract": (
-                    tree(contract) if not quantity and contract else None
-                ),
+                "pending_contract": None,
                 "fill_recovery_cutoff": None,
                 "target_quantity": quantity,
                 "target_created_at": snapshot_time,
-                "target_contract": tree(contract),
+                "target_contract": tree(contract) if quantity else None,
                 "target_metadata": {},
                 "target_protection_inputs": tree(protection_inputs),
-                "position_id": state.get("position_id") or None,
+                "position_id": position_id,
                 "blocked_direction": blocked_direction,
                 "protection_inputs": tree(protection_inputs),
                 "entry_contract": None,
                 "entry_quantity": 0,
                 "entry_price": None,
                 "stop_installed": bool(quantity)
-                and (signal_key, state.get("position_id"))
-                in (installed_stops or set()),
+                and (signal_key, position_id) in (installed_stops or set()),
                 "updated_at": snapshot_time,
                 "revision": migration["migration_key"],
                 **migration,
