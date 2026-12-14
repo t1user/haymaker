@@ -21,6 +21,16 @@ from haymaker.controller.sync_coordinator import SyncCoordinator
 from haymaker.controller.sync_routines import OrderSync
 
 
+def completed_order(original, status, quantity=ibi.util.UNSET_DOUBLE):
+    wrapper = ibi.IB().wrapper
+    wrapper._results["completedOrders"] = []
+    order = deepcopy(original.order)
+    order.orderId = 0
+    order.filledQuantity = quantity
+    wrapper.completedOrder(original.contract, order, ibi.OrderState(status=status))
+    return wrapper._results["completedOrders"][0]
+
+
 def reporting(runtime):
     blotter = Blotter(save_immediately=False, saver=Mock())
     runtime.book.blotter = blotter
@@ -559,26 +569,23 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     original.order.clientId = 4
     original.order.orderRef = "saved"
     book.save_order(order_info(original, signal_key=None))
-    terminal = deepcopy(original)
-    terminal.order.orderId = terminal.orderStatus.orderId = 0
+    terminal = completed_order(original, "Filled")
+    terminal.order.totalQuantity = 0
     terminal.order.orderRef = ""
-    terminal.orderStatus.status = "Filled"
-    terminal.orderStatus.filled = 1
-    terminal.orderStatus.remaining = 0
     item = fill(terminal)
     item.execution.clientId = 4
     expected = deepcopy(item.execution)
-    terminal.fills.append(item)
     broker = Mock(spec=ibi.IB)
-    broker.trades.return_value = [deepcopy(original) if completed else terminal]
-    broker.openTrades.return_value = broker.fills.return_value = []
+    broker.trades.return_value = [] if completed else [terminal]
+    broker.openTrades.return_value = []
+    broker.fills.return_value = [item]
     sync = OrderSync(broker, book).run()
     if completed:
         sync.resolve_completed_trades([terminal])
     assert sync.done == [terminal]
     assert terminal.order.orderId == 81586
     assert terminal.order.orderRef == "saved"
-    assert sync.recovered_terminal_fills
+    assert sync.recovered_fills
     assert book.orders.by_id(81586) is None
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
@@ -800,34 +807,41 @@ async def test_manual_close_rejects_unverified_exposure(controller_runtime, prob
     assert not trader.cancelled
 
 
+@pytest.mark.parametrize("source", ["status", "cache", "history"])
 @pytest.mark.parametrize("returned", [0, 1, 2])
 async def test_resident_offsetting_gaps_share_one_refresh(
-    controller_runtime, monkeypatch, order_saver, state_saver, returned
+    controller_runtime, monkeypatch, order_saver, state_saver, returned, source
 ):
     runtime, controller, _ = controller_runtime
     session = []
     executions = []
     cache = []
     for key, side in enumerate(("BUY", "SELL"), 1):
-        saved = trade(order_id=key, side=side)
+        saved = trade(order_id=key, side=side, quantity=3)
         runtime.book.save_order(order_info(saved, signal_key=None))
-        # Crash after saving the cancellation but before its termination marker.
-        saved.orderStatus.status = "Cancelled"
-        row = order_saver.store["orders"][key]
-        row.update(
-            order_info(
-                saved, signal_key=None, contract_spec_key=row["contract_spec_key"]
-            ).encode()
-        )
-        observed = deepcopy(saved)
-        observed.orderStatus.filled = 1
+        if source == "status":
+            # Crash after saving the cancellation but before its termination marker.
+            saved.orderStatus.status = "Cancelled"
+            row = order_saver.store["orders"][key]
+            row.update(
+                order_info(
+                    saved, signal_key=None, contract_spec_key=row["contract_spec_key"]
+                ).encode()
+            )
+            observed = deepcopy(saved)
+            observed.orderStatus.filled = 1
+        else:
+            observed = completed_order(saved, "Cancelled", 1)
+            assert observed.orderStatus.filled == 0
         session.append(observed)
         executions.append(fill(observed, exec_id=str(key)))
     runtime.book = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
-    set_broker_state(controller, monkeypatch, trades=tuple(session))
+    history = source == "history"
+    set_broker_state(controller, monkeypatch, trades=() if history else tuple(session))
     ib = runtime.ib
+    ib.reqCompletedOrdersAsync.return_value = session
     monkeypatch.setattr(ib, "fills", lambda: cache)
     monkeypatch.setattr(ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     controller.sync_resync_delay = 0
@@ -837,6 +851,7 @@ async def test_resident_offsetting_gaps_share_one_refresh(
         assert all(not info.fills for info in runtime.book.orders.query())
         for observed in session:
             observed.orderStatus.filled = 0
+            observed.order.filledQuantity = 0
         cache.extend(executions[:returned])
         return cache
 
@@ -845,6 +860,7 @@ async def test_resident_offsetting_gaps_share_one_refresh(
         SyncOutcome.OK if returned == 2 else SyncOutcome.FAILED
     )
     ib.reqExecutionsAsync.assert_awaited_once_with()
+    assert ib.reqCompletedOrdersAsync.await_count == int(history)
     assert ib.reqPositionsAsync.await_count == 3
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
@@ -1097,17 +1113,15 @@ async def test_sync_zero_id_then_fee_only_wait(
     saved = trade(order_id=81586, perm_id=1429084320, quantity=1)
     saved.contract.symbol = "NQ"
     info = runtime.book.save_order(order_info(saved, signal_key=None))
-    terminal = deepcopy(saved)
-    terminal.order.orderId = terminal.orderStatus.orderId = 0
-    terminal.orderStatus.status = "Filled"
+    terminal = completed_order(saved, "Filled")
     item = fill(terminal)._replace(commissionReport=ibi.CommissionReport())
-    terminal.fills.append(item)
     positions = [ibi.Position("test", saved.contract, 1, 100)]
     set_broker_state(
         controller,
         monkeypatch,
         positions=tuple(positions),
         trades=() if completed else (terminal,),
+        fills=(item,),
     )
     ib = runtime.ib
     monkeypatch.setattr(ib, "reqPositionsAsync", AsyncMock(return_value=positions))
@@ -1177,3 +1191,19 @@ async def test_retired_offsets_never_reopen_on_sync(
     assert controller._trading_disabled and runtime.book.safety.review_reason
     assert not runtime.book.orders.query()
     assert len(read({"terminated": True})) == 2
+
+
+@pytest.mark.parametrize("invalid", [-1, 4, float("inf"), float("nan")])
+def test_invalid_completed_quantity_rejected(invalid):
+    with pytest.raises(ValueError):
+        order_info(completed_order(trade(quantity=3), "Cancelled", invalid))
+
+
+def test_unfilled_completed_cancellation_can_retire(book):
+    saved = trade()
+    book.save_order(order_info(saved))
+    broker = Mock(spec=ibi.IB)
+    broker.openTrades.return_value = broker.fills.return_value = []
+    broker.trades.return_value = [completed_order(saved, "Cancelled")]
+    assert not OrderSync(broker, book).run().is_error
+    assert book.orders.by_id(saved.order.orderId) is None

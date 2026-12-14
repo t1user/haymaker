@@ -1020,8 +1020,11 @@ does not reopen archived orders. Offsetting historical executions can leave
 the broker net unchanged and escape operational checks. Review those cases
 offline. An unexplained live execution still stops trading.
 
-Book retains the largest filled quantity reported for each known order.
-A ``Filled`` status requires the entire order size. A later cancellation or a
+Book retains the largest quantity reported in ``OrderStatus.filled`` or
+``Order.filledQuantity`` for each known order. A completed order can report
+a partial fill only in the latter field. IB's unset value supplies no
+evidence. A ``Filled`` status requires the entire submitted size, even if
+the response omits that size. A later cancellation or a
 lower reported quantity cannot erase that requirement. Only executions supply
 quantity and price. Explicit BAG legs must agree with the leg ratios.
 

@@ -981,7 +981,15 @@ def test_fee_only_order_and_currency_totals():
 
 
 @pytest.mark.parametrize(
-    "problem", ["mixed", "quantity", "pruned", "unaccounted_stop", "nonterminal"]
+    "problem",
+    [
+        "mixed",
+        "quantity",
+        "completed_quantity",
+        "pruned",
+        "unaccounted_stop",
+        "nonterminal",
+    ],
 )
 def test_unsettled_or_ambiguous_evidence_blocks_writes(problem):
     client = migration_client()
@@ -991,6 +999,8 @@ def test_unsettled_or_ambiguous_evidence_blocks_writes(problem):
         current.order.account = "another"
     if problem == "quantity":
         current.orderStatus.filled = 1
+    if problem == "completed_quantity":
+        current.order.filledQuantity = 1
     if problem == "pruned":
         stop["active"] = False
     if problem == "nonterminal":

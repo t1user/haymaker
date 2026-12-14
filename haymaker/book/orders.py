@@ -78,9 +78,7 @@ def commission_fills(trade: ibi.Trade) -> list[ibi.Fill] | None:
     execution then supplies quantity and price only.
     """
     quantity, _ = execution_totals(trade)
-    expected_quantity = trade.orderStatus.filled
-    if trade.orderStatus.status == ibi.OrderStatus.Filled:
-        expected_quantity = max(expected_quantity, trade.order.totalQuantity)
+    expected_quantity = OrderInfo.observed_quantity(trade)
     if (
         quantity <= 0
         or quantity < expected_quantity
@@ -379,13 +377,31 @@ class OrderInfo:
 
     @staticmethod
     def observed_quantity(trade: ibi.Trade) -> float:
-        """Return the minimum execution quantity implied by a broker status."""
+        """Return the minimum execution quantity proved by IB order evidence."""
+        total = finite_number(trade.order.totalQuantity, "totalQuantity")
         filled = finite_number(trade.orderStatus.filled, "filled")
+        completed = finite_number(trade.order.filledQuantity, "filledQuantity")
+        if completed == ibi.util.UNSET_DOUBLE:
+            completed = 0.0
+        if (
+            not (0 <= filled <= total and 0 <= completed <= total)
+            or total == ibi.util.UNSET_DOUBLE
+        ):
+            raise ValueError("Invalid filled quantity for submitted order size")
         if trade.orderStatus.status == ibi.OrderStatus.Filled:
-            return max(
-                filled, finite_number(trade.order.totalQuantity, "totalQuantity")
-            )
-        return filled
+            if not total:
+                raise ValueError("Filled order is missing its submitted quantity")
+            return total
+        return max(filled, completed)
+
+    def observe_trade(self, trade: ibi.Trade) -> float:
+        """Supply the resident size for a sparse completed order before rebinding."""
+        if trade.isDone() and trade.order.totalQuantity == 0:
+            trade.order.totalQuantity = self.trade.order.totalQuantity
+        observed = self.observed_quantity(trade)
+        if self.required_quantity > trade.order.totalQuantity:
+            raise ValueError("Order size below verified filled quantity")
+        return observed
 
     def execution_gap(self) -> bool:
         """Check normalized executions against all verified quantity observations."""
@@ -908,6 +924,7 @@ class OrderStore:
 
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         """Bind a verified Trade without changing the saved key or executions."""
+        info.observe_trade(trade)
         info._accept_identity(trade.order)
         # Recovered Trades can have shorter logs. Their newer evidence must not
         # lose MongoSaver's priority comparison against the prior document.

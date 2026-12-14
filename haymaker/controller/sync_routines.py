@@ -68,12 +68,7 @@ class OrderSync:
         if info is not None:
             self._check_account(trade.order.account)
             key = info.orderId
-            observed = info.observed_quantity(trade)
-            if (
-                trade.orderStatus.status == ibi.OrderStatus.Filled
-                and not trade.order.totalQuantity
-            ):
-                observed = max(observed, info.trade.order.totalQuantity)
+            observed = info.observe_trade(trade)
             self._expected[key] = max(self._expected[key], observed)
             if trade is not info.trade:
                 self._fills[key].extend(trade.fills)

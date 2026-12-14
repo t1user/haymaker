@@ -958,10 +958,7 @@ class Controller(Atom):
         """
         key = id(info)
         terminal = info.terminal and bool(
-            info.fills
-            or info.pending_commissions
-            or info.trade.orderStatus.filled
-            or info.trade.orderStatus.status == ibi.OrderStatus.Filled
+            info.fills or info.pending_commissions or info.required_quantity
         )
         if terminal and info.report_ready_at is None:
             trade = info.report_trade()
