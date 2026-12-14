@@ -173,6 +173,9 @@ class FakeController:
         )
         return trade
 
+    def after_adjustment(self, order_id, owner, callback):
+        callback()
+
     def cancel(self, trade: ibi.Trade) -> ibi.Trade:
         """Make cancellation immediate while preserving normal callbacks."""
 
@@ -1321,3 +1324,28 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     assert new.trailStopPrice == spread and new.adjustedTrailingAmount == 1.5
     assert new.lmtPrice == ibi.util.UNSET_DOUBLE and new.lmtPriceOffset == 0.25
     assert original.triggerPrice == 5 and original.trailStopPrice == 0
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_same_sign_allocation_skips_search_only_for_matching_net(
+    monkeypatch, direction
+):
+    from haymaker.components.execution import future_roll
+
+    holdings = [
+        RollHolding(
+            contract=future(1, "NG1"),
+            filled_quantity=direction,
+            execution_model_name="model",
+            signal_key=str(i),
+        )
+        for i in range(10)
+    ]
+    select = SignalFutureRollExecutor._physical_signals
+    assert select(holdings, total=direction) == {"0"}
+
+    def forbidden(*args):
+        pytest.fail("one-sided net requires no subset search")
+
+    monkeypatch.setattr(future_roll, "combinations", forbidden)
+    assert select(holdings) == {str(i) for i in range(10)}

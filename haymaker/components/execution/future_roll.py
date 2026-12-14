@@ -25,6 +25,7 @@ from ...book import (
     FutureRollStage,
     OrderInfo,
     RollParticipant,
+    SignalPosition,
     RollState,
     ContractTarget,
 )
@@ -153,6 +154,58 @@ class FutureRollExecutor(ABC):
                 f"{state.executor_name}[{state.mode.value}]"
             )
         self.advance(state)
+
+    def _bind_adjustment(self, trade: ibi.Trade, state: RollState) -> None:
+        """Share the Controller accounting check across both roll modes."""
+        if trade.isDone():
+            self._after_adjustment(trade, state.series_key, state)
+            return
+        self.book.bind_order_events(
+            trade,
+            id(self),
+            filledEvent=partial(
+                self.onAdjustmentFilledEvent,
+                series_key=state.series_key,
+                expected=state,
+            ),
+            cancelledEvent=partial(
+                self.onAdjustmentCancelledEvent,
+                series_key=state.series_key,
+                expected=state,
+            ),
+        )
+
+    def onAdjustmentFilledEvent(
+        self, trade: ibi.Trade, series_key: str, *, expected: RollState | None = None
+    ) -> None:
+        """Resume a waiting roll when the completed adjustment is accounted."""
+        self._after_adjustment(trade, series_key, expected)
+
+    def onAdjustmentCancelledEvent(
+        self, trade: ibi.Trade, series_key: str, *, expected: RollState | None = None
+    ) -> None:
+        """Include executions received during cancellation before advancing."""
+        self._after_adjustment(trade, series_key, expected)
+
+    def _after_adjustment(
+        self, trade: ibi.Trade, series_key: str, expected: RollState | None
+    ) -> None:
+        """Recheck the same waiting participant after adjustment accounting."""
+        state = expected or self.book.rolls.for_series(series_key)
+        if state is None:
+            return
+
+        def resume() -> None:
+            current = self.book.rolls.for_series(state.series_key)
+            if (
+                current is not None
+                and current.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+                and current.generation == state.generation
+                and current.participant_index == state.participant_index
+            ):
+                self.recover(current)
+
+        self.controller.after_adjustment(trade.order.orderId, id(self), resume)
 
     @staticmethod
     def make_combo(old: ibi.Future, new: ibi.Future) -> ibi.Bag:
@@ -424,7 +477,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         active = tuple(
             info
             for contract in (state.old_contract, state.new_contract)
-            for info in self.book.orders.active(
+            for info in self.book.orders.outstanding_adjustments(
                 contract=contract, role=StandardOrderRole.TARGET_ADJUSTMENT
             )
         )
@@ -433,7 +486,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
                 replace(state, stage=FutureRollStage.WAITING_FOR_ACTIVE_WORK)
             )
             for info in active:
-                self._bind_adjustment(info.trade, state.series_key)
+                self._bind_adjustment(info.trade, state)
             return
         filled_quantity = self.book.positions.filled_quantity(state.old_contract)
         if not filled_quantity:
@@ -451,29 +504,6 @@ class ContractFutureRollExecutor(FutureRollExecutor):
             )
         )
         self._submit_roll(planned, participant)
-
-    def _bind_adjustment(self, trade: ibi.Trade, series_key: str) -> None:
-        self.book.bind_order_events(
-            trade,
-            id(self),
-            filledEvent=partial(self.onAdjustmentFilledEvent, series_key=series_key),
-            cancelledEvent=partial(
-                self.onAdjustmentCancelledEvent, series_key=series_key
-            ),
-        )
-
-    def onAdjustmentFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Continue a waiting roll after accounting for the adjustment."""
-        self._defer(self._resume_series, series_key)
-
-    def onAdjustmentCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Continue a waiting roll after endpoint cancellation."""
-        self._defer(self._resume_series, series_key)
-
-    def _resume_series(self, series_key: str) -> None:
-        state = self.book.rolls.for_series(series_key)
-        if state is not None:
-            self.advance(state)
 
     def _after_roll_fill(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
@@ -569,10 +599,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     ) -> set[str | None]:
         """Choose the smallest deterministic signal subset equal to broker net."""
 
+        net = sum(holding.filled_quantity for holding in holdings)
         if total is None:
-            total = sum(holding.filled_quantity for holding in holdings)
+            total = net
         if not total:
             return set()
+        if isclose(net, total, rel_tol=0.0, abs_tol=1e-12) and all(
+            (holding.filled_quantity > 0) == (total > 0) for holding in holdings
+        ):
+            return {holding.signal_key for holding in holdings}
         for size in range(1, len(holdings) + 1):
             for selected in combinations(holdings, size):
                 if isclose(
@@ -646,8 +681,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         active_work = tuple(
             info
             for participant in remaining
-            for info in self.book.orders.active(signal_key=participant.signal_key)
-            if info.role in {StandardOrderRole.OPEN, StandardOrderRole.CLOSE}
+            for info in self.book.orders.outstanding_adjustments(
+                signal_key=participant.signal_key
+            )
         )
         if active_work:
             waiting = self.book.update_roll(
@@ -658,7 +694,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 )
             )
             for info in active_work:
-                self._bind_adjustment(info.trade, waiting.series_key)
+                self._bind_adjustment(info.trade, waiting)
             return None
         pending = []
         for participant in remaining:
@@ -675,6 +711,11 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     state, "Unprocessed signal position changed before roll submission"
                 )
                 return None
+            if (
+                state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+                and position.filled_quantity
+            ):
+                self._verify_waiting_stop(position)
             pending.append(
                 replace(
                     participant,
@@ -722,29 +763,34 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
         )
 
-    def _bind_adjustment(self, trade: ibi.Trade, series_key: str) -> None:
-        self.book.bind_order_events(
-            trade,
-            id(self),
-            filledEvent=partial(self.onAdjustmentFilledEvent, series_key=series_key),
-            cancelledEvent=partial(
-                self.onAdjustmentCancelledEvent, series_key=series_key
-            ),
+    def _verify_waiting_stop(self, position: SignalPosition) -> None:
+        """Protect the completed entry before the spread can move it."""
+        key = position.signal_key
+        protection = self.book.protection.for_signal(key)
+        if protection and not protection.stop_installed:
+            self.controller.recover_protection(only=key)
+        stops = self.book.orders.active(
+            signal_key=key, role=StandardOrderRole.STOP_LOSS
         )
-
-    def onAdjustmentFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Resume a waiting signal roll after OPEN/CLOSE work fills."""
-        self._defer(self._resume_pending, series_key)
-
-    def onAdjustmentCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Resume a waiting signal roll after OPEN/CLOSE work cancels."""
-        self._defer(self._resume_pending, series_key)
-
-    def _resume_pending(self, series_key: str) -> None:
-        """Load current durable work after broker accounting callbacks settle."""
-        state = self.book.rolls.for_series(series_key)
-        if state is not None:
-            self.advance(state)
+        if len(stops) == 1:
+            stop = stops[0]
+            if (
+                stop.position_id == position.position_id
+                and stop.execution_model_name == position.execution_model_name
+                and stop.trade.contract == position.contract
+                and stop.signed_total_quantity == -position.filled_quantity
+                and stop.trade.order.orderType
+                in {"STP", "STP LMT", "TRAIL", "FIX PEGGED"}
+                and not (
+                    stop.fills
+                    or stop.execution_gap()
+                    or stop.review_reason
+                    or stop.discrepancy
+                )
+                and self.book.positions.for_signal(key) == position
+            ):
+                return
+        raise RuntimeError(f"Waiting roll requires an active initial stop for {key!r}")
 
     def _request_reference_price(self, state: RollState) -> None:
         if state.series_key in self._reference_price_tasks:

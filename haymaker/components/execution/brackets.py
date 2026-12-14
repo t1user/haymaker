@@ -12,7 +12,7 @@ import ib_insync as ibi
 
 from ...enums import ExecutionMode
 from ...book.orders import EMERGENCY_CLOSE
-from ...book import OrderInfo, SignalPosition, SignalTarget, RollState
+from ...book import FutureRollStage, OrderInfo, SignalPosition, SignalTarget, RollState
 from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
 from ...validators import finite_number, non_empty_string
@@ -666,8 +666,15 @@ class BracketExecutionModel(ExecutionModel):
             for info in orders
         ):
             raise RuntimeError("Unresolved order evidence prevents initial brackets")
+        roll = self.book.rolls.for_signal(self.signal_key)
         if (
-            self.book.rolls.for_signal(self.signal_key) is not None
+            (
+                roll is not None
+                and (
+                    roll.stage is not FutureRollStage.WAITING_FOR_ACTIVE_WORK
+                    or state.contract != roll.old_contract
+                )
+            )
             or self.book.orders.outstanding_adjustments(signal_key=self.signal_key)
             or any(info.role == StandardOrderRole.STOP_LOSS for info in orders)
         ):

@@ -759,7 +759,10 @@ when IB supplies it.
 
 Before submitting work, bracket rolling waits for OPEN/CLOSE orders of all
 unprocessed signals, then refreshes their quantities and net allocation from
-Book. Positions that closed while waiting are skipped; changed position identity
+Book. If an OPEN finishes while the roll waits, the model installs its
+initial stop on the held Contract. The roll verifies that stop before
+submitting the spread, including after offline recovery.
+Positions that closed while waiting are skipped; changed position identity
 blocks before submission. Completed logical offsets are preserved; if changed
 remaining quantities cannot represent that offset safely, the roll blocks for
 review instead of submitting an inconsistent BAG.

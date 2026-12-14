@@ -194,7 +194,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   targets take precedence; serial convergence resumes after completion.
 - Signal rolls preserve signal/position_id and move broker-net exposure.
   Refresh all unprocessed position quantities/identities after OPEN/CLOSE work
-  and accounting settle. Skip flattened signals without losing completed logical
+  and accounting settle. During WAITING_FOR_ACTIVE_WORK, install the initial
+  stop for a completed entry on the old Contract and verify it before moving
+  the holding. Skip flattened signals without losing completed logical
   offsets. Block replaced positions or impossible net allocations before trading.
 - Register each BAG and replacement with its roll generation and participant
   in one Book operation. Keep signed movements per participant. Explicit legs

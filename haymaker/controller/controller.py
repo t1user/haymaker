@@ -369,11 +369,13 @@ class Controller(Atom):
             )
         self._protection_recovery[signal_key] = callback
 
-    def recover_protection(self) -> None:
+    def recover_protection(self, *, only: str | None = None) -> None:
         """Give models a repair opportunity before missing-bracket remediation."""
         if self.reset or self.zero or self.nuke or self._trading_disabled:
             return
         for signal_key, callback in self._protection_recovery.items():
+            if only is not None and signal_key != only:
+                continue
             try:
                 callback()
             except Exception as exc:
@@ -922,6 +924,13 @@ class Controller(Atom):
         self.book.bind_order_events(
             trade, owner, filledEvent=completed, cancelledEvent=completed
         )
+
+    def after_adjustment(
+        self, order_id: int, owner: object, callback: Callable[[], None]
+    ) -> None:
+        """Defer a terminal Trade listener until its executions are accounted."""
+        self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
+        self._resume_adjustment(order_id)
 
     def _resume_adjustment(self, order_id: int) -> None:
         if order_id not in self._adjustment_callbacks:

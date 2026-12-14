@@ -66,7 +66,10 @@ async def test_daily_roll_defers_unavailable_state_without_persisting_block(
 
 
 @pytest.mark.parametrize("close_first", [False, True])
-async def test_signal_roll_refreshes_after_pending_entry_or_close(rolling, close_first):
+@pytest.mark.parametrize("delivery", ["normal", "late", "history"])
+async def test_signal_roll_refreshes_after_pending_entry_or_close(
+    rolling, close_first, delivery
+):
     """Pending entry grows the roll; pending close removes it without a BAG."""
     runtime, broker, controller, (old, active, _) = rolling
     model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
@@ -98,7 +101,21 @@ async def test_signal_roll_refreshes_after_pending_entry_or_close(rolling, close
         runtime.book.rolls.for_series(key).stage
         is FutureRollStage.WAITING_FOR_ACTIVE_WORK
     )
-    await broker.fill(pending)
+    if delivery == "normal":
+        await broker.fill(pending)
+    else:
+        controller._broker_ready = False
+        item = await broker.fill(pending, withhold_execution=True)
+        controller.future_roller.recover()
+        assert (
+            runtime.book.rolls.for_series(key).stage
+            is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+        )
+        if delivery == "history":
+            pending.fills.append(item)
+            assert await controller.sync() is SyncOutcome.OK
+        else:
+            await broker.deliver_execution(pending, item)
     await settle_events()
     if close_first:
         assert not any(isinstance(t.contract, ibi.Bag) for t in broker.submitted)
@@ -108,12 +125,17 @@ async def test_signal_roll_refreshes_after_pending_entry_or_close(rolling, close
         combo = broker.submitted[-1]
         assert isinstance(combo.contract, ibi.Bag)
         assert combo.order.totalQuantity == 2
+        (stop,) = runtime.book.orders.active(role="STOP_LOSS", contract=old)
+        assert stop.orderId < combo.order.orderId
+        assert stop.signed_total_quantity == -2
         await broker.fill(combo)
         assert (
             runtime.book.positions._for_signal("alpha").filled_quantity
             == broker.quantities[active]
             == 2
         )
+        assert runtime.book.rolls.for_series(key).stage is FutureRollStage.COMPLETE
+        assert len(runtime.book.orders.active(role="STOP_LOSS", contract=active)) == 1
 
 
 async def test_signal_roll_rejects_replaced_position_before_submission(rolling):
@@ -321,3 +343,63 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
         order_saver.read({"orderId": trade.order.orderId})[0]["orderRef"]
         for trade in broker.submitted
     ]
+
+
+@pytest.mark.parametrize("delivery", ["late", "history", "cancel"])
+async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = SerialTargetExecutionModel(name="serial")
+    model.onData(PositionTarget(contract=old, target_quantity=1))
+    await broker.fill(broker.submitted[-1])
+    model.onData(PositionTarget(contract=active, target_quantity=2))
+    pending = broker.submitted[-1]
+    controller.future_roller.roll()
+    key = runtime.contract_registry.series_key(old)
+    assert (
+        runtime.book.rolls.for_series(key).stage
+        is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+    )
+    controller._broker_ready = False
+    if delivery == "cancel":
+        broker.cancelOrder(pending.order)
+    else:
+        item = await broker.fill(pending, withhold_execution=True)
+        controller.future_roller.recover()
+        assert (
+            runtime.book.rolls.for_series(key).stage
+            is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+        )
+        assert broker.submitted[-1] is pending
+        if delivery == "history":
+            pending.fills.append(item)
+            assert await controller.sync() is SyncOutcome.OK
+        else:
+            await broker.deliver_execution(pending, item)
+    await settle_events()
+    controller.future_roller.recover()
+    assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
+
+
+async def test_waiting_roll_cannot_move_entry_without_initial_stop(
+    rolling, monkeypatch
+):
+    runtime, broker, controller, (old, _, _) = rolling
+    model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    (entry,) = broker.submitted
+    await broker.fill(entry, 1)
+    controller.future_roller.roll()
+    await broker.fill(entry, 1, notify_events=False)
+    monkeypatch.setattr(controller, "trade", lambda *args, **kwargs: None)
+    controller.sync_resync_delay = 0
+    assert await controller.sync() is SyncOutcome.FAILED
+    assert broker.submitted == [entry]
+    assert runtime.book.positions.filled_quantity(old) == 2
