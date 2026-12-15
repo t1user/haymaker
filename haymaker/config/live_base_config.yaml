@@ -41,7 +41,7 @@ controller: # Trading reconciliation, startup actions, and scheduling.
   sync_resync_delay: 1 # Seconds between reconciliation passes.
   position_mismatch_policy: fail # Unexplained Book/broker mismatch: fail, or opt into correct.
   cancel_unknown_trades: false # Unknown active orders fail sync; true cancels and retries.
-  missing_brackets: ignore # Action for missing protection: ignore, warn, or remove.
+  missing_brackets: ignore # Action for missing protection: ignore, warn, remove, or restore.
 
 flex: # Optional execution-level Trade Confirmation CSV query.
   enabled: false # Allow one recovery request after IB history leaves known gaps.

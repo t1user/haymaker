@@ -403,6 +403,10 @@ reference and never suppresses the Signal.
     SyncCoordinator then calls `sync_brackets` to apply
     `controller.missing_brackets`. Removal waits for incompatible exits to
     cancel and requests a fresh position comparison before submitting a close.
+    Under `restore`, Controller calls the registered bracket model for each
+    eligible holding. The model checks surviving exits and replaces missing
+    configured legs, starting with the stop. Book retains rejected replacements
+    for review. A changed holding requires another broker comparison.
 12. The app-lifetime futures-roll timer asks FutureRoller to evaluate policies.
     Default PastToActiveRollPolicy selects only selector past_contracts; custom
     triggers/destinations use the full date-refreshed chain. A durable RollState is

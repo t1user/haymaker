@@ -2,13 +2,14 @@ from runtime_helpers import replace_signal_state, read_positions
 
 """Independent real-Controller roll scenarios, driven only at the IB boundary."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import ib_insync as ibi
 import pytest
 from signal_execution_harness import PositionBroker, settle_events
 
-from haymaker.book import FutureRollStage
+from haymaker.book import Book, FutureRollStage
 from haymaker.components import (
     BracketExecutionModel,
     FixedStop,
@@ -406,3 +407,69 @@ async def test_waiting_roll_cannot_move_entry_without_initial_stop(
     assert await controller.sync() is SyncOutcome.FAILED
     assert broker.submitted == [entry]
     assert runtime.book.positions.filled_quantity(old) == 2
+
+
+async def test_restore_rolled_brackets_on_cold_restart(
+    rolling, atom_runtime_factory, order_saver, state_saver, monkeypatch
+):
+    """Rebuild both translated exits after their original evidence has retired."""
+    runtime, broker, controller, (old, active, _) = rolling
+
+    def compose():
+        return BracketExecutionModel(
+            "alpha",
+            name="brackets",
+            stop=FixedStop(2),
+            take_profit=TakeProfitAsStopMultiple(2, 2),
+        )
+
+    model = compose()
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    entry = broker.submitted[0]
+    item = await broker.fill(entry, price=100.15)
+    await broker.commission(entry, item)
+    controller.future_roller.roll()
+    combo = broker.submitted[-1]
+    item = await broker.fill(combo, price=1.25)
+    await broker.commission(combo, item)
+    original = broker.openTrades()
+    assert len(original) == 2
+    for exit_trade in original:
+        assert exit_trade.contract == active
+        broker.cancelOrder(exit_trade.order)
+        assert not runtime.book.orders.by_id(exit_trade.order.orderId)
+    target = replace(
+        runtime.book.targets.for_signal("alpha"),
+        target_quantity=-2,
+        protection_inputs={"atr": 17},
+    )
+    runtime.book.update_signal_target(target)
+    book = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    session = broker.restarted()
+    monkeypatch.setattr(session, "isConnected", lambda: True)
+    fresh = atom_runtime_factory(
+        ib=session, book_=book, contract_registry=runtime.contract_registry
+    )
+    recovery = Controller(
+        trader=fresh.trader, missing_brackets="restore", sync_resync_delay=0
+    )
+    fresh.bind_controller(recovery)
+    compose()
+    assert await recovery.sync() is SyncOutcome.OK
+    assert await recovery.sync() is SyncOutcome.OK
+    assert book.targets.for_signal("alpha") == target
+    assert len(session.openTrades()) == 2
+    for expected, restored in zip(original, session.openTrades()):
+        assert restored.contract == active
+        assert restored.order.auxPrice == expected.order.auxPrice
+        assert restored.order.lmtPrice == expected.order.lmtPrice

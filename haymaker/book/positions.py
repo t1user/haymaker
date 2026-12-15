@@ -116,6 +116,25 @@ class SignalPosition:
         aware_datetime(self.updated_at, "updated_at")
 
 
+def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
+    """Check that the remaining exits share an OCA group and cover the holding."""
+    groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
+    return len(groups) <= 1 and all(
+        info.signal_key == state.signal_key
+        and info.position_id == state.position_id
+        and info.execution_model_name == state.execution_model_name
+        and info.trade.contract == state.contract
+        and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
+        and info.trade.remaining() == abs(state.filled_quantity)
+        and info.signed_working_quantity == -state.filled_quantity
+        and info.trade.order.ocaGroup
+        and info.trade.order.ocaType in {1, 2, 3}
+        and info.active
+        and not (info.discrepancy or info.review_reason or info.execution_gap())
+        for info in exits
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class SignalTarget:
     """Accepted desired exposure and inputs for the next signal opening.

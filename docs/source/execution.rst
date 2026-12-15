@@ -623,14 +623,36 @@ is left untouched, and a missing optional take-profit alone is not repaired.
 Partial entries still wait for complete filling; active closes and rolls keep
 their own sequencing. An already closed position receives no new brackets.
 
-This is **initial installation recovery**, not general replacement of protection
-that was previously active and then cancelled, rejected or otherwise lost.
-In particular, the original entry price cannot reproduce a trailing stop's
-later broker-maintained state. Those cases retain the configured
-``controller.missing_brackets`` policy. Missing or inconsistent entry evidence,
-unresolved broker-order attribution, missing Contract ticks, or failed required
-stop submission prevents automatic initial installation; failed recovery during
-Controller reconciliation disables trading and reports the affected signal.
+Missing entry evidence, ambiguous orders, unknown Contract ticks or a failed
+stop submission can prevent initial installation. If initial recovery fails
+during reconciliation, Controller disables trading and reports the signal.
+
+For established positions, ``controller.missing_brackets`` defaults to
+``ignore``. Use ``warn`` to report missing stops, ``remove`` to close an exposed
+position or ``restore`` to replace missing configured exits. Under ``restore``,
+the model keeps compatible exits and reuses their OCA group. When both legs
+are missing, it submits the stop first and checks the holding and stop again
+before submitting a take-profit. It leaves the target unchanged.
+
+**A fresh trailing stop can give up protection.** A trail of 10 that reached
+120 when the market rose to 130 restarts with a distance of 10. If the market
+has since fallen to 125, the replacement has no stop level pinned to 120.
+An adjustable stop also restarts in its initial form, even if IB had already
+triggered the adjustment. Haymaker does not reconstruct the price path.
+
+Keep the leg settings and Contract tick sizes compatible across restarts
+and rolls. The model uses the held position's saved inputs, weighted entry
+price and cumulative signed roll spread. If the original expiry has left
+the registry, the held Contract supplies the rounding tick. A converted
+position can have a valid stop but lack proof of its entry or roll spread.
+Haymaker leaves a surviving stop alone. If it cannot safely restore a
+required stop, reconciliation fails. A failed optional take-profit is
+reported and the stop stays in place.
+
+After a failure, check the broker position, working exits, quantities, OCA
+group and rejection message against the signal and position ID in Book.
+Resolve any discrepancy before resuming. A rejected replacement stays in
+Book for review so a restart cannot keep resubmitting it.
 
 The model registers that signal for Controller-owned futures rolling by
 default. A strategy that intentionally manages its own signal execution roll can opt

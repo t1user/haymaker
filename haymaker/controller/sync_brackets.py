@@ -11,6 +11,7 @@ import ib_insync as ibi
 
 from haymaker.book import OrderInfo, SignalPosition
 from haymaker.book.orders import EMERGENCY_CLOSE
+from haymaker.book.positions import compatible_exits
 from haymaker.components.messages import StandardOrderRole
 
 if TYPE_CHECKING:
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-MissingBracketsPolicy = Literal["ignore", "warn", "remove"]
+MissingBracketsPolicy = Literal["ignore", "warn", "remove", "restore"]
 
 
 class BracketSyncError(Exception):
@@ -161,29 +162,13 @@ class BracketSync:
             )
 
 
-def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
-    """Check that the remaining exits can share a close's OCA group."""
-    groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
-    return len(groups) <= 1 and all(
-        info.signal_key == state.signal_key
-        and info.position_id == state.position_id
-        and info.execution_model_name == state.execution_model_name
-        and info.trade.contract == state.contract
-        and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
-        and info.trade.remaining() == abs(state.filled_quantity)
-        and info.trade.order.ocaGroup
-        and info.trade.order.ocaType in {1, 2, 3}
-        and info.active
-        and not (info.discrepancy or info.review_reason or info.execution_gap())
-        for info in exits
-    )
-
-
 async def sync_brackets(controller: Controller) -> bool:
     """Apply the configured policy. Return False to request a fresh comparison."""
     policy = controller.missing_brackets
     if policy == "ignore":
         return True
+    if policy == "restore":
+        return controller.restore_brackets()
     findings = BracketSync(controller)
     findings.report()
     if policy == "warn":

@@ -12,12 +12,13 @@ import ib_insync as ibi
 
 from ...enums import ExecutionMode
 from ...book.orders import EMERGENCY_CLOSE
+from ...book.positions import compatible_exits
 from ...book import FutureRollStage, OrderInfo, SignalPosition, SignalTarget, RollState
 from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
 from ...validators import finite_number, non_empty_string
 from ..messages import TargetIntent, PositionTarget, StandardOrderRole
-from .future_roll import FutureRollExecutor
+from .future_roll import FutureRollExecutor, _translate_exit_prices
 from .roll_policies import FutureRollPolicy
 from .models import ExecutionModel, _order_options
 
@@ -427,8 +428,9 @@ class BracketExecutionModel(ExecutionModel):
 
     If entry completion was missed while offline, recovery installs the initial
     brackets from saved position inputs and the quantity-weighted entry fills.
-    Keep the model configuration recovery-compatible. Existing stops are not
-    recreated, and missing optional take-profits alone do not require repair.
+    Keep the model configuration recovery-compatible. The optional
+    ``missing_brackets=restore`` policy replaces missing configured legs on
+    established positions. A restarted trail loses any gains in its stop level.
     Missing execution evidence or Contract ticks prevents automatic installation.
     """
 
@@ -502,8 +504,9 @@ class BracketExecutionModel(ExecutionModel):
                 roll_policy, signal_key=signal_key
             )
         self.runtime.future_roll_policies[signal_key] = auto_roll_futures
+        self._failed_take_profit: str | None = None
         self.controller.register_protection_recovery(
-            signal_key, self.recover_protection
+            signal_key, self.recover_protection, restore=self.restore_brackets
         )
 
     def accept(self, target: PositionTarget) -> bool:
@@ -976,6 +979,220 @@ class BracketExecutionModel(ExecutionModel):
             take_profits[0].trade.order.ocaType if take_profits else self.oca_type
         )
         return {"ocaGroup": oca_group, "ocaType": oca_type}, bool(take_profits)
+
+    def restore_brackets(self) -> bool:
+        """Restore missing configured legs after a successful broker comparison.
+
+        Keep compatible survivors and their OCA identity. A fill during
+        submission requests another comparison before any further work.
+        """
+        state = self.book.positions.for_signal(self.signal_key)
+        if not state or not state.filled_quantity:
+            return True
+        if (
+            not state.contract
+            or not state.position_id
+            or state.execution_model_name != self.name
+        ):
+            raise RuntimeError("Held position has no matching bracket owner")
+        protection = self.book.protection.for_signal(self.signal_key)
+        if (
+            not protection
+            or protection.position_id != state.position_id
+            or not protection.stop_installed
+        ):
+            raise RuntimeError("Initial stop installation is incomplete")
+        if self.book.safety.for_contract(state.contract):
+            return True
+        stop, profit = self._restoration_exits(state)
+        survivor = stop or profit
+        dynamic = (
+            {
+                "ocaGroup": survivor.trade.order.ocaGroup,
+                "ocaType": survivor.trade.order.ocaType,
+            }
+            if survivor
+            else {"ocaGroup": str(uuid4()), "ocaType": self.oca_type}
+        )
+        if stop is None:
+            trade = self._restore_leg(
+                state,
+                self.stop,
+                StandardOrderRole.STOP_LOSS,
+                self.stop_options,
+                dynamic,
+            )
+            if (
+                trade.orderStatus.status == ibi.OrderStatus.Filled
+                or self.book.positions.for_signal(self.signal_key) != state
+            ):
+                return False
+            stop, profit = self._restoration_exits(state)
+            if (
+                not stop
+                or stop.orderId != trade.order.orderId
+                or trade.order.ocaGroup != dynamic["ocaGroup"]
+                or trade.order.ocaType != dynamic["ocaType"]
+            ):
+                raise RuntimeError("Restored stop could not be verified")
+        if stop.trade.orderStatus.status not in {
+            ibi.OrderStatus.Submitted,
+            ibi.OrderStatus.PreSubmitted,
+        }:
+            return False
+        if (
+            profit
+            or not self.take_profit
+            or self._failed_take_profit == state.position_id
+        ):
+            return True
+        if (
+            self.controller.sync_interrupted() is not None
+            or self.book.orders.outstanding_adjustments(signal_key=self.signal_key)
+            or self.book.positions.for_signal(self.signal_key) != state
+        ):
+            return False
+        try:
+            trade = self._restore_leg(
+                state,
+                self.take_profit,
+                StandardOrderRole.TAKE_PROFIT,
+                self.take_profit_options,
+                dynamic,
+            )
+        except Exception as exc:
+            if self.controller.sync_interrupted() is not None:
+                raise
+            self._failed_take_profit = state.position_id
+            log.error(
+                "Take-profit restoration failed for %r position=%s: %s",
+                self.signal_key,
+                state.position_id,
+                exc,
+            )
+            return True
+        return trade.orderStatus.status != ibi.OrderStatus.Filled
+
+    def _restoration_exits(
+        self, state: SignalPosition
+    ) -> tuple[OrderInfo | None, OrderInfo | None]:
+        """Require confirmed cancellation or a single compatible survivor per role."""
+        orders = self._position_orders(state)
+        exits = []
+        for info in orders:
+            if info.role not in {
+                StandardOrderRole.STOP_LOSS,
+                StandardOrderRole.TAKE_PROFIT,
+            }:
+                continue
+            if (
+                info.is_restoration
+                and info.review_reason
+                and info.role == StandardOrderRole.TAKE_PROFIT
+            ):
+                self._failed_take_profit = state.position_id
+                if info.terminal and not info.discrepancy and not info.execution_gap():
+                    continue
+            if info.discrepancy or info.review_reason or info.execution_gap():
+                raise RuntimeError(
+                    info.review_reason or "Unresolved protective order evidence"
+                )
+            if not info.terminal:
+                exits.append(info)
+        if not compatible_exits(state, tuple(exits)) or len(
+            {o.role for o in exits}
+        ) != len(exits):
+            raise RuntimeError("Incompatible or unconfirmed protective orders")
+        by_role = {o.role: o for o in exits}
+        stop = by_role.get(StandardOrderRole.STOP_LOSS)
+        profit = by_role.get(StandardOrderRole.TAKE_PROFIT)
+        if stop and stop.trade.order.orderType not in {
+            "STP",
+            "STP LMT",
+            "TRAIL",
+            "FIX PEGGED",
+        }:
+            raise RuntimeError("Incompatible stop order type")
+        if profit and profit.trade.order.orderType != "LMT":
+            raise RuntimeError("Incompatible take-profit order type")
+        return stop, profit
+
+    def _restore_leg(
+        self,
+        state: SignalPosition,
+        leg: AbstractBracketLeg,
+        role: StandardOrderRole,
+        options: Mapping[str, Any],
+        dynamic: Mapping[str, Any],
+    ) -> ibi.Trade:
+        """Rebuild the original leg before translating absolute prices."""
+        saved = self.book.protection.for_signal(self.signal_key)
+        if (
+            not saved
+            or not saved.entry_contract
+            or saved.entry_price is None
+            or saved.price_adjustment is None
+            or saved.entry_quantity * state.filled_quantity <= 0
+            or not state.contract
+        ):
+            raise RuntimeError("Unverified entry price or roll adjustment")
+        details = self.contract_registry.get_details(state.contract)
+        if details is None or finite_number(details.minTick, "minimum tick") <= 0:
+            raise RuntimeError("Held Contract minimum tick is unavailable")
+        params = dict(saved.protection_inputs)
+        params[leg.vol_field] = finite_number(params[leg.vol_field], leg.vol_field)
+        memo: dict[str, Any] = {}
+        if (
+            type(leg).__call__ is not AbstractBracketLeg.__call__
+            or type(leg)._extract_trade is not AbstractBracketLeg._extract_trade
+        ):
+            entries = [
+                info
+                for info in self._position_orders(state)
+                if info.role == StandardOrderRole.OPEN
+            ]
+            if len(entries) != 1:
+                raise RuntimeError("Custom bracket leg requires a resident entry Trade")
+            entry = self._entry_for_brackets(entries[0], state)
+            terms = leg(params, entry, memo, self.contract_registry.details)
+        else:
+            original = self.contract_registry.get_details(saved.entry_contract)
+            if (
+                original is not None
+                and finite_number(original.minTick, "entry tick") <= 0
+            ):
+                raise RuntimeError("Invalid entry Contract tick")
+            basis = leg._entry_params(
+                saved.entry_contract if original else state.contract,
+                action(sign(saved.entry_quantity)),
+                abs(state.filled_quantity),
+                saved.entry_price,
+            )
+            terms = leg._build(params, basis, memo, self.contract_registry.details)
+        fields = {**options, **terms, **dynamic}
+        _translate_exit_prices(fields, saved.price_adjustment)
+        if fields["orderType"] == "TRAIL":
+            fields.pop("trailStopPrice", None)
+        order = ibi.Order(**fields)
+        if order.action != action(
+            -sign(state.filled_quantity)
+        ) or order.totalQuantity != abs(state.filled_quantity):
+            raise RuntimeError("Restored exit does not match the held position")
+        memo["restored_bracket"] = True
+        trade = self.controller.trade(
+            state.contract,
+            order,
+            role=role,
+            execution_model_name=self.name,
+            signal_key=self.signal_key,
+            position_id=state.position_id,
+            params=memo,
+        )
+        if trade is None or not (
+            trade.isActive() or trade.orderStatus.status == ibi.OrderStatus.Filled
+        ):
+            raise RuntimeError(f"Restored {role} submission failed")
+        return trade
 
     def _install_entry_brackets(
         self,

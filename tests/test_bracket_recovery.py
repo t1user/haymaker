@@ -3,6 +3,8 @@
 from runtime_helpers import replace_signal_state
 
 import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import ib_insync as ibi
@@ -18,6 +20,10 @@ from haymaker.base import Pipe
 from haymaker.book import Book, OrderInfo
 from haymaker.blotter import Blotter
 from haymaker.components import (
+    AdjustableFixedTrailingStop,
+    AdjustableTrailingFixedStop,
+    AdjustableTrailingStop,
+    TrailingStop,
     BinarySignalProcessor,
     BracketExecutionModel,
     FixedSizeAllocator,
@@ -62,7 +68,7 @@ def entry_path(atom_runtime_factory):
 def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
     """Restore a fresh graph, using executions rather than completed Trade history."""
 
-    def restart(runtime, broker, *, save_async=False):
+    def restart(runtime, broker, *, save_async=False, stop=None, with_profit=True):
         """Detach all old model callbacks and restore the actual saved documents."""
         book = Book(
             order_saver=order_saver,
@@ -83,8 +89,8 @@ def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
         model = BracketExecutionModel(
             "alpha",
             name="brackets",
-            stop=FixedStop(2),
-            take_profit=TakeProfitAsStopMultiple(2, 2),
+            stop=stop or FixedStop(2),
+            take_profit=TakeProfitAsStopMultiple(2, 2) if with_profit else None,
         )
         return fresh, replacement, controller, model
 
@@ -731,3 +737,279 @@ async def test_custom_trade_extraction_requires_resident_entry(
     with pytest.raises(RuntimeError, match="requires a resident entry Trade"):
         model.recover_protection()
     assert len(replacement.submitted) == 1
+
+
+@pytest.mark.parametrize("missing", ["stop", "profit", "both"])
+@pytest.mark.parametrize(
+    "stop",
+    [
+        FixedStop(2),
+        TrailingStop(2),
+        AdjustableTrailingFixedStop(2, 2, 1),
+        AdjustableFixedTrailingStop(2, 2, 1),
+        AdjustableTrailingStop(2, 2, 1),
+    ],
+)
+async def test_restore_original_terms_after_eviction(
+    entry_path, restart_entry, stop, missing
+):
+    runtime, broker, model, _ = entry_path
+    model.stop = stop
+    (entry,) = broker.submitted
+    item = await broker.fill(entry, price=100)
+    await broker.commission(entry, item)
+    assert not runtime.book.orders.by_id(1)
+    original = [replace(t.order) for t in broker.submitted[1:]]
+    if missing != "profit":
+        # A previous trail or adjustment has already moved at IB.
+        old = broker.submitted[1].order
+        if old.orderType == "TRAIL":
+            old.trailStopPrice = 120
+        if old.adjustedOrderType:
+            old.orderType = old.adjustedOrderType
+        broker.cancelOrder(old)
+        assert not runtime.book.orders.by_id(2)
+    if missing != "stop":
+        broker.cancelOrder(broker.submitted[2].order)
+        assert not runtime.book.orders.by_id(3)
+    target = replace(
+        runtime.book.targets.for_signal("alpha"),
+        target_quantity=-3,
+        protection_inputs={"atr": 12},
+    )
+    runtime.book.update_signal_target(target)
+    fresh, session, controller, _ = restart_entry(
+        runtime, broker, stop=stop, save_async=True
+    )
+    controller.missing_brackets = "restore"
+    try:
+        assert await controller.sync() is SyncOutcome.OK
+        assert await controller.sync() is SyncOutcome.OK
+        assert len(session.submitted) == (5 if missing == "both" else 4)
+        assert fresh.book.targets.for_signal("alpha") == target
+        assert len(session.openTrades()) == 2
+        orders = fresh.book.orders.active(signal_key="alpha")
+        assert (
+            len({(i.trade.order.ocaGroup, i.trade.order.ocaType) for i in orders}) == 1
+        )
+        for info in orders:
+            assert (
+                info.position_id == fresh.book.positions.for_signal("alpha").position_id
+            )
+            assert info.execution_model_name == "brackets"
+            index = int(info.role == "TAKE_PROFIT")
+            order = info.trade.order
+            expected = original[index]
+            replaced = missing == "both" or missing == ("stop", "profit")[index]
+            assert (order.orderId != expected.orderId) == replaced
+            assert (order.orderRef != expected.orderRef) == replaced
+            assert (order.ocaGroup != expected.ocaGroup) == (missing == "both")
+            for name in (
+                "action",
+                "totalQuantity",
+                "orderType",
+                "auxPrice",
+                "lmtPrice",
+                "trailStopPrice",
+                "triggerPrice",
+                "adjustedOrderType",
+                "adjustedStopPrice",
+                "adjustedTrailingAmount",
+                "adjustableTrailingUnit",
+                "ocaType",
+            ):
+                assert getattr(order, name) == getattr(expected, name)
+    finally:
+        await fresh.book.close()
+    _, cold, restarted, _ = restart_entry(fresh, session, stop=stop)
+    restarted.missing_brackets = "restore"
+    assert await restarted.sync() is SyncOutcome.OK
+    assert len(cold.submitted) == len(session.submitted)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "no_basis",
+        "no_owner",
+        "pending",
+        "wrong_position",
+        "stop_only",
+        "suppressed_profit",
+    ],
+)
+async def test_restore_rechecks_ownership_and_evidence(
+    entry_path, restart_entry, monkeypatch, problem
+):
+    runtime, broker, model, _ = entry_path
+    if problem == "stop_only":
+        model.take_profit = None
+    await broker.fill(broker.submitted[0])
+    stop = broker.submitted[1]
+    if problem == "pending":
+        stop.orderStatus.status = ibi.OrderStatus.PendingCancel
+        runtime.controller.onOrderStatusEvent(stop)
+    else:
+        broker.cancelOrder(stop.order)
+    if problem == "no_basis":
+        state = runtime.book.positions._for_signal("alpha")
+        runtime.book._update_signal_state(
+            replace_signal_state(state, price_adjustment=None)
+        )
+    if problem == "wrong_position":
+        info = runtime.book.orders.by_id(3)
+        info.position_id = "other"
+        runtime.book.save_order(info)
+    if problem == "suppressed_profit":
+        broker.cancelOrder(broker.submitted[2].order)
+    fresh, session, controller, _ = restart_entry(
+        runtime, broker, with_profit=problem != "stop_only"
+    )
+    controller.missing_brackets = "restore"
+    if problem == "no_owner":
+        controller._protection_recovery.clear()
+    if problem == "suppressed_profit":
+        submit = controller.trade
+        failed = []
+
+        def suppress(contract, order, **kwargs):
+            if kwargs["role"] == "TAKE_PROFIT":
+                failed.append(order)
+                return None
+            return submit(contract, order, **kwargs)
+
+        monkeypatch.setattr(controller, "trade", suppress)
+    if problem in {"stop_only", "suppressed_profit"}:
+        for _ in range(2):
+            assert await controller.sync() is SyncOutcome.OK
+        assert len(session.openTrades()) == 1
+        assert session.openTrades()[0].order.orderType == "STP"
+        if problem == "suppressed_profit":
+            assert len(failed) == 1
+    else:
+        assert not await controller.sync()
+        assert len(session.submitted) == len(broker.submitted)
+    assert fresh.book.positions.for_signal("alpha").filled_quantity == 3
+
+
+@pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
+@pytest.mark.parametrize("delayed", [True, False])
+async def test_rejected_restoration_does_not_repeat(
+    entry_path, restart_entry, role, delayed, monkeypatch
+):
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0])
+    broker.cancelOrder(broker.submitted[1 if role == "STOP_LOSS" else 2].order)
+    fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
+    controller.missing_brackets = "restore"
+    place = session.placeOrder
+
+    def reject(trade):
+        trade.orderStatus.status = ibi.OrderStatus.Cancelled
+        trade.log.append(
+            ibi.TradeLogEntry(
+                time=datetime.now(timezone.utc),
+                status="Cancelled",
+                errorCode=201,
+                message="rejected",
+            )
+        )
+
+    def immediate(contract, order):
+        trade = place(contract, order)
+        reject(trade)
+        return trade
+
+    if not delayed:
+        monkeypatch.setattr(session, "placeOrder", immediate)
+    try:
+        result = await controller.sync()
+        if delayed:
+            assert result is SyncOutcome.OK
+            trade = session.submitted[-1]
+            reject(trade)
+            session.orderStatusEvent.emit(trade)
+            session.errorEvent.emit(
+                trade.order.orderId, 201, "rejected", trade.contract
+            )
+        assert await controller.sync() is (
+            SyncOutcome.FAILED if role == "STOP_LOSS" else SyncOutcome.OK
+        )
+        assert len(session.submitted) == 4
+        assert fresh.book.orders.by_id(4).review_reason
+    finally:
+        await fresh.book.close()
+    _, cold, restarted, _ = restart_entry(fresh, session)
+    restarted.missing_brackets = "restore"
+    assert await restarted.sync() is (
+        SyncOutcome.FAILED if role == "STOP_LOSS" else SyncOutcome.OK
+    )
+    assert len(cold.submitted) == 4
+    if role == "TAKE_PROFIT":
+        assert cold.openTrades()[0].order.orderType == "STP"
+
+
+@pytest.mark.parametrize("fill_stop", [False, True])
+async def test_restore_interrupted_between_replacements(
+    entry_path, restart_entry, monkeypatch, fill_stop
+):
+    """Compare fresh exposure or restart with only the registered stop."""
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0])
+    for trade in broker.openTrades():
+        broker.cancelOrder(trade.order)
+    fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
+    controller.missing_brackets = "restore"
+    submit = controller.trade
+    abort = asyncio.Event()
+    controller.set_sync_abort_event(abort)
+
+    def interrupt(contract, order, **kwargs):
+        trade = submit(contract, order, **kwargs)
+        assert kwargs["role"] == "STOP_LOSS"
+        if fill_stop:
+            now = datetime.now(timezone.utc)
+            execution = ibi.Execution(
+                acctNumber="test",
+                time=now,
+                orderId=order.orderId,
+                permId=order.permId,
+                execId="instant-stop",
+                side="SLD",
+                shares=3,
+                price=90,
+            )
+            item = ibi.Fill(contract, execution, ibi.CommissionReport(), now)
+            session.quantities[contract] = 0
+            trade.fills.append(item)
+            trade.orderStatus.filled = 3
+            trade.orderStatus.remaining = 0
+            trade.orderStatus.status = ibi.OrderStatus.Filled
+            session.execDetailsEvent.emit(trade, item)
+            session.orderStatusEvent.emit(trade)
+        else:
+            abort.set()
+        return trade
+
+    monkeypatch.setattr(controller, "trade", interrupt)
+    try:
+        assert await controller.sync() is (
+            SyncOutcome.OK if fill_stop else SyncOutcome.ABORTED
+        )
+        assert len(session.submitted) == 4
+        if fill_stop:
+            assert session.position_requests >= 2
+            assert fresh.book.positions.for_signal("alpha").filled_quantity == 0
+    finally:
+        await fresh.book.close()
+    _, cold, restarted, _ = restart_entry(fresh, session)
+    restarted.missing_brackets = "restore"
+    assert await restarted.sync() is SyncOutcome.OK
+    if fill_stop:
+        assert not cold.openTrades()
+        assert len(cold.submitted) == 4
+    else:
+        stop, profit = cold.openTrades()
+        assert stop.order.orderId == 4
+        assert profit.order.orderType == "LMT"
+        assert stop.order.ocaGroup == profit.order.ocaGroup

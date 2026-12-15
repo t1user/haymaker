@@ -431,6 +431,29 @@ class OrderInfo:
         """Full execution evidence can resolve an absence without an IB status."""
         return self.trade.isDone() or self.execution_resolution is not None
 
+    @property
+    def is_restoration(self) -> bool:
+        """Identify policy replacements independently of ordinary roll orders."""
+        return (
+            self.role in {"STOP_LOSS", "TAKE_PROFIT"}
+            and self.params.get("restored_bracket") is True
+            and "roll_state_key" not in self.params
+        )
+
+    @property
+    def restoration_rejected(self) -> bool:
+        """IB can report rejection on the status event before the error event."""
+        return self.is_restoration and (
+            self.trade.orderStatus.status == ibi.OrderStatus.Inactive
+            or (
+                self.trade.orderStatus.status == ibi.OrderStatus.Cancelled
+                and any(
+                    entry.status == ibi.OrderStatus.Cancelled and entry.errorCode
+                    for entry in self.trade.log
+                )
+            )
+        )
+
     def fees_complete(self) -> bool:
         """Check chargeable fills without manufacturing API commissions."""
         required = commission_fills(self.report_trade())
@@ -860,6 +883,19 @@ class OrderStore:
             info.required_quantity, info.observed_quantity(info.trade)
         )
         info._persistence_priority = info.priority
+        if (
+            info.is_restoration
+            and not info.review_reason
+            and (
+                info.restoration_rejected
+                or (
+                    previous is None
+                    and info.trade.orderStatus.status
+                    in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
+                )
+            )
+        ):
+            info.review_reason = f"Restored {info.role} rejected for {info.signal_key!r} position={info.position_id}"
         if (
             info.report_ready_at is None
             and info.trade.isDone()

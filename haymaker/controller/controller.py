@@ -20,6 +20,7 @@ from haymaker import misc
 from haymaker.base import Atom
 from haymaker.book import OrderInfo
 from haymaker.book.manual import ManualClose
+from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import (
     OrderIdentityError,
     commission_fills,
@@ -32,7 +33,7 @@ from haymaker.trader import Trader
 
 from .future_roller import FutureRoller
 from .reset import EmergencyReset, Reset
-from .sync_brackets import MissingBracketsPolicy, compatible_exits
+from .sync_brackets import MissingBracketsPolicy
 from ..flex import FlexClient
 from .sync_coordinator import SyncBrokenStateError, SyncCoordinator, SyncRequests
 
@@ -129,9 +130,9 @@ class Controller(Atom):
     _adjustment_callbacks: dict[int, dict[object, Callable[[], None]]] = field(
         default_factory=dict, init=False, repr=False
     )
-    _protection_recovery: dict[str, Callable[[], None]] = field(
-        default_factory=dict, init=False, repr=False
-    )
+    _protection_recovery: dict[
+        str, tuple[Callable[[], None], Callable[[], bool] | None]
+    ] = field(default_factory=dict, init=False, repr=False)
     _execution_mode: ExecutionMode | None = field(default=None, init=False, repr=False)
     _commission_waits: dict[int, asyncio.TimerHandle | None] = field(
         default_factory=dict, init=False, repr=False
@@ -181,9 +182,9 @@ class Controller(Atom):
             raise ControllerError(
                 "controller.position_mismatch_policy must be correct or fail"
             )
-        if self.missing_brackets not in ("ignore", "warn", "remove"):
+        if self.missing_brackets not in ("ignore", "warn", "remove", "restore"):
             raise ControllerError(
-                "controller.missing_brackets must be ignore, warn, or remove"
+                "controller.missing_brackets must be ignore, warn, remove, or restore"
             )
         self.ib.execDetailsEvent.connect(self.onExecDetailsEvent, self._log_event_error)
         self.ib.newOrderEvent.connect(self.onNewOrderEvent, self._log_event_error)
@@ -354,26 +355,30 @@ class Controller(Atom):
         self.future_roller.set_policies(self.future_roll_policies)
 
     def register_protection_recovery(
-        self, signal_key: str, callback: Callable[[], None]
+        self,
+        signal_key: str,
+        callback: Callable[[], None],
+        *,
+        restore: Callable[[], bool] | None = None,
     ) -> None:
-        """Register one model-owned initial-protection recovery hook per signal.
+        """Register one model's initial installation and optional restoration hooks.
 
         Framework plumbing calls these only after broker evidence and positions
         are reconciled, before missing-bracket remediation. Hooks must be
         repeat-safe and must not perform ordinary target convergence.
         """
         previous = self._protection_recovery.get(signal_key)
-        if previous is not None and previous != callback:
+        if previous is not None and previous != (callback, restore):
             raise ValueError(
                 f"Protection recovery already registered for {signal_key!r}"
             )
-        self._protection_recovery[signal_key] = callback
+        self._protection_recovery[signal_key] = (callback, restore)
 
     def recover_protection(self, *, only: str | None = None) -> None:
         """Give models a repair opportunity before missing-bracket remediation."""
         if self.reset or self.zero or self.nuke or self._trading_disabled:
             return
-        for signal_key, callback in self._protection_recovery.items():
+        for signal_key, (callback, _) in self._protection_recovery.items():
             if only is not None and signal_key != only:
                 continue
             try:
@@ -382,6 +387,35 @@ class Controller(Atom):
                 raise SyncBrokenStateError(
                     f"Initial bracket recovery failed for {signal_key!r}: {exc}"
                 ) from exc
+
+    def restore_brackets(self) -> bool:
+        """Ask each established position's model to replace missing exits.
+
+        Return False if a broker event requires a fresh position comparison.
+        """
+        if self.reset or self.zero or self.nuke or self._trading_disabled:
+            return True
+        for key, state in self.book.positions.by_signal().items():
+            if (
+                not state.filled_quantity
+                or self.book.safety.for_signal(key)
+                or self.book.rolls.for_signal(key)
+                or self.book.orders.outstanding_adjustments(signal_key=key)
+            ):
+                continue
+            if self.sync_interrupted() is not None:
+                return False
+            hooks = self._protection_recovery.get(key)
+            try:
+                if not hooks or not hooks[1]:
+                    raise RuntimeError("No registered bracket owner")
+                if not hooks[1]():
+                    return False
+            except Exception as exc:
+                raise SyncBrokenStateError(
+                    f"Bracket restoration failed for {key!r} position={state.position_id}: {exc}"
+                ) from exc
+        return True
 
     async def run(self) -> SyncOutcome:
         """Reconcile broker state and arm runtime timers."""
@@ -804,6 +838,8 @@ class Controller(Atom):
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
             self.check_commission_completion(info)
+            if info.restoration_rejected:
+                self._report_restoration_rejection(info)
             if self.broker_ready and info.execution_gap():
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
@@ -1434,6 +1470,16 @@ class Controller(Atom):
             trade.order.permId,
         )
 
+    def _report_restoration_rejection(self, info: OrderInfo) -> None:
+        reason = f"Restored {info.role} rejected for {info.signal_key!r} position={info.position_id} orderId={info.orderId}"
+        if not info.review_reason:
+            info.review_reason = reason
+            self.book.save_order(info)
+        if info.role == StandardOrderRole.STOP_LOSS:
+            self.disable_trading(reason)
+        else:
+            log.error("%s. Check the surviving stop.", reason)
+
     def onErrEvent(
         self,
         reqId: int,
@@ -1448,6 +1494,16 @@ class Controller(Atom):
         role = info.role if info is not None else ""
         order = info.trade.order if info is not None else ""
         context = f"{contract=}, {model_name} | {role} | {order}"
+        if (
+            info
+            and info.is_restoration
+            and not info.review_reason
+            and (
+                errorCode == 201
+                or (errorCode == 202 and "YOUR ORDER IS NOT ACCEPTED" in errorString)
+            )
+        ):
+            self._report_restoration_rejection(info)
         if errorCode == 201:
             log.critical(
                 "ORDER REJECTED: %s errorCode=%s, %s", errorString, errorCode, context

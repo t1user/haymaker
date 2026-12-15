@@ -166,10 +166,14 @@ a shared Portfolio or make execution models own contract allocation policy.
   Contract ticks. Reject custom legs that override Trade extraction or calling
   when their required Trade is unavailable. Reuse a compatible take-profit's
   OCA group and type. Never invent fills or use a newer target's inputs.
-- Previously active/cancelled/rejected stops are not reconstructed from entry
-  price; broker-maintained trailing state may be lost. Remaining missing-stop
-  handling follows `controller.missing_brackets` (ignore/warn/remove, default
-  ignore). Do not imply all missing protection automatically disables trading.
+- After initial installation, `controller.missing_brackets` defaults to
+  `ignore`. Only `restore` replaces lost configured legs. Leave compatible
+  survivors in their OCA group. Confirm the stop and holding before adding
+  a take-profit. Use the held inputs and original entry price, then translate
+  absolute prices once by the cumulative roll spread. A fresh trail loses
+  its broker-maintained level. Restart adjustments in their initial form.
+  A failed required stop fails reconciliation. Keep a working stop if the
+  optional leg fails. Retain rejected replacements for offline review.
 - An emergency close under `remove` reserves the holding until flat. Its
   final fill clears the target and protection without blocking a direction.
   A winning protective exit retains its direction block. An incomplete
