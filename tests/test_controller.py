@@ -3079,3 +3079,26 @@ def test_emergency_residual_does_not_guess_signal(controller_runtime, monkeypatc
     assert liquidation.order.totalQuantity == 3
     info = runtime.book.orders.by_id(liquidation.order.orderId)
     assert info.signal_key is info.position_id is info.contract_spec_key is None
+
+
+async def test_reconciliation_requested_during_discovery(
+    controller_runtime, monkeypatch
+):
+    runtime, controller, _ = controller_runtime
+    set_broker_state(controller, monkeypatch)
+    calls = []
+
+    async def sync():
+        calls.append("sync")
+        return SyncOutcome.OK
+
+    def discover():
+        calls.append("roll")
+        controller.request_reconciliation()
+        controller.request_reconciliation()
+
+    monkeypatch.setattr(controller, "sync", sync)
+    monkeypatch.setattr(controller.future_roller, "roll", discover)
+    controller.request_position_sync()
+    await controller._extra_sync
+    assert calls == ["sync", "roll", "sync"]

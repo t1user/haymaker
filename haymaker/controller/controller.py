@@ -106,6 +106,7 @@ class Controller(Atom):
         default_factory=list, init=False, repr=False
     )
     _extra_sync: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _sync_requested: bool = field(default=False, init=False)
     _roll_after_sync: bool = field(default=False, init=False)
     _sync_timer: ev.Timer | None = field(default=None, repr=False)
     _health_check_timer: ev.Timer | None = field(default=None, repr=False)
@@ -313,6 +314,7 @@ class Controller(Atom):
     def suspend_broker_work(self) -> None:
         """Defer roll discovery until reconciliation completes again."""
         self.broker_generation += 1
+        self._sync_requested = self._roll_after_sync = False
         self._adjustment_callbacks.clear()
         self.book.release_signal()
         self._broker_ready = False
@@ -469,6 +471,7 @@ class Controller(Atom):
 
     def request_reconciliation(self) -> None:
         """Coalesce checks after a successful broker probe or suspected execution gap."""
+        self._sync_requested = True
         if self._extra_sync is None or self._extra_sync.done():
             self._extra_sync = asyncio.create_task(
                 self._run_extra_sync(), name="controller-extra-sync"
@@ -476,12 +479,20 @@ class Controller(Atom):
 
     async def _run_extra_sync(self) -> None:
         try:
-            if await self.sync() is SyncOutcome.OK and self._roll_after_sync:
-                self.future_roller.roll()
+            while self._sync_requested and not (self.reset or self.zero or self.nuke):
+                self._sync_requested = False
+                generation = self.broker_generation
+                if await self.sync() is not SyncOutcome.OK:
+                    return
+                if generation != self.broker_generation:
+                    continue
+                if self._roll_after_sync:
+                    self._roll_after_sync = False
+                    self.future_roller.roll()
         except Exception as exc:
             self.disable_trading(f"Reconciliation failed: {exc}")
         finally:
-            self._roll_after_sync = False
+            self._sync_requested = self._roll_after_sync = False
 
     def schedule_future_roll(self) -> None:
         """Install the single app-lifetime daily UTC roll callback."""

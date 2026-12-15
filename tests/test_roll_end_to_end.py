@@ -534,3 +534,30 @@ async def test_restored_target_after_old_expiry_leaves_registry(
     cold.update_signal_target(replace(target, contract=old, target_quantity=-2))
     with pytest.raises(KeyError):
         cold.validate_ownership()
+
+
+async def test_signal_completion_checks_destination_policy(rolling, monkeypatch):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    checks = []
+
+    async def policy(owner):
+        assert owner._sync_lock.locked()
+        checks.append(owner.book.positions.for_signal("alpha").contract)
+        return True
+
+    monkeypatch.setattr("haymaker.controller.sync_coordinator.sync_brackets", policy)
+    controller.future_roller.roll()
+    await broker.fill(broker.submitted[-1])
+    await controller._extra_sync
+    assert checks == [active]

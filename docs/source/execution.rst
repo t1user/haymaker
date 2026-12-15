@@ -793,6 +793,10 @@ roll left a target on an expired Contract, compare its decision time,
 quantity and Contract with the holding and broker executions before offline
 repair. Startup still requires a qualified target Contract.
 
+After the entire signal roll completes, Controller notifies the models and
+requests reconciliation before further discovery. The destination receives
+the usual bracket policy check after pending adjustments settle.
+
 The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages

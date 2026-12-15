@@ -377,7 +377,10 @@ class FutureRoller:
             if not self._checking:
                 self.roll()
         else:
-            loop.call_soon(self.roll)
+            if state.mode is ExecutionMode.SIGNAL:
+                self.controller.request_position_sync()
+            else:
+                loop.call_soon(self.roll)
 
     def __repr__(self) -> str:
         return (

@@ -348,6 +348,9 @@ and distinguish pre-existing failures from regressions.
   reduction, reversal or ambiguous ownership. Scheduled roll discovery runs
   after the same serialized sync. A cache mismatch defers
   discovery to reconciliation rather than persisting a blocked roll.
+  Signal roll completion notifies all participants before requesting a fresh
+  comparison and bracket policy check. Coalesce requests during discovery
+  without dropping work after the current comparison.
 - `controller.position_mismatch_policy` is `fail` by default, with `correct`
   opting into inferred signal execution corrections. Enforce failure before order
   shortcuts, roll advancement and protection recovery. Failed reconciliation

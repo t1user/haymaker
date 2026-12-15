@@ -301,11 +301,15 @@ class SyncCoordinator:
 
         for close in ready:
             book.confirm_manual_close(close)
+        before = book.mutation_number
         try:
             self.controller.future_roller.recover()
         except (RuntimeError, TypeError, ValueError) as exc:
             raise SyncBrokenStateError("futures roll recovery failed") from exc
 
+        if before != book.mutation_number:
+            self.needs_snapshot = True
+            return False
         self.controller.recover_protection()
         try:
             before = book.mutation_number
