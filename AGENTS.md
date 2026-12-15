@@ -328,6 +328,8 @@ and distinguish pre-existing failures from regressions.
   blocked rolls. Use the current participant and generation for order attribution.
   Confirm cancellations before releasing old protection and persist contract
   target transfers with roll completion. See the components guide for sequencing.
+  Move a satisfied signal target, its holding and cumulative protection
+  adjustment in one signal write. Preserve superseding targets.
   Both execution modes share BAG/explicit-leg contribution rules: explicit leg
   evidence replaces the BAG fallback instead of counting it again.
 - Reconcile aggregate logical quantity against broker net quantity per concrete

@@ -230,6 +230,8 @@ a shared Portfolio or make execution models own contract allocation policy.
   and offsets unchanged, including TRAIL `auxPrice`.
 - Book transfers the position and adds the signed spread to
   `ProtectionState.price_adjustment` once. Preserve the original entry facts.
+  Move a matching nonzero target on the old Contract with its holding.
+  Keep flat, opposite and separately directed targets unchanged.
   A legacy position without a verified basis retains an unknown adjustment.
 - After movement, replace protection; the new critical stop must be active
   before roll completion, while take-profit replacement is optional.

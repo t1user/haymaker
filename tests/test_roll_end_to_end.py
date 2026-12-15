@@ -328,7 +328,7 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
     assert state.protection.entry_price == 100
     assert state.protection.price_adjustment == combo.orderStatus.avgFillPrice
     assert state.position_id == position_id
-    assert state.target_contract == (next_ if reverse_during_roll else old)
+    assert state.target_contract == (next_ if reverse_during_roll else active)
     assert state.protection_inputs == {"atr": 5}
     key = runtime.contract_registry.series_key(old)
     assert runtime.book.rolls.for_series(key).stage is FutureRollStage.COMPLETE
@@ -486,3 +486,51 @@ async def test_restore_rolled_brackets_on_cold_restart(
         assert restored.contract == active
         assert restored.order.auxPrice == expected.order.auxPrice
         assert restored.order.lmtPrice == expected.order.lmtPrice
+
+
+async def test_restored_target_after_old_expiry_leaves_registry(
+    rolling, order_saver, state_saver
+):
+    runtime, broker, controller, (old, active, next_) = rolling
+    model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    original = runtime.book.targets.for_signal("alpha")
+    entry = broker.submitted[0]
+    await broker.commission(entry, await broker.fill(entry))
+    controller.future_roller.roll()
+    combo = broker.submitted[-1]
+    await broker.commission(combo, await broker.fill(combo))
+    await settle_events()
+    registry = ContractRegistry()
+    registry.register_contract_spec(ibi.Future("ES", exchange="CME"))
+    registry.reset_data(
+        [
+            [
+                ibi.ContractDetails(contract=c, timeZoneId="UTC", minTick=0.25)
+                for c in (active, next_)
+            ]
+        ]
+    )
+    cold = Book(
+        order_saver=order_saver,
+        state_saver=state_saver,
+        restore=True,
+        save_async=False,
+        contract_registry=registry,
+    )
+    cold.validate_ownership()
+    target = cold.targets.for_signal("alpha")
+    assert target == replace(original, contract=active)
+    assert cold.protection.for_signal("alpha").entry_contract == old
+    cold.update_signal_target(replace(target, contract=old, target_quantity=-2))
+    with pytest.raises(KeyError):
+        cold.validate_ownership()

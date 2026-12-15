@@ -787,6 +787,12 @@ adjustment. After moving a position, the executor cancels its old protection and
 installs an active replacement stop before advancing. Take-profit replacement
 is optional and best effort.
 
+A satisfied signal target follows its holding to the destination. A flat
+decision, reversal or separately selected expiry stays unchanged. If a past
+roll left a target on an expired Contract, compare its decision time,
+quantity and Contract with the holding and broker executions before offline
+repair. Startup still requires a qualified target Contract.
+
 The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages

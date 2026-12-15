@@ -698,7 +698,17 @@ class Book:
             or state.filled_quantity != participant.filled_quantity
         ):
             raise ValueError("Signal position changed while roll was in flight")
+        target = state.target
+        if (
+            target
+            and target.contract == roll.old_contract
+            and target.target_quantity == state.filled_quantity
+            and state.filled_quantity
+        ):
+            target = replace(target, contract=roll.new_contract)
         if state.contract == roll.new_contract:
+            if target is not state.target:
+                self._update_signal_state(replace(state, target=target))
             return
         if state.contract != roll.old_contract:
             raise ValueError("Signal position moved to an unexpected Contract")
@@ -711,6 +721,7 @@ class Book:
                 position=replace(
                     state.position, contract=roll.new_contract, updated_at=utc_now()
                 ),
+                target=target,
                 protection=replace(state.protection, price_adjustment=adjustment),
             )
         )
