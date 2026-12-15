@@ -28,8 +28,10 @@ and fixture creation. It excludes the separate Mongo server. The runs
 share a process and warm caches. The check rejects a collection scan or
 extra archive work. Timings vary with load.
 
-The fake saver recorded three state reads, one filtered order read and
-four order decodes at each size. Three reconnect comparisons made no
+The fake saver checks the exact filter and counts reads and decodes.
+Only the MongoDB benchmark varies the number of archived orders.
+The fake tests require three state reads, one filtered order read and
+four order decodes. Three reconnect comparisons made no
 accounting reads or writes, execution requests or Flex requests. With
 2,000 unrelated session fills each pass visited exactly 2,000. With an
 earlier write stalled, a sample submission reached `trader.trade` after

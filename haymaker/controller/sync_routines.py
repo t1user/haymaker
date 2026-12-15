@@ -26,7 +26,6 @@ class OrderSync:
         self.unknown: list[ibi.Trade] = []
         self.done: list[ibi.Trade] = []
         self.unresolved: list[ibi.Trade] = []
-        self.recovered_terminal_fills = False
         self.recovered_fills = False
         self.terminal_gaps: list[str] = []
         self.open_ids: set[int] = set()
@@ -148,7 +147,6 @@ class OrderSync:
             self.book.recover_terminal_executions(info, fills)
             if len(info.fills) > received:
                 self.recovered_fills = True
-                self.recovered_terminal_fills |= info.trade.isDone()
             if info.execution_gap():
                 quantity, _ = execution_totals(info.report_trade())
                 self.terminal_gaps.append(

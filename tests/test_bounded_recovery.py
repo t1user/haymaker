@@ -1,4 +1,4 @@
-"""Measure resident work independently of archived orders and session history."""
+"""Check filtered recovery, session work and release of resident orders."""
 
 import asyncio
 import gc
@@ -33,20 +33,17 @@ from haymaker.enums import ExecutionMode
 
 
 class IndexedOrders:
-    """Expose only the partial index. An archive scan fails on its first row."""
+    """Require a single filtered read of the unfinished orders."""
 
-    def __init__(self, current, archive_size):
+    def __init__(self, current):
         self.current = current
-        self.archive = range(100, 100 + archive_size)
         self.queries = []
         self.examined = 0
 
     def read(self, query):
         self.queries.append(query)
         if query != {"terminated": False}:
-            raise AssertionError(
-                f"Unfiltered access to {len(self.archive)} archived rows"
-            )
+            raise AssertionError(f"Unexpected order query {query!r}")
         assert len(self.queries) == 1
         for row in self.current:
             self.examined += 1
@@ -56,7 +53,6 @@ class IndexedOrders:
         raise AssertionError("Unexpected order existence read")
 
 
-@pytest.mark.parametrize("archive_size", [0, 10_000, 1_000_000])
 @pytest.mark.parametrize("session_size", [0, 2000])
 async def test_fixed_restore_and_clean_sync(
     book,
@@ -64,7 +60,6 @@ async def test_fixed_restore_and_clean_sync(
     state_saver,
     atom_runtime_factory,
     monkeypatch,
-    archive_size,
     session_size,
 ):
     broker = PositionBroker()
@@ -88,7 +83,7 @@ async def test_fixed_restore_and_clean_sync(
         )
         broker.submitted.append(stop)
         broker.quantities[stop.contract] = 1
-    indexed = IndexedOrders(order_saver.read({"terminated": False}), archive_size)
+    indexed = IndexedOrders(order_saver.read({"terminated": False}))
     decode = Mock(wraps=OrderInfo.decode)
     monkeypatch.setattr(OrderInfo, "decode", decode)
     state_read = Mock(wraps=state_saver.read)
@@ -103,7 +98,6 @@ async def test_fixed_restore_and_clean_sync(
         blotter=blotter,
     )
     assert state_read.call_count == 3
-    assert len(indexed.archive) == archive_size
     state_read.side_effect = AssertionError("sync read")
     runtime = atom_runtime_factory(ib=broker, book_=restored)
     controller = runtime.bind_controller(Controller(trader=runtime.trader))
@@ -126,6 +120,7 @@ async def test_fixed_restore_and_clean_sync(
     assert indexed.queries == [{"terminated": False}]
     assert indexed.examined == decode.call_count == 4
     assert restored.mutation_number == 0
+    assert restored.orders.by_id(historical.order.orderId) is None
     assert len(restored.orders.query()) == 4
     assert all(not r.fills for r in restored.orders.query())
     assert len(restored._writer._revisions) == 9

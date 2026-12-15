@@ -880,21 +880,10 @@ class Controller(Atom):
     def onExecDetailsEvent(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Match, persist, and account one broker execution callback."""
 
-        self._account_execution(trade, fill, live=True)
-
-    def account_cached_execution(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
-        """Recover evidence for resident orders without admitting cached trades."""
-        self._account_execution(trade, fill, live=False)
-
-    def _account_execution(
-        self, trade: ibi.Trade, fill: ibi.Fill, *, live: bool
-    ) -> None:
         info = None
         try:
             info = self.book.orders.match_trade(trade)
             unknown = info is None or info.role == StandardOrderRole.UNKNOWN
-            if unknown and not live:
-                return
             # A genuine unkeyed execution cannot pass ordinary Trade matching.
             execution = fill.execution
             if (
@@ -940,7 +929,7 @@ class Controller(Atom):
         if reason := self.book.safety.review_reason:
             self.disable_trading(reason)
         self.check_commission_completion(info)
-        if live and info.role == StandardOrderRole.MANUAL:
+        if info.role == StandardOrderRole.MANUAL:
             self._schedule_manual_check(info)
 
     def bind_adjustment(

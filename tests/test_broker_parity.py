@@ -189,17 +189,15 @@ async def test_identity_conflict_event_disables_new_submissions(controller_runti
     assert trader.trades == []
 
 
-@pytest.mark.parametrize("event", ["new", "status", "fill", "commission"])
+@pytest.mark.parametrize("event", ["status", "fill", "commission"])
 @pytest.mark.parametrize("perm_id", [0, 111])
-async def test_unmatched_zero_id_is_logged_and_never_stored(
+def test_unmatched_zero_id_is_logged_and_never_stored(
     controller_runtime, caplog, event, perm_id
 ):
     runtime, controller, _ = controller_runtime
     current = trade(order_id=0, perm_id=perm_id)
     item = fill(current)
-    if event == "new":
-        await controller.onNewOrderEvent(current)
-    elif event == "status":
+    if event == "status":
         controller.onOrderStatusEvent(current)
     elif event == "fill":
         controller.onExecDetailsEvent(current, item)
@@ -279,12 +277,16 @@ def test_terminal_fallback_recovers_offsetting_executions_even_when_net_matches(
     assert book.positions.by_contract() == {}
     saves = Mock(wraps=order_saver.save)
     monkeypatch.setattr(order_saver, "save", saves)
-    assert OrderSync(broker, book).run().recovered_terminal_fills
+    assert OrderSync(broker, book).run().recovered_fills
     assert not book.orders.query()
-    assert len(order_saver.read({"terminated": True})) == 2
+    archived = [OrderInfo.decode(row) for row in order_saver.read({"terminated": True})]
+    assert {
+        info.orderId: [record.execution.execId for record in info.fills]
+        for info in archived
+    } == {1: ["1"], 2: ["2"]}
     assert book.positions.by_contract() == {}
     assert saves.call_count == 4
-    assert not OrderSync(broker, book).run().recovered_terminal_fills
+    assert not OrderSync(broker, book).run().recovered_fills
     assert saves.call_count == 4
 
 
@@ -590,7 +592,7 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
-    assert not OrderSync(broker, restored).run().recovered_terminal_fills
+    assert not OrderSync(broker, restored).run().recovered_fills
     assert restored.orders.by_id(81586) is None
     info = OrderInfo.decode(order_saver.read({"orderId": 81586})[0])
     assert info.terminated

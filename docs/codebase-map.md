@@ -109,8 +109,10 @@ The research package is intentionally separate from live execution. It works dir
   execution verification, fill and commission event processing, Trade
   rebinding, futures-roll scheduling/discovery/recovery coordination, emergency
   modes, and broker message handling.
-  Sync retries broker-position freshness failures, back-reports known fills
-  before comparison, and fails unexplained position mismatches by default.
+  OrderSync sends cached fills for resident orders to
+  `Book.recover_terminal_executions`. Only live callbacks can admit manual
+  orders. Sync requests fresh positions after recovering executions, retries
+  stale comparisons and fails unexplained position mismatches by default.
   `position_mismatch_policy: correct` opts into inferred corrections, with
   supervisor-owned recovery before correction where required.
   Whole sync cycles are serialized. Accounting callbacks remain active during
