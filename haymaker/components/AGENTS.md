@@ -152,6 +152,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   position_id. Hold `contract/protection_inputs` separately from pending
   `target_contract/target_protection_inputs`; target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
+- Give each fresh OPEN its own position ID and accepted inputs. Release
+  the unused identity on confirmed zero-fill cancellation or suppression.
+  Keep the latest target, direction block and accounting cutoff. Rebind
+  working entries and retain their identity through partial fills.
 - Snapshot decision metadata at signal target acceptance. Keep it in
   `target_metadata` and copy it to OPEN and CLOSE `params["metadata"]`.
   CLOSE uses the held position's validated protection inputs even when the

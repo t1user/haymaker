@@ -424,6 +424,16 @@ class Book:
             and owner.contract_spec_key not in self.positions._contracts
         ):
             self.targets._save(owner)
+        if (
+            info.role == "OPEN"
+            and info.signal_key
+            and info.position_id
+            and info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
+            and not info.unsettled
+            and not info.fills
+            and not info.trade.fills
+        ):
+            self.release_unfilled_entry(info.signal_key, info.position_id)
         if registering and info.role == "STOP_LOSS" and info.signal_key:
             state = self.positions._for_signal(info.signal_key)
             if (
@@ -824,7 +834,7 @@ class Book:
         metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalPosition:
-        """Create and persist a fresh independently managed position."""
+        """Assign a fresh ID for each OPEN attempt and keep it through fills and rolls."""
 
         return self._update_signal_state(
             self.positions._new_position(
@@ -837,6 +847,23 @@ class Book:
                 protection_inputs=protection_inputs,
             )
         ).position
+
+    def release_unfilled_entry(self, signal_key: str, position_id: str) -> None:
+        """Release a suppressed or cancelled attempt without changing its target."""
+        state = self.positions._for_signal(signal_key)
+        if state and state.position_id == position_id and not state.filled_quantity:
+            self._update_signal_state(
+                replace(
+                    state,
+                    position=replace(
+                        state.position,
+                        contract=None,
+                        position_id=None,
+                        updated_at=utc_now(),
+                    ),
+                    protection=ProtectionState(signal_key=signal_key, position_id=None),
+                )
+            )
 
     def close_signal_position(self, signal_key: str) -> SignalPosition:
         """Close one signal position through the shared accounting path."""

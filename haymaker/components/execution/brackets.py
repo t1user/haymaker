@@ -468,6 +468,7 @@ class BracketExecutionModel(ExecutionModel):
                 f"Conflicting futures-roll policy for signal {signal_key!r}"
             )
         self.signal_key = signal_key
+        self._entry_attempt: tuple[int, str | None] | None = None
         self.stop = stop
         self.take_profit = take_profit
         defaults = self.runtime.order_defaults
@@ -783,16 +784,17 @@ class BracketExecutionModel(ExecutionModel):
         contract = accepted.contract
         if contract is None:
             raise RuntimeError("Pending entry has no target Contract in Book")
-        if state.position_id is None or state.contract != accepted.contract:
-            state = self.book.create_signal_position(
-                self.signal_key,
-                self.name,
-                contract,
-                target_quantity=target,
-                target_created_at=accepted.target_created_at,
-                metadata=accepted.metadata,
-                protection_inputs=accepted.protection_inputs,
-            )
+        if state.position_id is not None:
+            raise RuntimeError("Unverified previous OPEN requires reconciliation")
+        state = self.book.create_signal_position(
+            self.signal_key,
+            self.name,
+            contract,
+            target_quantity=target,
+            target_created_at=accepted.target_created_at,
+            metadata=accepted.metadata,
+            protection_inputs=accepted.protection_inputs,
+        )
         order = ibi.Order(
             **self.open_options,
             action=action(sign(target)),
@@ -812,6 +814,8 @@ class BracketExecutionModel(ExecutionModel):
         )
         if trade is not None:
             self._bind_entry(trade)
+        elif state.position_id:
+            self.book.release_unfilled_entry(self.signal_key, state.position_id)
 
     def _current_protection_inputs(self, state: SignalPosition) -> Mapping[str, Any]:
         protection = self.book.protection.for_signal(state.signal_key)
@@ -852,6 +856,7 @@ class BracketExecutionModel(ExecutionModel):
         info = self.book.orders.match_trade(trade)
         if info is not None:
             order_id, position_id = info.orderId, info.position_id
+            self._entry_attempt = order_id, position_id
             self.controller.bind_adjustment(
                 trade, id(self), lambda: self._complete_entry(order_id, position_id)
             )
@@ -883,7 +888,10 @@ class BracketExecutionModel(ExecutionModel):
     def _complete_entry(self, order_id: int, position_id: str | None) -> None:
         """Install protection before resuming a newer close or reversal target."""
         state = self.book.positions.for_signal(self.signal_key)
-        if state is None or state.position_id != position_id:
+        if self._entry_attempt != (order_id, position_id):
+            return
+        self._entry_attempt = None
+        if state is None or state.position_id not in (None, position_id):
             return
         try:
             info = self.book.orders.by_id(order_id)

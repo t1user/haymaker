@@ -1013,3 +1013,26 @@ async def test_restore_interrupted_between_replacements(
         assert stop.order.orderId == 4
         assert profit.order.orderType == "LMT"
         assert stop.order.ocaGroup == profit.order.ocaGroup
+
+
+async def test_restart_after_unfilled_cancellation(entry_path, restart_entry):
+    runtime, broker, model, pipe = entry_path
+    first = broker.submitted[0]
+    old = runtime.book.positions.for_signal("alpha").position_id
+    model.accept(
+        PositionTarget(
+            signal_key="alpha",
+            contract=first.contract,
+            target_quantity=-3,
+            intent=TargetIntent.REVERSE,
+            metadata={"atr": 12},
+        )
+    )
+    runtime.controller.suspend_broker_work()
+    broker.cancelOrder(first.order)
+    fresh, replacement, controller, recovered = restart_entry(runtime, broker)
+    assert await controller.run() is SyncOutcome.OK
+    recovered.onStart({})
+    assert len(replacement.submitted) == 2
+    assert fresh.book.positions.for_signal("alpha").position_id != old
+    assert fresh.book.protection.for_signal("alpha").protection_inputs == {"atr": 12}

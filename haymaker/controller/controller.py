@@ -836,6 +836,9 @@ class Controller(Atom):
                 trade.order.orderId,
             )
             return
+        # Synchronous retirement can detach the cancelledEvent listener.
+        if trade.orderStatus.status in {"Cancelled", "ApiCancelled"}:
+            self._resume_adjustment(trade.order.orderId)
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
             self.check_commission_completion(info)

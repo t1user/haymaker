@@ -516,6 +516,46 @@ def test_suppressed_entry_can_retry(position, monkeypatch):
     )
     signal.onData(observation(1))
     assert not broker.submitted
+    assert runtime.book.positions.for_signal("alpha").position_id is None
     monkeypatch.setattr(runtime.controller, "verify_market_open", lambda contract: True)
+    signal.onData(observation(1, atr=12))
+    assert len(broker.submitted) == 1
+    assert runtime.book.protection.for_signal("alpha").protection_inputs == {"atr": 12}
+
+
+@pytest.mark.parametrize("new_expiry", [False, True])
+async def test_cancelled_open_gets_fresh_inputs(position, new_expiry):
+    runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
+    first = broker.submitted[0]
+    old = runtime.book.positions.for_signal("alpha").position_id
+    if new_expiry:
+        signal.contract = ibi.Future(
+            "ES", conId=102, exchange="CME", localSymbol="ESZ6"
+        )
+    signal.onData(observation(-1, atr=12))
+    broker.cancelOrder(first.order)
+    await settle_events()
+    second = broker.submitted[1]
+    held = runtime.book.positions.for_signal("alpha")
+    assert held.position_id and held.position_id != old
+    assert held.contract == signal.contract
+    assert runtime.book.protection.for_signal("alpha").protection_inputs == {"atr": 12}
+    assert runtime.book.orders.by_id(second.order.orderId).params["atr"] == 12
+    model._complete_entry(first.order.orderId, old)
+    await broker.fill(second, price=100)
+    assert len(broker.submitted) == 4
+    assert broker.submitted[2].order.auxPrice == 124
+
+
+async def test_cancelled_open_to_flat_releases_identity(position):
+    runtime, broker, signal, model, pipe = position
+    signal.signal_type = SignalType.STATE
+    signal.onData(observation(1))
+    signal.onData(observation(0))
+    broker.cancelOrder(broker.submitted[0].order)
+    await settle_events()
+    held = runtime.book.positions.for_signal("alpha")
+    assert held.position_id is held.contract is None
+    assert not runtime.book.protection.for_signal("alpha").protection_inputs
     assert len(broker.submitted) == 1

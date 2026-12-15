@@ -598,6 +598,9 @@ Contracts to trade; execution does not substitute another held expiry.
 :class:`~haymaker.components.BracketExecutionModel` manages one configured
 ``signal_key``. Initial targets require consistent intent, same-side non-zero
 resizing is rejected, and each opening position gets a fresh ``position_id``.
+A suppressed OPEN or confirmed cancellation without fills releases that ID.
+The next attempt uses the latest accepted target and its protection inputs.
+A partial fill retains the original ID and inputs.
 Protective brackets are attached only after the entry is completely filled.
 The stop-loss is critical protection for every established position; a
 take-profit is optional and its absence is not a synchronization failure.
