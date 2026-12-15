@@ -116,9 +116,14 @@ class SignalPosition:
         aware_datetime(self.updated_at, "updated_at")
 
 
+STOP_TYPES = frozenset({"STP", "STP LMT", "TRAIL", "FIX PEGGED"})
+
+
 def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
     """Check that the remaining exits share an OCA group and cover the holding."""
     groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
+    if len({info.role for info in exits}) != len(exits):
+        return False
     return len(groups) <= 1 and all(
         info.signal_key == state.signal_key
         and info.position_id == state.position_id
@@ -127,7 +132,7 @@ def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> boo
         and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
         and info.trade.remaining() == abs(state.filled_quantity)
         and info.signed_working_quantity == -state.filled_quantity
-        and info.trade.order.ocaGroup
+        and info.trade.order.ocaGroup.strip()
         and info.trade.order.ocaType in {1, 2, 3}
         and info.active
         and not (info.discrepancy or info.review_reason or info.execution_gap())

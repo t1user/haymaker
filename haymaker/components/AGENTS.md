@@ -168,6 +168,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Attach protection only after complete entry filling. Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.
+  Copy both group and type from verified survivors. Reject unresolved,
+  duplicate or incompatible exits before closing.
 - Book saves the signed entry size, concrete Contract and weighted price in
   ProtectionState with the final normalized OPEN fill. Registering the initial
   stop sets stop_installed in the same operation.

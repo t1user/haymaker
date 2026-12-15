@@ -606,6 +606,9 @@ The stop-loss is critical protection for every established position; a
 take-profit is optional and its absence is not a synchronization failure.
 Regular CLOSE orders join the active brackets' OCA group, allowing IB to cancel
 the unfilled protective orders when any exit fills.
+The close copies both the group and type from surviving exits. Each exit
+must cover the remaining holding and agree on ownership and OCA terms.
+Unresolved or incompatible exits prevent a competing close.
 
 If an entry fills completely while Haymaker is offline, its model restores
 missed initial brackets automatically after order/position reconciliation and

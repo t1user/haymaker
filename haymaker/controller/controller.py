@@ -1387,12 +1387,7 @@ class Controller(Atom):
             return
         if self.book.orders.outstanding_adjustments(signal_key=signal_key):
             raise SyncBrokenStateError(f"Unsettled adjustment for {signal_key!r}")
-        exits = tuple(
-            info
-            for info in self.book.orders.query(signal_key=signal_key)
-            if info.role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
-            and info.unsettled
-        )
+        exits = self.book.orders.unsettled_exits(signal_key)
         if not compatible_exits(state, exits):
             raise SyncBrokenStateError(f"Unsafe protective exits for {signal_key!r}")
         action = "BUY" if state.filled_quantity < 0 else "SELL"

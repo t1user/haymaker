@@ -18,6 +18,7 @@ import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
 from ... import misc
+from ...book.positions import STOP_TYPES
 from ...book.rolls import ProtectionTerms
 from ...async_wrappers import create_background_task
 from ...enums import ExecutionMode
@@ -779,8 +780,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 and stop.execution_model_name == position.execution_model_name
                 and stop.trade.contract == position.contract
                 and stop.signed_total_quantity == -position.filled_quantity
-                and stop.trade.order.orderType
-                in {"STP", "STP LMT", "TRAIL", "FIX PEGGED"}
+                and stop.trade.order.orderType in STOP_TYPES
                 and not (
                     stop.fills
                     or stop.execution_gap()

@@ -12,7 +12,7 @@ import ib_insync as ibi
 
 from ...enums import ExecutionMode
 from ...book.orders import EMERGENCY_CLOSE
-from ...book.positions import compatible_exits
+from ...book.positions import STOP_TYPES, compatible_exits
 from ...book import FutureRollStage, OrderInfo, SignalPosition, SignalTarget, RollState
 from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
@@ -828,7 +828,7 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError("Cannot close a position without its held Contract")
         options = {
             **self.close_options,
-            **self._active_signal_oca_options(),
+            **self._active_signal_oca_options(state),
         }
         order = ibi.Order(
             **options,
@@ -864,26 +864,14 @@ class BracketExecutionModel(ExecutionModel):
     def _bind_convergence(self, trade: ibi.Trade) -> None:
         self.controller.bind_adjustment(trade, id(self), self._converge)
 
-    def _active_signal_oca_options(self) -> dict[str, Any]:
-        """Return the shared OCA identity of this position's active brackets."""
-
-        groups = {
-            info.trade.order.ocaGroup
-            for info in self.book.orders.active(signal_key=self.signal_key)
-            if info.role
-            in {
-                StandardOrderRole.STOP_LOSS,
-                StandardOrderRole.TAKE_PROFIT,
-            }
-            and info.trade.order.ocaGroup
-        }
-        if not groups:
+    def _active_signal_oca_options(self, state: SignalPosition) -> dict[str, Any]:
+        exits = self.book.orders.unsettled_exits(self.signal_key)
+        if not compatible_exits(state, exits):
+            raise RuntimeError("Incompatible or unconfirmed protective orders")
+        if not exits:
             return {}
-        if len(groups) != 1:
-            raise RuntimeError(
-                f"Active brackets for {self.signal_key!r} have different OCA groups"
-            )
-        return {"ocaGroup": groups.pop(), "ocaType": self.oca_type}
+        order = exits[0].trade.order
+        return {"ocaGroup": order.ocaGroup, "ocaType": order.ocaType}
 
     def _complete_entry(self, order_id: int, position_id: str | None) -> None:
         """Install protection before resuming a newer close or reversal target."""
@@ -966,17 +954,7 @@ class BracketExecutionModel(ExecutionModel):
         take_profits = [
             order for order in orders if order.role == StandardOrderRole.TAKE_PROFIT
         ]
-        if take_profits and (
-            len(take_profits) != 1
-            or not take_profits[0].active
-            or take_profits[0].execution_model_name != self.name
-            or take_profits[0].trade.contract != state.contract
-            or take_profits[0].trade.remaining() != abs(state.filled_quantity)
-            or take_profits[0].trade.order.action
-            != action(-sign(state.filled_quantity))
-            or not take_profits[0].trade.order.ocaGroup
-            or take_profits[0].trade.order.ocaType not in {1, 2, 3}
-        ):
+        if not compatible_exits(state, tuple(take_profits)):
             raise RuntimeError(
                 "Existing take-profit is incompatible with initial brackets"
             )
@@ -1107,19 +1085,12 @@ class BracketExecutionModel(ExecutionModel):
                 )
             if not info.terminal:
                 exits.append(info)
-        if not compatible_exits(state, tuple(exits)) or len(
-            {o.role for o in exits}
-        ) != len(exits):
+        if not compatible_exits(state, tuple(exits)):
             raise RuntimeError("Incompatible or unconfirmed protective orders")
         by_role = {o.role: o for o in exits}
         stop = by_role.get(StandardOrderRole.STOP_LOSS)
         profit = by_role.get(StandardOrderRole.TAKE_PROFIT)
-        if stop and stop.trade.order.orderType not in {
-            "STP",
-            "STP LMT",
-            "TRAIL",
-            "FIX PEGGED",
-        }:
+        if stop and stop.trade.order.orderType not in STOP_TYPES:
             raise RuntimeError("Incompatible stop order type")
         if profit and profit.trade.order.orderType != "LMT":
             raise RuntimeError("Incompatible take-profit order type")

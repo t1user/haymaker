@@ -559,3 +559,48 @@ async def test_cancelled_open_to_flat_releases_identity(position):
     assert held.position_id is held.contract is None
     assert not runtime.book.protection.for_signal("alpha").protection_inputs
     assert len(broker.submitted) == 1
+
+
+@pytest.mark.parametrize("cancel", [None, 1, 2, "both"])
+async def test_close_copies_surviving_oca(position, cancel):
+    runtime, broker, signal, model, pipe = position
+    signal.signal_type = SignalType.STATE
+    signal.onData(observation(1))
+    await broker.fill(broker.submitted[0])
+    kind = 1 if model.oca_type != 1 else 3
+    for i, trade in enumerate(broker.submitted[1:], 1):
+        trade.order.ocaType = kind
+        if cancel in (i, "both"):
+            broker.cancelOrder(trade.order)
+    signal.onData(observation(0))
+    close = broker.submitted[-1]
+    assert len(broker.submitted) == 4
+    assert close.order.ocaType == (0 if cancel == "both" else kind)
+    assert close.order.ocaGroup == (
+        "" if cancel == "both" else broker.submitted[1].order.ocaGroup
+    )
+    await broker.fill(close)
+    assert not broker.openTrades()
+    assert broker.quantities[close.contract] == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("ocaGroup", ""), ("ocaType", 0), ("action", "BUY"), ("totalQuantity", 1)],
+)
+async def test_incompatible_exit_blocks_regular_close(position, field, value):
+    runtime, broker, signal, model, pipe = position
+    signal.onData(observation(1))
+    await broker.fill(broker.submitted[0])
+    stop = broker.submitted[1]
+    setattr(stop.order, field, value)
+    with pytest.raises(RuntimeError, match="Incompatible"):
+        model.accept(
+            PositionTarget(
+                signal_key="alpha",
+                contract=stop.contract,
+                target_quantity=0,
+                intent=TargetIntent.CLOSE,
+            )
+        )
+    assert len(broker.submitted) == 3

@@ -1064,6 +1064,14 @@ class OrderStore:
             active_only=True,
         )
 
+    def unsettled_exits(self, signal_key: str) -> tuple[OrderInfo, ...]:
+        """Include unresolved protective orders even after they stop working."""
+        return tuple(
+            info
+            for info in self.query(signal_key=signal_key)
+            if info.role in {"STOP_LOSS", "TAKE_PROFIT"} and info.unsettled
+        )
+
     def outstanding_adjustments(
         self,
         *,
