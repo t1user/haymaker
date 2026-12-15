@@ -905,9 +905,7 @@ class Controller(Atom):
                 )
             else:
                 waiting = (
-                    info.orderId in self._adjustment_callbacks
-                    and info.terminal
-                    and info.execution_gap()
+                    info.orderId in self._adjustment_callbacks and info.execution_gap()
                 )
                 self.register_position(trade, fill)
                 if waiting:
@@ -953,7 +951,7 @@ class Controller(Atom):
     def after_adjustment(
         self, order_id: int, owner: object, callback: Callable[[], None]
     ) -> None:
-        """Defer a terminal Trade listener until its executions are accounted."""
+        """Resume after accounting, including partial fills of working exits."""
         self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
         self._resume_adjustment(order_id)
 
@@ -974,7 +972,13 @@ class Controller(Atom):
                 return
             info = self.book.orders.by_id(order_id)
             if info is not None and info.unsettled:
-                return
+                if (
+                    info.role not in {"STOP_LOSS", "TAKE_PROFIT"}
+                    or info.execution_gap()
+                    or info.review_reason
+                    or info.discrepancy
+                ):
+                    return
             for callback in self._adjustment_callbacks.pop(order_id, {}).values():
                 try:
                     callback()

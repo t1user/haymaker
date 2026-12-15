@@ -408,3 +408,60 @@ async def test_split_open_and_close_protect_before_reversal(position):
     assert len(broker.submitted) == 5
     assert broker.submitted[-1].order.action == "SELL"
     assert broker.submitted[-1].order.totalQuantity == 2
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("exit_index", [1, 2])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_protective_gap(position, direction, exit_index, reverse):
+    runtime, broker, signal, model, pipe = position
+    signal.signal_type = SignalType.STATE
+    signal.onData(observation(direction))
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    exit_trade = broker.submitted[exit_index]
+    fill = await broker.fill(exit_trade, withhold_execution=True)
+    signal.onData(observation(-direction if reverse else 0))
+    assert len(broker.submitted) == 3
+    assert runtime.book.targets.for_signal("alpha").target_quantity == (
+        -2 * direction if reverse else 0
+    )
+    await broker.deliver_execution(exit_trade, fill)
+    state = runtime.book.positions._for_signal("alpha")
+    assert state.blocked_direction == direction
+    assert state.filled_quantity == broker.quantities[entry.contract] == 0
+    assert runtime.book.targets.for_signal("alpha").target_quantity == 0
+    assert len(broker.submitted) == 3
+
+
+@pytest.mark.parametrize("history", [False, True])
+async def test_partial_protective_gap(position, history, monkeypatch):
+    runtime, broker, signal, model, pipe = position
+    signal.signal_type = SignalType.STATE
+    signal.onData(observation(1))
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    stop, limit = broker.submitted[1:]
+    broker.cancelOrder(limit.order)
+    fill = await broker.fill(stop, 1, withhold_execution=True)
+    signal.onData(observation(0))
+    assert len(broker.submitted) == 3
+    if history:
+        monkeypatch.setattr(broker, "isConnected", lambda: True)
+        async with runtime.controller._sync_lock:
+            stop.fills.append(fill)
+            runtime.book.apply_fill(stop, fill)
+            await settle_events()
+            assert len(broker.submitted) == 3
+        assert await runtime.controller._sync() is SyncOutcome.OK
+    else:
+        await broker.deliver_execution(stop, fill)
+        broker.execDetailsEvent.emit(stop, fill)
+    await settle_events()
+    assert len(broker.submitted) == 4
+    close = broker.submitted[-1]
+    assert close.order.totalQuantity == 1
+    assert close.order.ocaGroup == stop.order.ocaGroup
+    await broker.fill(close)
+    assert broker.quantities[entry.contract] == 0
+    assert runtime.book.positions.for_signal("alpha").filled_quantity == 0

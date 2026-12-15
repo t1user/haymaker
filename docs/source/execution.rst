@@ -600,6 +600,11 @@ take-profit is optional and its absence is not a synchronization failure.
 Regular CLOSE orders join the active brackets' OCA group, allowing IB to cancel
 the unfilled protective orders when any exit fills.
 
+If IB reports a protective fill before its execution details arrive, the model
+accepts new targets but waits for Book to account for the fill. A partial
+exit leaves only the remaining quantity available to close. A full exit
+clears the target and blocks the exited direction. Fees do not delay this check.
+
 If an entry fills completely while Haymaker is offline, its model restores
 missed initial brackets automatically after order/position reconciliation and
 before the configured missing-bracket policy acts. It uses the held position's

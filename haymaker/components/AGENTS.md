@@ -126,6 +126,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   confirmations alone do not delay convergence. Bind through Controller so
   either late execution accounting or a successful sync resumes the current
   target. Protect a completed OPEN before acting on a pending reversal.
+- While a protective execution is missing, accept newer targets and defer
+  convergence. Resume the same position after Controller accounts for the
+  execution or completes sync, even if a partially filled exit still works.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct
