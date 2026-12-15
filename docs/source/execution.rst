@@ -619,6 +619,10 @@ Book saves the concrete Contract, signed entry size and weighted price with
 the complete OPEN fill. It records initial stop installation when Controller
 registers the stop. Recovery can therefore distinguish a missed installation
 from a lost stop after the entry and cancelled exits leave memory.
+Registration alone does not establish broker acceptance. If IB rejects the
+initial stop, Controller disables trading and requires review even under
+``missing_brackets=ignore``. A later ordinary cancellation of a working stop
+remains subject to the missing-bracket policy.
 
 Custom legs that implement only the order calculation can use the saved
 entry. A leg that overrides the Trade extraction or call method requires

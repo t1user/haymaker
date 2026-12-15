@@ -170,8 +170,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   so IB cancels the other exits when one fills.
 - Book saves the signed entry size, concrete Contract and weighted price in
   ProtectionState with the final normalized OPEN fill. Registering the initial
-  stop sets stop_installed in the same operation. Clear these facts on flat,
-  reversal and reset. Never infer first installation from missing orders.
+  stop sets stop_installed in the same operation.
+  A confirmed initial rejection requires durable review, even under ignore.
+  Keep registration evidence and distinguish later loss of a working stop.
+  Clear entry facts on flat, reversal and reset. Never infer first installation
+  from missing orders.
 - Preserve the live Trade path. Without a resident OPEN, use the same leg
   calculations with the saved entry and held protection inputs. Require real
   Contract ticks. Reject custom legs that override Trade extraction or calling

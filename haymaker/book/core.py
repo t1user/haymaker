@@ -418,7 +418,23 @@ class Book:
             if info.contract_spec_key not in (None, owner.contract_spec_key):
                 raise ValueError("Order owner changed")
             info.contract_spec_key = owner.contract_spec_key
+        failed_stop = (
+            info.initial_stop
+            and not info.review_reason
+            and (
+                info.rejected
+                or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
+            )
+        )
+        if failed_stop:
+            info.review_reason = (
+                f"Initial stop rejected for {info.signal_key!r} "
+                f"position={info.position_id} orderId={info.orderId}"
+            )
         self.orders._put(info)
+        if failed_stop and info.review_reason:
+            self.safety._fault(info.review_reason, info.trade, None)
+            self.orders.register_rejection(info.execution_model_name)
         if (
             owner is not None
             and owner.contract_spec_key not in self.positions._contracts

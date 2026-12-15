@@ -758,6 +758,8 @@ class Controller(Atom):
         )
         try:
             self.book.save_order(info)
+            if info.initial_stop and info.review_reason:
+                self.disable_trading(info.review_reason)
         except OrderIdentityError as exc:
             self.disable_trading(str(exc))
             raise
@@ -842,6 +844,8 @@ class Controller(Atom):
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
             self.check_commission_completion(info)
+            if info.initial_stop and info.review_reason:
+                self.disable_trading(info.review_reason)
             if info.restoration_rejected:
                 self._report_restoration_rejection(info)
             if self.broker_ready and info.execution_gap():
@@ -1499,6 +1503,23 @@ class Controller(Atom):
             )
         ):
             self._report_restoration_rejection(info)
+        if (
+            info
+            and info.initial_stop
+            and (
+                errorCode == 201
+                or (errorCode == 202 and "YOUR ORDER IS NOT ACCEPTED" in errorString)
+            )
+        ):
+            if not info.review_reason:
+                reason = (
+                    f"Initial stop rejected for {info.signal_key!r} "
+                    f"position={info.position_id} orderId={info.orderId}: {errorString}"
+                )
+                self.book.require_execution_review(reason, info.trade, info=info)
+                self.book.orders.register_rejection(model_name)
+                self.disable_trading(reason)
+            return
         if errorCode == 201:
             log.critical(
                 "ORDER REJECTED: %s errorCode=%s, %s", errorString, errorCode, context

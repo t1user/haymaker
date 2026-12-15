@@ -1036,3 +1036,78 @@ async def test_restart_after_unfilled_cancellation(entry_path, restart_entry):
     assert len(replacement.submitted) == 2
     assert fresh.book.positions.for_signal("alpha").position_id != old
     assert fresh.book.protection.for_signal("alpha").protection_inputs == {"atr": 12}
+
+
+@pytest.mark.parametrize("code", [201, 202])
+async def test_initial_stop_rejection_requires_review(entry_path, restart_entry, code):
+    runtime, broker, model, pipe = entry_path
+    await broker.fill(broker.submitted[0])
+    stop = broker.submitted[1]
+    message = "rejected" if code == 201 else "YOUR ORDER IS NOT ACCEPTED"
+    stop.orderStatus.status = ibi.OrderStatus.Cancelled
+    stop.log.append(
+        ibi.TradeLogEntry(
+            time=datetime.now(timezone.utc),
+            status="Cancelled",
+            errorCode=code,
+            message=message,
+        )
+    )
+    broker.orderStatusEvent.emit(stop)
+    stop.statusEvent.emit(stop)
+    stop.cancelledEvent.emit(stop)
+    assert runtime.controller._trading_disabled
+    for _ in range(2):
+        broker.errorEvent.emit(stop.order.orderId, code, message, stop.contract)
+    assert runtime.book.orders.rejection_count("brackets") == 1
+    info = runtime.book.orders.by_id(stop.order.orderId)
+    assert info.position_id in info.review_reason
+    assert runtime.book.safety.review_reason == info.review_reason
+    fresh, replacement, controller, recovered = restart_entry(runtime, broker)
+    controller.missing_brackets = "ignore"
+    assert fresh.book.safety.review_reason == info.review_reason
+    assert await controller.run() is SyncOutcome.FAILED
+    assert len(replacement.submitted) == 3
+
+
+async def test_initial_stop_ordinary_cancellation(entry_path):
+    runtime, broker, model, pipe = entry_path
+    await broker.fill(broker.submitted[0])
+    stop = broker.submitted[1]
+    stop.log.append(
+        ibi.TradeLogEntry(
+            time=datetime.now(timezone.utc),
+            status="Cancelled",
+            errorCode=202,
+            message="Order cancelled",
+        )
+    )
+    broker.cancelOrder(stop.order)
+    broker.errorEvent.emit(stop.order.orderId, 202, "Order cancelled", stop.contract)
+    assert not runtime.controller._trading_disabled
+    assert not runtime.book.safety.review_reason
+    assert runtime.book.protection.for_signal("alpha").stop_installed
+
+
+async def test_immediate_stop_rejection_skips_profit(entry_path, monkeypatch):
+    runtime, broker, model, pipe = entry_path
+    place = broker.placeOrder
+
+    def reject(contract, order):
+        trade = place(contract, order)
+        trade.orderStatus.status = ibi.OrderStatus.Cancelled
+        trade.log.append(
+            ibi.TradeLogEntry(
+                time=datetime.now(timezone.utc),
+                status="Cancelled",
+                errorCode=201,
+                message="rejected",
+            )
+        )
+        return trade
+
+    monkeypatch.setattr(broker, "placeOrder", reject)
+    await broker.fill(broker.submitted[0])
+    assert len(broker.submitted) == 2
+    assert runtime.controller._trading_disabled
+    assert runtime.book.safety.review_reason

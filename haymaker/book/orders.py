@@ -449,6 +449,32 @@ class OrderInfo:
         )
 
     @property
+    def initial_stop(self) -> bool:
+        """Identify the first installation independently of broker outcome."""
+        return bool(
+            self.role == "STOP_LOSS"
+            and self.signal_key
+            and self.position_id
+            and not self.is_restoration
+            and "roll_state_key" not in self.params
+        )
+
+    @property
+    def rejected(self) -> bool:
+        """Require affirmative non-acceptance evidence for a cancellation."""
+        return any(
+            entry.status == ibi.OrderStatus.Cancelled
+            and (
+                entry.errorCode == 201
+                or (
+                    entry.errorCode == 202
+                    and "YOUR ORDER IS NOT ACCEPTED" in entry.message
+                )
+            )
+            for entry in (*self.trade_log, *self.trade.log)
+        )
+
+    @property
     def restoration_rejected(self) -> bool:
         """IB can report rejection on the status event before the error event."""
         return self.is_restoration and (

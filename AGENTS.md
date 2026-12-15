@@ -353,8 +353,10 @@ and distinguish pre-existing failures from regressions.
   corrections align quantity and target; flattening clears position recovery
   inputs but preserves the direction block. Serialize full sync cycles.
 - After order/fill and position reconciliation, Controller invokes model-owned
-  initial-protection recovery before missing-bracket remediation. See the
-  components guide for model inputs and installation limits.
+  initial-protection recovery before missing-bracket remediation. Controller
+  disables trading on confirmed initial stop rejection. Preserve the order
+  and execution_safety review across restart, including under ignore.
+  See the components guide for model inputs and installation limits.
 - Target verification waits for OPEN/CLOSE/TARGET_ADJUSTMENT and pending roll
   work, not standing STOP_LOSS/TAKE_PROFIT orders. Superseded checks are abandoned.
 - A reset closes all open positions and cancels pending orders. Use `reset`
