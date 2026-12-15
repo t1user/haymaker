@@ -1162,7 +1162,10 @@ not checked or compared with the broker.
 Controller processes status, modification, execution and commission callbacks
 synchronously during startup, reconciliation, trading and workload shutdown.
 Each fill updates Book and queues its writes before the next callback runs.
-Broker work such as cancelling protection runs afterward. A conflicting
+Book checks live and recovered executions against the same ordered
+``OrderInfo.fills``. A repeated execution can supply a missing fee without
+moving the holding again. Book saves new fills and the resulting absolute
+position together. Broker work such as cancelling protection runs afterward. A conflicting
 execution price, quantity, side or contract under the same execution ID
 disables trading.
 

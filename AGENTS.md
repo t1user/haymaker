@@ -297,8 +297,11 @@ and distinguish pre-existing failures from regressions.
 - Oversized resets use a durable marker and individually confirmed replacements.
   An interrupted oversized reset blocks startup pending offline completion and
   fresh broker flatness verification. Never split a fill.
-  Deduplicate fills on the resident order and save the resulting absolute owner
-  state in the same operation. Retain correction and reset boundaries. Reject
+  The resident order's normalized fills identify accounted executions. Derive
+  lookups by deduplication key and reject duplicate stored keys. Converted
+  legacy execution IDs must be a subset and supply provenance only. Save the
+  resulting absolute owner state in the same operation as the fills.
+  Retain correction and reset boundaries. Reject
   ambiguous order identities during restore and conversion.
 - Both execution modes store signed `Position` values on their execution owners.
   Query `book.positions.filled_quantity(contract)` or `by_contract()` for physical

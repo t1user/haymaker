@@ -214,7 +214,6 @@ def convert_order(
         "discrepancy": None,
         "execution_resolution": None,
         "report_ready_at": None,
-        "applied_fill_keys": [fill["deduplication_key"] for fill in fills],
         "active": bool(document.get("active", trade.isActive())),
         "priority": document.get("priority", 0),
         "revision": migration["migration_key"],
@@ -710,7 +709,6 @@ class _Plan:
             info.execution_gap()
             or quantity != info.required_quantity
             or quantity > info.trade.order.totalQuantity
-            or not info.legacy_accounted_exec_ids.issubset(info._applied_fill_keys)
             or info._incomplete_reason() not in {None, "commission", "working"}
         ):
             raise ValueError(

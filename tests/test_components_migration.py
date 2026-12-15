@@ -528,6 +528,7 @@ def test_models_collection_copy_preserves_source_and_restores_existing_protectio
         if col.documents
     } == original
     for document in client["fresh"]["orders"].documents:
+        assert "applied_fill_keys" not in document
         order_saver.save(document)
     for document in client["fresh"]["state"].documents:
         state_saver.save(document)
@@ -746,7 +747,12 @@ def test_missing_signal_cannot_resurrect_historical_positions(evidence):
         document["accounted_exec_ids"] = ["exec-1"]
         client["legacy"]["orders"].documents.pop()
     del client["legacy"]["strategies"].documents[0]["alpha"]
-    with pytest.raises(ValueError, match="Missing legacy snapshot signal"):
+    reason = (
+        "Unproven accounted quantity"
+        if evidence == "accounting_keys"
+        else "Missing legacy snapshot signal"
+    )
+    with pytest.raises(ValueError, match=reason):
         migrate(
             client,
             source_database="legacy",
@@ -975,7 +981,7 @@ def test_archive_spans_batches_and_only_unfinished_orders_restore(monkeypatch):
     assert report["book_restoration"]["accounts"] == ["test"]
 
 
-def test_fee_only_order_and_currency_totals():
+def test_fee_only_order_and_currency_totals(order_saver, state_saver):
     client = migration_client()
     first = client["legacy"]["orders"].documents[0]
     current = decode_tree(first["trade"])
@@ -988,6 +994,26 @@ def test_fee_only_order_and_currency_totals():
     saved = client["fresh"]["orders"].find_one({"orderId": 7})
     assert not saved["terminated"]
     assert saved["legacy_accounted_exec_ids"] == ["exec-1"]
+    assert "applied_fill_keys" not in saved
+    for document in client["fresh"]["orders"].documents:
+        order_saver.save(document)
+    for document in client["fresh"]["state"].documents:
+        state_saver.save(document)
+    book = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    info = book.orders.by_id(7)
+    (item,) = info.trade.fills
+    assert not book.recover_terminal_executions(info, [item])
+    assert not book.apply_fill(info.trade, item)
+    assert book.update_commission(
+        info.trade, item, ibi.CommissionReport(execId="exec-1", commission=1)
+    )
+    assert book.positions.filled_quantity(current.contract) == 1
+    (saved,) = order_saver.read({"orderId": 7})
+    assert saved["legacy_accounted_exec_ids"] == ["exec-1"]
+    assert len(saved["fills"]) == 1
+    assert saved["fills"][0]["commission_report"]
 
 
 @pytest.mark.parametrize(

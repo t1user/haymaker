@@ -18,7 +18,7 @@ def validated_records(
     """Merge a single report group with resident evidence by execution ID."""
     order = info.trade.order
     contract = info.trade.contract
-    records = {r.deduplication_key: r for r in info.fills}
+    records = info._fill_records()
     groups = {
         (r.flex.report_order_id, r.flex.brokerage_order_id, r.flex.raw_order_time)
         for r in info.fills

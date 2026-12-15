@@ -961,28 +961,22 @@ class Book:
                 f"No order record for orderId={trade.order.orderId} "
                 f"permId={trade.order.permId}"
             )
-        key = _execution_key(trade, fill)
-        previous = next(
-            (item for item in info.fills if item.deduplication_key == key), None
+        # Account any terminal evidence on the outgoing Trade together with the
+        # incoming callback. The same execution can be present in both.
+        outgoing = (
+            info.trade.fills
+            if info.role != "UNKNOWN"
+            and info.trade is not trade
+            and (info.trade.isDone() or trade.isDone())
+            else ()
         )
-        record = info._normalized_fill(trade, fill, previous)
-        if not isinstance(trade.contract, ibi.Bag):
-            fill_direction(record)
-        if previous is None and key not in info.legacy_accounted_exec_ids:
-            self._verify_new_executions(info, [record])
-            self._check_manual_fills(info, trade, [record])
-        if record is previous and info._unchanged_trade(trade):
-            return False
-        self._bind_trade(trade)
-        if previous is not None and record is not previous:
-            info.fills = tuple(
-                record if item is previous else item for item in info.fills
-            )
-        before = self._bag_movement(info)
-        new = info.add_fill(record)
-        self.save_order(info)
-        if new and key not in info.legacy_accounted_exec_ids:
-            self._apply_executions(info, [record], before)
+        records = info._merged_fills(outgoing)
+        key = _execution_key(trade, fill)
+        new = key not in records or (
+            bool(outgoing) and all(item.deduplication_key != key for item in info.fills)
+        )
+        records[key] = info._normalized_fill(trade, fill, records.get(key))
+        self._recover_records(info, records, trade=trade)
         return new
 
     @staticmethod
@@ -1042,14 +1036,7 @@ class Book:
         candidates = (*info.trade.fills, *broker_fills)
         if not candidates:
             return False
-        records = {record.deduplication_key: record for record in info.fills}
-        for fill in candidates:
-            if not valid_trade_fill(info.trade, fill):
-                continue
-            key = _execution_key(info.trade, fill)
-            previous = records.get(key)
-            records[key] = info._normalized_fill(info.trade, fill, previous)
-        return self._recover_records(info, records)
+        return self._recover_records(info, info._merged_fills(candidates))
 
     @_operation
     def recover_flex_executions(
@@ -1071,7 +1058,14 @@ class Book:
         )
         if full and working:
             raise ValueError("Full execution conflicts with working order")
-        if info.signal_key and records.keys() - info._applied_fill_keys:
+        return self._recover_records(
+            info, records, flex=True, resolve=full and bool(info.discrepancy)
+        )
+
+    def _verify_flex_ownership(
+        self, info: OrderInfo, additions: Sequence[FillRecord]
+    ) -> None:
+        if info.signal_key:
             state = self.positions._for_signal(info.signal_key)
             if (
                 state is None
@@ -1084,42 +1078,43 @@ class Book:
             ):
                 raise ValueError("Review Flex ownership or previous correction")
             if info.role in {"STOP_LOSS", "TAKE_PROFIT", "CLOSE"}:
-                delta = sum(
-                    fill_direction(r) * r.execution.shares
-                    for k, r in records.items()
-                    if k not in info._applied_fill_keys
-                )
+                delta = sum(fill_direction(r) * r.execution.shares for r in additions)
                 if delta * state.filled_quantity >= 0 or abs(delta) > abs(
                     state.filled_quantity
                 ):
                     raise ValueError("Flex exit exceeds holding")
-        return self._recover_records(
-            info, records, flex=True, resolve=full and bool(info.discrepancy)
-        )
 
     def _recover_records(
         self,
         info: OrderInfo,
         records: dict[str, FillRecord],
         *,
+        trade: ibi.Trade | None = None,
         flex: bool = False,
         resolve: bool = False,
     ) -> bool:
-
-        if not resolve and tuple(records.values()) == info.fills:
+        """Validate one merged batch before rebinding or changing any owner."""
+        merged = tuple(records.values())
+        if (
+            not resolve
+            and merged == info.fills
+            and (trade is None or info._unchanged_trade(trade))
+        ):
             return False
-        before = self._bag_movement(info)
-        additions = [
-            records[key]
-            for key in records
-            if key not in info._applied_fill_keys
-            and key not in info.legacy_accounted_exec_ids
-        ]
+        # Both merges start with the resident records. Replacing a fee keeps
+        # its key in place, so only the suffix can move the holding.
+        additions = merged[len(info.fills) :]
         if additions:
-            if not flex:
-                info.execution_trade([record.to_fill() for record in additions])
+            if flex:
+                self._verify_flex_ownership(info, additions)
             self._verify_new_executions(info, additions)
-            self._check_manual_fills(info, info.trade, additions)
+            if not flex:  # Flex already validated the group using decimal arithmetic.
+                info._execution_totals(merged)
+            self._check_manual_fills(info, trade or info.trade, additions)
+        before = self._bag_movement(info)
+        if trade is not None:
+            self.check_writable()
+            self.orders._rebind(info, trade)
         if flex:
             info._awaiting_positions = True
         if resolve:
@@ -1130,9 +1125,9 @@ class Book:
             )
             info.discrepancy = None
             info.required_quantity = info.trade.order.totalQuantity
-        for record in records.values():
-            info.add_fill(record)
-        info.fills = tuple(records.values())
+        for record in additions:
+            info.pending_commissions.pop(record.deduplication_key, None)
+        info.fills = merged
         self.save_order(info)
         self._apply_executions(info, additions, before)
         return True
@@ -1207,9 +1202,8 @@ class Book:
         finite_number(report.commission, "commission")
         finite_number(report.realizedPNL, "realizedPNL")
         key = report.execId
-        previous = next(
-            (item for item in info.fills if item.deduplication_key == key), None
-        )
+        records = info._fill_records()
+        previous = records.get(key)
         record = info._normalized_fill(trade, fill, previous)
         saved = previous or info.pending_commissions.get(key)
         if (
@@ -1224,9 +1218,8 @@ class Book:
         if previous is None:
             info.pending_commissions[key] = updated
         else:
-            info.fills = tuple(
-                updated if item is previous else item for item in info.fills
-            )
+            records[key] = updated
+            info.fills = tuple(records.values())
         for item in trade.fills:
             if item.execution.execId == key and valid_trade_fill(trade, item):
                 ibi.util.dataclassUpdate(item.commissionReport, report)

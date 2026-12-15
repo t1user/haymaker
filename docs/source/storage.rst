@@ -197,6 +197,11 @@ use memory. The archive stays in ``orders`` for offline inspection. A rejected
 insert or revision conflict requires operator review. Preserve the archive
 and check broker identity before resuming.
 
+The ordered ``fills`` on each order identify the executions Book has
+accounted for. Each ``deduplication_key`` must be unique within the order.
+Converted ``legacy_accounted_exec_ids`` record which executions the source
+snapshot covered. Each must have matching normalized evidence.
+
 Each normalized fill includes ``execution_time`` as a BSON date for the
 :ref:`offline-flex-audit`. The callback receipt time can differ. The audit
 indexes belong on the offline copy. Live recovery needs no archive scan.

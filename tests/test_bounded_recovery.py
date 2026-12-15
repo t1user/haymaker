@@ -127,7 +127,7 @@ async def test_fixed_restore_and_clean_sync(
     assert indexed.examined == decode.call_count == 4
     assert restored.mutation_number == 0
     assert len(restored.orders.query()) == 4
-    assert all(not r._applied_fill_keys for r in restored.orders.query())
+    assert all(not r.fills for r in restored.orders.query())
     assert len(restored._writer._revisions) == 9
     controller.flex_client.fetch.assert_not_awaited()
     assert not blotter.mock_calls

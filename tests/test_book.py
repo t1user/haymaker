@@ -136,11 +136,85 @@ def test_order_info_persists_complete_trade_identifiers_and_fill():
 
     encoded = info.encode()
 
+    assert "applied_fill_keys" not in encoded
     assert encoded["orderId"] == 1
     assert encoded["clientId"] == 0
     assert encoded["permId"] == 101
     assert encoded["fills"][0]["deduplication_key"] == "exec-1"
     assert encoded["trade"]["Trade"]["order"]["Order"]["permId"] == 101
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "mismatched", "missing"])
+def test_decode_rejects_unproven_execution_identity(problem):
+    entry = trade()
+    record = FillRecord.from_fill(entry, fill(entry))
+    document = order_info(entry, fills=(record,)).encode()
+    if problem == "duplicate":
+        document["fills"].append(deepcopy(document["fills"][0]))
+    elif problem == "mismatched":
+        document["fills"][0]["deduplication_key"] = "other"
+    else:
+        document["legacy_accounted_exec_ids"] = ["other"]
+    with pytest.raises(ValueError, match="identity|Unproven"):
+        OrderInfo.decode(document)
+
+
+@pytest.mark.parametrize("problem", ["conflict", "overfill", "nonfinite"])
+def test_recovery_validates_the_whole_batch_before_accounting(book, problem):
+    entry = trade(quantity=3)
+    info = book.save_order(order_info(entry))
+    first = fill(entry)
+    assert book.apply_fill(entry, first)
+    second = fill(entry, exec_id="second")
+    bad = fill(entry, exec_id="third")
+    if problem == "conflict":
+        bad = deepcopy(first)
+        bad.execution.price += 1
+    elif problem == "overfill":
+        bad.execution.shares = 2
+    else:
+        bad.execution.price = float("nan")
+    previous = book.mutation_number
+    with pytest.raises(ValueError):
+        book.recover_terminal_executions(info, [second, bad])
+    assert book.mutation_number == previous
+    assert [r.deduplication_key for r in info.fills] == ["exec-1"]
+    assert book.positions.filled_quantity(entry.contract) == 1
+
+
+def test_rebound_callback_and_outgoing_trade_share_one_merge(
+    book, order_saver, state_saver
+):
+    entry = trade(quantity=3)
+    info = book.save_order(order_info(entry))
+    first = fill(entry)
+    assert book.apply_fill(entry, first)
+    second = fill(entry, exec_id="second")
+    second.commissionReport.execId = ""
+    entry.fills.extend([first, second])
+    rebound = deepcopy(entry)
+    rebound.orderStatus.status = ibi.OrderStatus.Cancelled
+    rebound.orderStatus.filled = 2
+    conflicting = deepcopy(second)
+    conflicting.execution.price += 1
+    with pytest.raises(ValueError, match="Conflicting execution"):
+        book.apply_fill(rebound, conflicting)
+    assert info.trade is entry
+    assert len(info.fills) == book.positions.filled_quantity(entry.contract) == 1
+    assert book.apply_fill(rebound, second)
+    assert info.trade is rebound
+    for _ in range(2):
+        assert [r.deduplication_key for r in info.fills] == ["exec-1", "second"]
+        assert not book.apply_fill(rebound, second)
+        assert not book.recover_terminal_executions(info, [first, second, second])
+        assert book.positions.filled_quantity(entry.contract) == 2
+        book = Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            restore=True,
+            save_async=False,
+        )
+        info = book.orders.by_id(1)
 
 
 def test_order_info_requires_real_order_id_when_saved(book):

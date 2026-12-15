@@ -336,7 +336,6 @@ class OrderInfo:
     )
     report_offered: bool = field(default=False, init=False, repr=False)
     trade_log: tuple[ibi.TradeLogEntry, ...] = ()
-    _applied_fill_keys: set[str] = field(default_factory=set, repr=False)
     # IB can mutate the bound Trade before delivering a callback.
     orderId: int = field(init=False)
     clientId: int = field(init=False)
@@ -373,9 +372,18 @@ class OrderInfo:
         if self.report_ready_at is not None:
             aware_datetime(self.report_ready_at, "report_ready_at")
         self.fills = tuple(self.fills)
-        self._applied_fill_keys.update(
-            record.deduplication_key for record in self.fills
-        )
+        keys = set()
+        for record in self.fills:
+            key = record.deduplication_key
+            if key in keys:
+                raise ValueError(
+                    f"Duplicate fill identity {key!r} on orderId={self.orderId}"
+                )
+            if record.execution.execId and record.execution.execId != key:
+                raise ValueError("Fill identity disagrees with execution ID")
+            keys.add(key)
+        if not self.legacy_accounted_exec_ids.issubset(keys):
+            raise ValueError(f"Unproven accounted quantity on orderId={self.orderId}")
 
     @staticmethod
     def observed_quantity(trade: ibi.Trade) -> float:
@@ -470,13 +478,7 @@ class OrderInfo:
             return "working" if self.active else "unconfirmed"
         if self.pending_commissions or self.execution_gap():
             return "execution"
-        records = {record.deduplication_key: record for record in self.fills}
-        if (
-            len(records) != len(self.fills)
-            or self._applied_fill_keys != records.keys()
-            or not self.legacy_accounted_exec_ids.issubset(records)
-        ):
-            return "execution"
+        records = self._fill_records()
         if any(
             (
                 record.source == "api"
@@ -664,15 +666,38 @@ class OrderInfo:
             return replace(record, commission_report=pending.commission_report)
         return record
 
-    def add_fill(self, record: FillRecord) -> bool:
-        """Append unseen execution evidence and report whether it was new."""
+    def _fill_records(self) -> dict[str, FillRecord]:
+        """Index the ordered evidence for one merge without retaining a second ledger."""
+        return {r.deduplication_key: r for r in self.fills}
 
-        if record.deduplication_key in self._applied_fill_keys:
-            return False
-        self.pending_commissions.pop(record.deduplication_key, None)
-        self.fills = (*self.fills, record)
-        self._applied_fill_keys.add(record.deduplication_key)
-        return True
+    def _merged_fills(self, extra_fills: Sequence[ibi.Fill]) -> dict[str, FillRecord]:
+        """Update existing evidence in place in the copy, appending only new keys."""
+        records = self._fill_records()
+        for fill in extra_fills:
+            if valid_trade_fill(self.trade, fill):
+                key = _execution_key(self.trade, fill)
+                records[key] = self._normalized_fill(self.trade, fill, records.get(key))
+        return records
+
+    def _execution_totals(self, records: Sequence[FillRecord]) -> tuple[float, float]:
+        """Validate aggregate execution quantity and return its weighted cost."""
+        quantity = 0.0
+        cost = 0.0
+        for fill in records:
+            if (
+                isinstance(self.trade.contract, ibi.Bag)
+                and fill.contract.secType != "BAG"
+            ):
+                continue
+            shares = finite_number(fill.execution.shares, "Execution shares")
+            price = finite_number(fill.execution.price, "Execution price")
+            if shares <= 0:
+                raise ValueError("Execution shares must be positive")
+            quantity += shares
+            cost += shares * price
+        if quantity > self.trade.order.totalQuantity:
+            raise ValueError("Execution quantity exceeds submitted order quantity")
+        return quantity, cost
 
     def execution_trade(self, extra_fills: Sequence[ibi.Fill] = ()) -> ibi.Trade:
         """Reconstruct fill quantity and price from normalized execution evidence.
@@ -687,33 +712,8 @@ class OrderInfo:
         Raises:
             ValueError: If repeated executions disagree or quantities are invalid.
         """
-        records = {record.deduplication_key: record for record in self.fills}
-        for fill in extra_fills:
-            if not valid_trade_fill(self.trade, fill):
-                continue
-            record = FillRecord.from_fill(self.trade, fill)
-            previous = records.get(record.deduplication_key)
-            if previous is not None and not previous._same_execution(fill):
-                raise ValueError(f"Conflicting execution {record.deduplication_key!r}")
-            if previous is None:
-                records[record.deduplication_key] = record
-        fills = [record.to_fill() for record in records.values()]
-        quantity = 0.0
-        cost = 0.0
-        for fill in fills:
-            if (
-                isinstance(self.trade.contract, ibi.Bag)
-                and fill.contract.secType != "BAG"
-            ):
-                continue
-            shares = finite_number(fill.execution.shares, "Execution shares")
-            price = finite_number(fill.execution.price, "Execution price")
-            if shares <= 0:
-                raise ValueError("Execution shares must be positive")
-            quantity += shares
-            cost += shares * price
-        if quantity > self.trade.order.totalQuantity:
-            raise ValueError("Execution quantity exceeds submitted order quantity")
+        records = tuple(self._merged_fills(extra_fills).values())
+        quantity, cost = self._execution_totals(records)
         status = replace(
             self.trade.orderStatus,
             filled=quantity,
@@ -726,7 +726,7 @@ class OrderInfo:
             contract=self.trade.contract,
             order=self.trade.order,
             orderStatus=status,
-            fills=fills,
+            fills=[record.to_fill() for record in records],
             log=list(self.trade.log),
         )
 
@@ -772,7 +772,6 @@ class OrderInfo:
             "report_ready_at": (
                 self.report_ready_at.isoformat() if self.report_ready_at else None
             ),
-            "applied_fill_keys": sorted(self._applied_fill_keys),
             "active": self.active,
             "priority": self.priority,
         }
@@ -829,7 +828,6 @@ class OrderInfo:
                 if data["report_ready_at"]
                 else None
             ),
-            _applied_fill_keys=set(data.get("applied_fill_keys", ())),
             _persistence_priority=int(data.get("priority", 0)),
         )
         if (info.orderId, info.clientId, info.permId, info.orderRef) != (
