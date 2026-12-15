@@ -66,6 +66,8 @@ class QueuedSignalFramePersistence:
     :class:`haymaker.components.PandasSignalModel`. The first calculation in a
     process/ACTIVE-contract generation writes the complete dataframe. Later
     calculations append only rows newer than the last accepted index.
+    Supply frames in increasing index order. An older frame, a repeated
+    frame or a failed enqueue leaves the accepted index unchanged.
 
     Args:
         sink: Queue-only dataframe sink configured with
@@ -123,6 +125,7 @@ class QueuedSignalFramePersistence:
             self.sink.enqueue_write(symbol, frame, metadata)
             self._symbol = symbol
             self._active_con_id = active_contract.conId
+            self._last_index = frame.index[-1]
             log.info("Started Signal dataframe generation %s", symbol)
         else:
             new_rows = frame
@@ -130,8 +133,8 @@ class QueuedSignalFramePersistence:
                 new_rows = frame.loc[frame.index > self._last_index]
             if not new_rows.empty:
                 self.sink.enqueue_append(symbol, new_rows, metadata)
+                self._last_index = new_rows.index[-1]
                 log.debug("Appended Signal dataframe generation %s", symbol)
-        self._last_index = frame.index[-1]
         return symbol
 
     @staticmethod

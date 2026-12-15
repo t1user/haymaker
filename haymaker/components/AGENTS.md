@@ -233,11 +233,12 @@ a shared Portfolio or make execution models own contract allocation policy.
   to attach a reference, but enqueue failure never suppresses the Signal.
   Direct `create_signal()` calls do not save.
 - Audit symbols are `{signal_key}_{ACTIVE.localSymbol}_{run_started_at}`.
-  ACTIVE, not transaction Contract/NEXT, determines generation. A successful
-  calculation under changed ACTIVE writes the full frame; later saves append
-  new rows. Failed calculation/adjustment creates no generation; previous
-  generations stay unchanged. Supervised restart continues the run; a new
-  process starts a new run.
+  ACTIVE determines the generation. Supply frames in increasing index order.
+  A change of ACTIVE starts a full write even if the frame ends earlier.
+  Append only rows newer than the last accepted index. Update the generation
+  and index only after queue acceptance. Failed calculations, rejected writes
+  and repeated or older frames leave the current generation unchanged.
+  A supervised restart continues the run. A new process starts a new run.
 - Audit metadata records signal, run start and ACTIVE Contract. Futures history
   may be back-adjusted without downstream notification; append-only storage is
   not a record of every historical revision.

@@ -134,8 +134,11 @@ sink:
    )
 
 Create a separate ``SignalFramePersistence`` instance for every persisted
-model. The policy retains its current generation and last accepted dataframe
-index; sharing it would mix independent model state.
+model. Supply frames in increasing index order. Within a generation,
+``QueuedSignalFramePersistence`` appends only rows newer than the last
+index accepted by the queue. An older frame or a failed enqueue leaves
+that index unchanged. A change of ACTIVE starts a full write even when
+the new frame ends earlier.
 
 A custom policy's ``save()`` method runs synchronously on the Signal-emission
 path. It must only accept or queue work, never wait for storage I/O, and return

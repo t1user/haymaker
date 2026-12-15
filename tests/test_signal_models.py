@@ -503,6 +503,52 @@ def test_missing_explicit_metadata_creates_no_persistence_generation(atom_runtim
     assert sink.calls == []
 
 
+def test_older_signal_frame_cannot_reopen_accepted_rows(monkeypatch):
+    sink = FakeAuditSink()
+    persistence = queued_persistence(sink)
+    first = ibi.Future(conId=1, localSymbol="ESM6")
+    second = ibi.Future(conId=2, localSymbol="ESU6")
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def save(last, active=first):
+        index = range(1, last + 1)
+        return persistence.save(
+            pd.DataFrame({"value": index}, index=index),
+            signal_key="alpha",
+            active_contract=active,
+            run_started_at=started,
+        )
+
+    def reject(*args):
+        raise RuntimeError("queue full")
+
+    symbol = save(3)
+    assert save(2) == symbol
+    assert save(4) == symbol
+    assert save(4) == symbol
+    assert [(kind, list(data.index)) for kind, _, data, _ in sink.calls] == [
+        ("write", [1, 2, 3]),
+        ("append", [4]),
+    ]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sink, "enqueue_append", reject)
+        with pytest.raises(RuntimeError, match="queue full"):
+            save(5)
+    assert save(5) == symbol
+    with monkeypatch.context() as patch:
+        patch.setattr(sink, "enqueue_write", reject)
+        with pytest.raises(RuntimeError, match="queue full"):
+            save(2, second)
+    assert save(5) == symbol
+    rotated = save(2, second)
+    assert rotated != symbol
+    assert save(3, second) == rotated
+    assert [
+        (kind, name, list(data.index)) for kind, name, data, _ in sink.calls[2:]
+    ] == [("append", symbol, [5]), ("write", rotated, [1, 2]), ("append", rotated, [3])]
+
+
 def test_successful_persistence_writes_full_frame_then_only_new_rows(
     atom_runtime,
     monkeypatch,
@@ -518,7 +564,10 @@ def test_successful_persistence_writes_full_frame_then_only_new_rows(
     output = []
     subject = model(persistence=queued_persistence(sink))
     subject.dataEvent += output.append
+    subject.onStart(None)
     subject.onData(frame())
+    atom_runtime.workload_generation += 1
+    subject.onStart(None)
     subject.onData(frame())
     extended = pd.concat(
         [
