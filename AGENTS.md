@@ -241,6 +241,10 @@ and distinguish pre-existing failures from regressions.
   A known permId can restore an omitted orderId. Never renumber an order.
   Reconnect with the same username and API client ID. IB binding under another
   username can assign a different orderId and requires operator review.
+  Only explicit completed history can supply an omitted orderId and clientId
+  for a nonzero client via a unique resident permId. Verify the configured
+  client and account, check sparse cache entries against that response and
+  preserve original execution IDs. Keep live callback identity checks strict.
 - Controller reserves orderRef for a fresh UUID hex string on every new
   submission, including copied replacements and reset orders. Modifications
   retain it. Preserve imported and manual references, including blanks.

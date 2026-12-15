@@ -180,7 +180,15 @@ class SyncCoordinator:
         try:
             order_sync = OrderSync(
                 self.controller.ib, book, self.controller._broker_account
-            ).run()
+            )
+            if order_sync.sparse:
+                if (
+                    self.requests.completed is None
+                    and not await self._request_completed()
+                ):
+                    return False
+                order_sync.verify_cached_history(self.requests.completed or [])
+            order_sync.run()
             if order_sync.unresolved:
                 self.handle_error_trades(order_sync, position_snapshot.positions)
                 if (
@@ -188,9 +196,8 @@ class SyncCoordinator:
                     and not await self._request_completed()
                 ):
                     return False
-            if self.requests.completed:
+            if order_sync.unresolved and self.requests.completed:
                 order_sync.resolve_completed_trades(self.requests.completed)
-                self.requests.completed = []
             self.recover_commissions()
         except (TypeError, ValueError) as exc:
             raise SyncBrokenStateError(

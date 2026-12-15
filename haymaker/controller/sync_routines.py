@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Self
 
 import ib_insync as ibi
@@ -22,6 +23,8 @@ class OrderSync:
 
     def __init__(self, ib: ibi.IB, book: Book, account: str | None = None) -> None:
         self.book = book
+        self._ib = ib
+        self.sparse: list[ibi.Trade] = []
         self.account = account
         self.unknown: list[ibi.Trade] = []
         self.done: list[ibi.Trade] = []
@@ -44,6 +47,9 @@ class OrderSync:
             if info is not None:
                 self.open_ids.add(info.orderId)
         for trade in ib.trades():
+            if self._omitted_client(trade):
+                self.sparse.append(trade)
+                continue
             info = self._observe(trade)
             if info is not None:
                 self._session[info.orderId] = trade
@@ -55,6 +61,39 @@ class OrderSync:
             if candidate is not None and fill_matches_trade(candidate.trade, fill):
                 self._check_account(execution.acctNumber)
                 self._fills[candidate.orderId].append(fill)
+
+    def _omitted_client(self, trade: ibi.Trade) -> OrderInfo | None:
+        order = trade.order
+        if not trade.isDone() or order.orderId or order.clientId or not order.permId:
+            return None
+        info = self.book.orders.by_perm_id(order.permId)
+        return info if info and info.clientId else None
+
+    def _completed(self, trade: ibi.Trade) -> ibi.Trade:
+        info = self._omitted_client(trade)
+        if not info:
+            return trade
+        if self._ib.client.clientId != info.clientId:
+            raise ValueError("Completed order conflicts with configured clientId")
+        self._check_account(info.trade.order.account)
+        # Keep the original wrapper cache and execution IDs intact.
+        return replace(trade, order=replace(trade.order, clientId=info.clientId))
+
+    def verify_cached_history(self, completed: list[ibi.Trade]) -> None:
+        """Verify sparse cache entries against this cycle's explicit history."""
+        verified = set()
+        for trade in completed:
+            if trade.isDone() and self._observe(self._completed(trade)):
+                verified.add(trade.order.permId)
+        for cached in self.sparse:
+            if cached.order.permId not in verified:
+                raise ValueError("Unverified cached completed order")
+            terminal = self._completed(cached)
+            info = self._observe(terminal)
+            if info is None:
+                raise ValueError("Cached completed order lost its identity")
+            self._session[info.orderId] = terminal
+        self.sparse.clear()
 
     def _check_account(self, account: str) -> None:
         if account:
@@ -75,6 +114,8 @@ class OrderSync:
 
     def run(self) -> Self:
         """Rebind verified Trades and account only resident executions."""
+        if self.sparse:
+            raise ValueError("Unverified cached completed order")
         self.book.compare_session()
         for info in self.book.orders.query():
             self._observe(info.trade)
@@ -117,6 +158,7 @@ class OrderSync:
         self.book.compare_session()
         known = {}
         for trade in completed:
+            trade = self._completed(trade)
             if trade.isDone() and (info := self._observe(trade)) is not None:
                 known[info.orderId] = trade
         for trade in tuple(self.unresolved):

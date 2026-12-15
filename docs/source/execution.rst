@@ -1124,6 +1124,12 @@ order ID, a conflicting permanent ID or a different client. Under another
 username, `IB order binding <https://interactivebrokers.github.io/tws-api/modifying_orders.html>`_
 can assign a different API order ID. Review the broker records before resuming.
 
+Completed-order history can omit both local and client IDs. For a saved
+nonzero client, Controller requires a matching permanent ID in the explicit
+history response and the original API client connection. A cached Trade
+alone cannot prove these omitted fields. Live callbacks keep strict client
+checks, and execution IDs remain as IB supplied them.
+
 Haymaker reserves ``orderRef``. Controller assigns a fresh UUID in hexadecimal
 to every new submission, including each protective child, replacement and reset
 order. A modification retains the original reference. Imported and manual
