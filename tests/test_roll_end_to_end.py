@@ -561,3 +561,52 @@ async def test_signal_completion_checks_destination_policy(rolling, monkeypatch)
     await broker.fill(broker.submitted[-1])
     await controller._extra_sync
     assert checks == [active]
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize(
+    "roles", [(), ("STOP_LOSS",), ("TAKE_PROFIT",), ("STOP_LOSS", "TAKE_PROFIT")]
+)
+async def test_transfer_existing_exits(rolling, roles, direction):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = BracketExecutionModel(
+        "alpha",
+        name="brackets",
+        stop=FixedStop(2),
+        take_profit=TakeProfitAsStopMultiple(2, 2),
+    )
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=direction * 2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    for trade in broker.submitted[1:]:
+        if runtime.book.orders.by_id(trade.order.orderId).role not in roles:
+            broker.cancelOrder(trade.order)
+    controller.future_roller.roll()
+    spread = 1.25 * direction
+    await broker.fill(broker.submitted[-1], price=spread)
+    await settle_events()
+    assert runtime.book.positions.for_signal("alpha").contract == active
+    assert runtime.book.rolls.for_signal("alpha") is None
+    assert broker.quantities[old] == 0
+    assert broker.quantities[active] == direction * 2
+    exits = broker.openTrades()
+    assert (
+        tuple(runtime.book.orders.by_id(t.order.orderId).role for t in exits) == roles
+    )
+    assert len({t.order.ocaGroup for t in exits}) == int(bool(roles))
+    for trade in exits:
+        assert trade.contract == active
+        assert trade.order.ocaGroup and trade.order.ocaType in (1, 2, 3)
+        assert trade.order.totalQuantity == 2
+        if trade.order.orderType == "STP":
+            assert trade.order.auxPrice == 100 - direction * 10 + spread
+        else:
+            assert trade.order.lmtPrice == 100 + direction * 20 + spread
+    assert len(broker.references) == len(set(broker.references)) == 4 + len(roles)

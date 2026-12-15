@@ -210,7 +210,8 @@ class RollState:
         new_contract: Concrete policy-selected Future being entered.
         participants: Frozen logical holdings included in this operation.
         generation: Unique identity shared with orders submitted for this roll.
-        protection_terms: Detached exit terms captured before cancellation.
+        protection_terms: Working exits captured before cancellation. An empty
+            mapping means there are no exits to copy after movement.
         replacement_filled: A replacement has already closed this participant.
         target_transfers: Idempotent concrete target snapshots for contract rolls.
         occurrence_keys: Schedule markers to record upon successful completion.
@@ -220,7 +221,7 @@ class RollState:
         stage: Last durably accepted roll stage.
         roll_order_id: Current BAG order id, when one is active or filled.
         old_protection_order_ids: Old exits awaiting cancellation confirmation.
-        replacement_stop_order_id: New critical stop order id.
+        replacement_stop_order_id: Registered replacement when a stop existed.
         replacement_take_profit_order_id: New optional take-profit order id.
         reference_price: Filled or observed calendar-spread price used to shift
             protective prices.
@@ -407,6 +408,7 @@ class RollState:
             participant
             and terms
             and terms.order.orderId == info.orderId
+            and info.signed_total_quantity == -participant.filled_quantity
             and info.trade.contract == self.old_contract
             and info.execution_model_name == participant.execution_model_name
             and info.signal_key == participant.signal_key

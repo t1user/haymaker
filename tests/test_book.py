@@ -1218,7 +1218,7 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
                     new_movement=int(physical),
                 ),
             ),
-            stage=FutureRollStage.ROLL_FILLED,
+            stage=FutureRollStage.CANCELLING_PROTECTION,
             reference_price=spread,
         )
         book.update_roll(roll)

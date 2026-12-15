@@ -342,6 +342,7 @@ def persist_bracket_position(
     )
     order.permId = order.orderId + 1000
     order.ocaGroup = "old-oca"
+    order.ocaType = 1
     trade = ibi.Trade(
         contract=contract,
         order=order,
@@ -877,7 +878,7 @@ def test_signal_roll_blocks_if_normalized_fill_evidence_is_missing(book):
     assert book.positions._for_signal("alpha").contract == old
 
 
-def test_signal_roll_blocks_if_critical_stop_is_missing(book):
+def test_established_signal_roll_without_exits(book):
     old = future(1, "NGQ26")
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
@@ -891,8 +892,9 @@ def test_signal_roll_blocks_if_critical_stop_is_missing(book):
     apply_fill(book, controller.trades[-1], 1, "unprotected-roll")
 
     state = book.rolls.for_series("ng-series")
-    assert state.stage is FutureRollStage.BLOCKED
-    assert state.failure_reason == "Rolled bracket position has no critical stop"
+    assert state.stage is FutureRollStage.COMPLETE
+    assert book.positions.for_signal("alpha").contract == active
+    assert len(controller.trades) == 1
 
 
 def test_signal_roll_selects_smallest_subset_equal_to_broker_net():
@@ -1052,7 +1054,7 @@ def test_restart_roll_without_terminal_history(
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     controller.trade(
         old,
-        ibi.LimitOrder("SELL", 2, 12, ocaGroup=stop.order.ocaGroup),
+        ibi.LimitOrder("SELL", 2, 12, ocaGroup=stop.order.ocaGroup, ocaType=1),
         role="TAKE_PROFIT",
         execution_model_name="alpha-brackets",
         signal_key="alpha",
@@ -1140,6 +1142,7 @@ def test_roll_missing_cancellation_blocks_until_reset(
     roller.roll()
     monkeypatch.setattr(controller, "cancel", lambda trade: None)
     apply_fill(book, controller.trades[-1], 1, "bag")
+    assert book.positions.for_signal("alpha").contract == old
     del order_saver.store["orders"][stop.order.orderId]
     controller.book = restore_unfinished(book, order_saver, state_saver)
     resumed = FutureRoller(controller)
@@ -1349,3 +1352,35 @@ def test_same_sign_allocation_skips_search_only_for_matching_net(
 
     monkeypatch.setattr(future_roll, "combinations", forbidden)
     assert select(holdings) == {str(i) for i in range(10)}
+
+
+def test_restart_registered_profit_without_stop(
+    book, order_saver, state_saver, monkeypatch
+):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old, with_stop=False)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller.trade(
+        old,
+        ibi.LimitOrder("SELL", 1, 12, ocaGroup="old", ocaType=2),
+        role="TAKE_PROFIT",
+        execution_model_name="alpha-brackets",
+        signal_key="alpha",
+        position_id="alpha-position",
+    )
+    roller = FutureRoller(controller)
+    executor = roller.register_executor()
+    roller.roll()
+    monkeypatch.setattr(
+        executor, "_continue_take_profit_installation", lambda state: None
+    )
+    apply_fill(book, controller.trades[-1], 1, "bag")
+    assert len(controller.trades) == 3
+    controller.book = restore_unfinished(book, order_saver, state_saver)
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    assert resumed.recover()
+    assert not resumed.recover()
+    assert len(controller.trades) == 3
+    assert controller.trades[-1].order.lmtPrice == 13.25
+    assert controller.trades[-1].order.ocaType == 2

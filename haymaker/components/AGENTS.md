@@ -233,8 +233,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   Move a matching nonzero target on the old Contract with its holding.
   Keep flat, opposite and separately directed targets unchanged.
   A legacy position without a verified basis retains an unknown adjustment.
-- After movement, replace protection; the new critical stop must be active
-  before roll completion, while take-profit replacement is optional.
+- For established holdings, confirm old cancellations before transferring
+  the logical holding. Copy only working exits, stop first if present.
+  A lone take-profit gets a fresh OCA group. With neither exit, transfer
+  the holding alone. Controller applies policy after group completion.
 
 ## Market data, persistence and timeouts
 

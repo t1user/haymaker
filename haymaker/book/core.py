@@ -681,7 +681,8 @@ class Book:
         participant = roll.current_participant
         if (
             roll.mode is not ExecutionMode.SIGNAL
-            or roll.stage is not FutureRollStage.ROLL_FILLED
+            or roll.stage is not FutureRollStage.CANCELLING_PROTECTION
+            or roll.old_protection_order_ids
             or self.rolls.for_series(roll.series_key) != roll
             or not participant
             or not participant.signal_key

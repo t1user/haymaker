@@ -783,9 +783,11 @@ limit), but does not wait for standing protective stop/take-profit orders.
 ``signal_key`` and ``position_id`` while processing logical positions serially.
 Because IB exposes only the account net, offsetting logical signals are assigned
 deterministically to physical BAG work or to an observed spread-price
-adjustment. After moving a position, the executor cancels its old protection and
-installs an active replacement stop before advancing. Take-profit replacement
-is optional and best effort.
+adjustment. After the spread fills, the executor saves the working exits
+and waits for confirmed cancellation before moving the logical holding.
+It copies the stop first if present. A lone take-profit gets its own fresh
+OCA group. An established holding without exits rolls without submitting
+either leg. Controller then applies the configured missing-bracket policy.
 
 A satisfied signal target follows its holding to the destination. A flat
 decision, reversal or separately selected expiry stays unchanged. If a past

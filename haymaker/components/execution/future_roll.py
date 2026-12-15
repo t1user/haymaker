@@ -18,7 +18,7 @@ import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
 from ... import misc
-from ...book.positions import STOP_TYPES
+from ...book.positions import STOP_TYPES, compatible_exits
 from ...book.rolls import ProtectionTerms
 from ...async_wrappers import create_background_task
 from ...enums import ExecutionMode
@@ -531,9 +531,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     Logical signals may offset inside the broker's net position. The executor
     submits only the deterministic broker-net BAG work, applies a market spread
     price to offset signals, and preserves each signal and ``position_id``.
-    A participant is not complete until its replacement stop is confirmed
-    active. Take-profit replacement is best effort and never substitutes for
-    stop-loss protection.
+    Confirm cancellation before moving each holding. Copy only its working
+    exits, with the stop first when both exist. Controller applies policy
+    for missing protection after the entire roll completes.
     """
 
     mode = ExecutionMode.SIGNAL
@@ -716,7 +716,16 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
                 and position.filled_quantity
             ):
-                self._verify_waiting_stop(position)
+                protection = self.book.protection.for_signal(position.signal_key)
+                if (
+                    protection
+                    and protection.entry_quantity
+                    and (
+                        not protection.stop_installed
+                        or position.filled_quantity != participant.filled_quantity
+                    )
+                ):
+                    self._verify_waiting_stop(position)
             pending.append(
                 replace(
                     participant,
@@ -853,30 +862,23 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.reference_price is None or not participant._balanced():
             self._block(state, "Signal roll lacks complete normalized Fill evidence")
             return
-        try:
-            self.book.transfer_signal_position(state)
-        except ValueError as exc:
-            self._block(state, str(exc))
-            return
-        protections = tuple(
-            info
-            for info in self.book.orders.active(signal_key=participant.signal_key)
-            if info.role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
-        )
-        if len({info.role for info in protections}) != len(protections) or any(
-            info.position_id != participant.position_id
-            or info.execution_model_name != participant.execution_model_name
-            or info.trade.contract != state.old_contract
-            or info.signed_total_quantity != -participant.filled_quantity
-            or info.discrepancy
-            or info.review_reason
-            or info.fills
-            for info in protections
+        position = self.book.positions.for_signal(participant.signal_key)
+        protections = self.book.orders.unsettled_exits(participant.signal_key)
+        if (
+            position is None
+            or position.contract != state.old_contract
+            or position.position_id != participant.position_id
+            or position.execution_model_name != participant.execution_model_name
+            or position.filled_quantity != participant.filled_quantity
+            or not compatible_exits(position, protections)
+            or any(
+                info.fills
+                or info.trade.orderStatus.status
+                not in {ibi.OrderStatus.Submitted, ibi.OrderStatus.PreSubmitted}
+                for info in protections
+            )
         ):
-            self._block(state, "Ambiguous old roll protection")
-            return
-        if not any(info.role == StandardOrderRole.STOP_LOSS for info in protections):
-            self._block(state, "Rolled bracket position has no critical stop")
+            self._block(state, "Ambiguous old roll protection or changed holding")
             return
         cancelling = self.book.update_roll(
             replace(
@@ -938,7 +940,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         self._defer(self._continue_cancellation, current)
                     return
             return
-        self._install_stop(state)
+        try:
+            self.book.transfer_signal_position(state)
+        except ValueError as exc:
+            self._block(state, str(exc))
+            return
+        if StandardOrderRole.STOP_LOSS in state.protection_terms:
+            self._install_stop(state)
+        else:
+            self._install_take_profit(state, None)
 
     def _install_stop(self, state: RollState) -> None:
         stop_info = state.protection_terms.get(StandardOrderRole.STOP_LOSS)
@@ -1046,10 +1056,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         info = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
         if info is None:
-            if state.replacement_stop_order_id is None:
-                self._install_stop(state)
-            else:
-                self._block(state, "Replacement stop cannot be verified")
+            self._block(state, "Replacement stop cannot be verified")
             return
         status = info.trade.orderStatus.status
         if info.active and status in {
@@ -1062,17 +1069,31 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         else:
             self._bind_stop(info.trade, state)
 
-    def _install_take_profit(self, state: RollState, stop_info: OrderInfo) -> None:
+    def _install_take_profit(
+        self, state: RollState, stop_info: OrderInfo | None
+    ) -> None:
         take_profit = state.protection_terms.get(StandardOrderRole.TAKE_PROFIT)
         if take_profit is None:
             self._finish_participant(state)
             return
+        participant = state.current_participant
+        if participant is None or not participant.signal_key:
+            self._block(state, "Take-profit participant is missing")
+            return
+        position = self.book.positions.for_signal(participant.signal_key)
         if (
             state.reference_price is None
-            or not stop_info.trade.order.ocaGroup
-            or stop_info.fills
+            or not position
+            or position.position_id != participant.position_id
+            or position.contract != state.new_contract
+            or position.execution_model_name != participant.execution_model_name
+            or position.filled_quantity != participant.filled_quantity
+            or (
+                stop_info
+                and (not compatible_exits(position, (stop_info,)) or stop_info.fills)
+            )
             or self.book.orders.active(
-                signal_key=stop_info.signal_key, role=StandardOrderRole.TAKE_PROFIT
+                signal_key=participant.signal_key, role=StandardOrderRole.TAKE_PROFIT
             )
         ):
             self._block(state, "Cannot verify protection for replacement take-profit")
@@ -1087,12 +1108,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         order = self._replacement_order(
             take_profit,
             state.reference_price,
-            stop_info.trade.order.ocaGroup,
+            stop_info.trade.order.ocaGroup if stop_info else str(uuid4()),
         )
-        participant = pending.current_participant
-        if participant is None:
-            self._block(pending, "Take-profit participant is missing")
-            return
+        if stop_info:
+            order.ocaType = stop_info.trade.order.ocaType
         params = {
             **dict(take_profit.params),
             **pending._order_params(),
@@ -1107,11 +1126,16 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             params=params,
         )
         if trade is None:
-            log.warning(
-                "Optional take-profit replacement failed for signal %s",
-                participant.signal_key,
-            )
-        self._finish_participant(pending)
+            self._block(pending, "Take-profit replacement submission failed")
+            return
+        installed = self.book.rolls.for_series(state.series_key)
+        if (
+            not installed
+            or installed.replacement_take_profit_order_id != trade.order.orderId
+        ):
+            self._block(pending, "Replacement take-profit registration is inconsistent")
+            return
+        self._continue_take_profit_installation(installed)
 
     def _continue_take_profit_installation(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
@@ -1125,20 +1149,24 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._finish_participant(state)
             return
         stop_info = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
-        if stop_info is None or not stop_info.active:
+        if StandardOrderRole.STOP_LOSS in state.protection_terms and (
+            not stop_info or not stop_info.active
+        ):
             self._block(state, "Replacement stop disappeared before take-profit")
             return
-        if state.replacement_take_profit_order_id is not None:
-            info = self._replacement_info(state, StandardOrderRole.TAKE_PROFIT)
-            if (
-                info is None
-                or info.trade.order.ocaGroup != stop_info.trade.order.ocaGroup
-            ):
-                self._block(state, "Replacement take-profit cannot be verified")
-                return
-            self._finish_participant(state)
+        info = self._replacement_info(state, StandardOrderRole.TAKE_PROFIT)
+        if (
+            not info
+            or not info.active
+            or not info.trade.order.ocaGroup
+            or (
+                stop_info
+                and info.trade.order.ocaGroup != stop_info.trade.order.ocaGroup
+            )
+        ):
+            self._block(state, "Replacement take-profit cannot be verified")
             return
-        self._install_take_profit(state, stop_info)
+        self._finish_participant(state)
 
     def _finish_participant(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
