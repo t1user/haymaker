@@ -64,9 +64,16 @@ a shared Portfolio or make execution models own contract allocation policy.
 
 ## Signal execution processing and allocation
 
-- Processors query `Book.effective_quantity(signal_key)`, including working
-  orders, and suppress inputs requiring no action. STATE zero requests flat;
-  EVENT zero is ignored.
+- Processors use `Book.signal_direction(signal_key)`. Intent validation uses
+  the same signed quantity. During adjustments, deferred callbacks and signal
+  rolls, use the accepted target including zero. Otherwise use effective
+  quantity so a suppressed submission can retry. A stored target alone
+  reserves nothing. Suppress duplicates before allocation.
+- During a long to short reversal, STATE zero cancels the pending short
+  even while the working close offsets the long. EVENT zero is ignored.
+  Test working orders and deferred callbacks with normal broker ordering.
+  Follow the [live execution rule](../../AGENTS.md#book-controller-and-recovery-safety)
+  for protective fills. Do not simulate a live fill status ahead of execution.
 - `BinarySignalProcessor` accepts only -1/0/1. OpposingSignalPolicy.CLOSE closes
   first; REVERSE requests reversal. `BinaryEntryExitSignalProcessor` accepts
   SignalPair, uses entry while flat and exit while positioned, and never
@@ -126,9 +133,6 @@ a shared Portfolio or make execution models own contract allocation policy.
   confirmations alone do not delay convergence. Bind through Controller so
   either late execution accounting or a successful sync resumes the current
   target. Protect a completed OPEN before acting on a pending reversal.
-- While a protective execution is missing, accept newer targets and defer
-  convergence. Resume the same position after Controller accounts for the
-  execution or completes sync, even if a partially filled exit still works.
 - Stable model names promise recovery-compatible implementation/configuration.
   Router rules are fixed, ordered, first-match; no default means fail closed.
   The same model instance may serve several rules and the default, but distinct

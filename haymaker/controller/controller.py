@@ -314,6 +314,7 @@ class Controller(Atom):
         """Defer roll discovery until reconciliation completes again."""
         self.broker_generation += 1
         self._adjustment_callbacks.clear()
+        self.book.release_signal()
         self._broker_ready = False
 
     def verify_broker_account(
@@ -905,7 +906,9 @@ class Controller(Atom):
                 )
             else:
                 waiting = (
-                    info.orderId in self._adjustment_callbacks and info.execution_gap()
+                    info.orderId in self._adjustment_callbacks
+                    and info.terminal
+                    and info.execution_gap()
                 )
                 self.register_position(trade, fill)
                 if waiting:
@@ -939,6 +942,7 @@ class Controller(Atom):
         Workload startup rebinds outstanding orders after a disconnect.
         """
         order_id = trade.order.orderId
+        self.book.defer_signal(order_id)
         self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
 
         def completed(_trade: ibi.Trade) -> None:
@@ -951,7 +955,7 @@ class Controller(Atom):
     def after_adjustment(
         self, order_id: int, owner: object, callback: Callable[[], None]
     ) -> None:
-        """Resume after accounting, including partial fills of working exits."""
+        """Defer a terminal Trade listener until its executions are accounted."""
         self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
         self._resume_adjustment(order_id)
 
@@ -972,13 +976,8 @@ class Controller(Atom):
                 return
             info = self.book.orders.by_id(order_id)
             if info is not None and info.unsettled:
-                if (
-                    info.role not in {"STOP_LOSS", "TAKE_PROFIT"}
-                    or info.execution_gap()
-                    or info.review_reason
-                    or info.discrepancy
-                ):
-                    return
+                return
+            self.book.release_signal(order_id)
             for callback in self._adjustment_callbacks.pop(order_id, {}).values():
                 try:
                     callback()

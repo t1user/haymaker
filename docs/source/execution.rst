@@ -453,8 +453,12 @@ Custom market-data stores and Signal persistence policies are described in
 Signal execution processing
 ===========================
 
-Binary processors consume Signal and query Book's effective quantity,
-including relevant working orders. Values must be exactly ``-1``, ``0``, or
+Binary processors use ``Book.signal_direction(signal_key)``. While an order,
+its deferred callback or a signal roll is pending, the accepted target sets
+the direction for processing and intent validation. During a reversal from
+long to short, STATE zero cancels the pending short before it opens. Without
+pending work, processors use effective quantity so a suppressed order can
+retry. Values must be exactly ``-1``, ``0``, or
 ``1``. For scalar input, STATE zero requests flat and EVENT zero is ignored.
 Matching direction is suppressed. ``OpposingSignalPolicy.CLOSE`` closes first;
 ``REVERSE`` reverses immediately.
@@ -599,11 +603,6 @@ The stop-loss is critical protection for every established position; a
 take-profit is optional and its absence is not a synchronization failure.
 Regular CLOSE orders join the active brackets' OCA group, allowing IB to cancel
 the unfilled protective orders when any exit fills.
-
-If IB reports a protective fill before its execution details arrive, the model
-accepts new targets but waits for Book to account for the fill. A partial
-exit leaves only the remaining quantity available to close. A full exit
-clears the target and blocks the exited direction. Fees do not delay this check.
 
 If an entry fills completely while Haymaker is offline, its model restores
 missed initial brackets automatically after order/position reconciliation and

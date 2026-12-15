@@ -6,7 +6,6 @@ from enum import StrEnum
 from typing import Literal, cast
 
 from ..base import Atom
-from ..misc import sign
 from .messages import (
     TargetIntent,
     PositionRequest,
@@ -110,9 +109,9 @@ class _BaseBinarySignalProcessor(Atom):
         )
 
     def _current_direction(self, signal_key: str) -> BinaryDirection:
-        """Return the effective signed direction for a signal."""
+        """Use the pending direction so STATE zero can cancel a reversal."""
 
-        return cast(BinaryDirection, sign(self.book.effective_quantity(signal_key)))
+        return cast(BinaryDirection, self.book.signal_direction(signal_key))
 
 
 class BinarySignalProcessor(_BaseBinarySignalProcessor):
@@ -121,11 +120,12 @@ class BinarySignalProcessor(_BaseBinarySignalProcessor):
     Use this processor when one field describes both entry and exit behavior.
     It accepts a :class:`Signal` whose value is exactly ``-1``, ``0``, or
     ``1`` and emits zero or one :class:`PositionRequest`. From flat, a
-    non-zero value opens. A matching held direction is ignored. For ``STATE``
-    signals, zero closes; for ``EVENT`` signals, zero is ignored.
+    non-zero value opens. A matching pending or held direction is ignored. For ``STATE``
+    signals, zero closes and cancels a pending reversal opening. For
+    ``EVENT`` signals, zero is ignored.
 
     Args:
-        opposing: Whether a non-zero value opposite an effective position
+        opposing: Whether a non-zero value opposite the current decision
             closes first or reverses immediately. Defaults to ``CLOSE``.
         respect_blocked_direction: If true, suppress opening from flat in
             Book's persisted blocked direction. An opening in the opposite
@@ -168,7 +168,7 @@ class BinaryEntryExitSignalProcessor(_BaseBinarySignalProcessor):
 
     Use this processor when a strategy calculates independent entry and exit
     conditions. It accepts a :class:`Signal` carrying :class:`SignalPair`.
-    While effectively flat, only ``entry`` is consulted. While positioned,
+    While the decision is flat, only ``entry`` is consulted. While positioned,
     only ``exit`` is consulted: a matching value is ignored, an opposing value
     closes, ``STATE`` zero closes, and ``EVENT`` zero is ignored. This
     processor never reverses directly.

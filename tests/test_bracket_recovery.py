@@ -1013,32 +1013,3 @@ async def test_restore_interrupted_between_replacements(
         assert stop.order.orderId == 4
         assert profit.order.orderType == "LMT"
         assert stop.order.ocaGroup == profit.order.ocaGroup
-
-
-async def test_protective_wakeup_ignores_new_position(entry_path, monkeypatch):
-    runtime, broker, model, pipe = entry_path
-    await broker.fill(broker.submitted[0])
-    stop = broker.submitted[1]
-    fill = await broker.fill(stop, withhold_execution=True)
-    model.accept(
-        PositionTarget(
-            contract=stop.contract,
-            signal_key="alpha",
-            target_quantity=0,
-            intent=TargetIntent.CLOSE,
-        )
-    )
-    callback = runtime.controller._adjustment_callbacks[stop.order.orderId][id(model)]
-    await broker.deliver_execution(stop, fill)
-    model.accept(
-        PositionTarget(
-            contract=stop.contract,
-            signal_key="alpha",
-            target_quantity=-3,
-            intent=TargetIntent.OPEN,
-            metadata={"atr": 7},
-        )
-    )
-    assert len(broker.submitted) == 4
-    monkeypatch.setattr(model, "_converge", lambda: pytest.fail("stale callback"))
-    callback()

@@ -527,11 +527,11 @@ class BracketExecutionModel(ExecutionModel):
             signal_key=self.signal_key, role=EMERGENCY_CLOSE
         ):
             return False
-        effective = self.book.effective_quantity(self.signal_key)
+        effective = self.book.signal_quantity(self.signal_key)
         expected = self._expected_intent(effective, target.target_quantity)
         if target.intent is not expected:
             raise ValueError(
-                f"Intent {target.intent.value} is inconsistent with effective "
+                f"Intent {target.intent.value} is inconsistent with decision "
                 f"quantity {effective} and target {target.target_quantity}; "
                 f"expected {expected.value}"
             )
@@ -743,29 +743,6 @@ class BracketExecutionModel(ExecutionModel):
         ):
             return
         if self.book.orders.outstanding_adjustments(signal_key=self.signal_key):
-            return
-        gaps = self.book.orders.protective_gaps(self.signal_key, state.position_id)
-        if gaps:
-
-            def resume() -> None:
-                held = self.book.positions.for_signal(self.signal_key)
-                if (
-                    held
-                    and held.position_id == state.position_id
-                    and held.execution_model_name == self.name
-                ):
-                    self._converge()
-
-            for info in gaps:
-                if (
-                    info.execution_model_name != self.name
-                    or info.discrepancy
-                    or info.review_reason
-                ):
-                    raise RuntimeError(
-                        "Unresolved protective order ownership or evidence"
-                    )
-                self.controller.after_adjustment(info.orderId, id(self), resume)
             return
         current = state.filled_quantity
         target = accepted.target_quantity

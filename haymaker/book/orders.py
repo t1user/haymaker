@@ -1038,19 +1038,6 @@ class OrderStore:
             active_only=True,
         )
 
-    def protective_gaps(
-        self, signal_key: str, position_id: str | None
-    ) -> tuple[OrderInfo, ...]:
-        """Find missing executions even after an exit leaves the active set."""
-        gaps = tuple(
-            info
-            for info in self.query(signal_key=signal_key)
-            if info.role in {"STOP_LOSS", "TAKE_PROFIT"} and info.execution_gap()
-        )
-        if any(info.position_id != position_id for info in gaps):
-            raise ValueError(f"Conflicting protective position for {signal_key!r}")
-        return gaps
-
     def outstanding_adjustments(
         self,
         *,

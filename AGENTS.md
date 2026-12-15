@@ -260,6 +260,11 @@ and distinguish pre-existing failures from regressions.
   protection inputs, preserving the direction block. Keep position and exit IDs
   in current state until confirmed cancellations and a fresh comparison. Resume
   flat until a new target. Require cancellation confirmation for unknown orders.
+- For this broker, live execution details arrive before the corresponding
+  fill status, as observed in the operator's logs. Do not introduce live
+  signal logic or tests that withhold an execution while delivering its
+  fill status. Revisit only with contrary broker evidence. Offline recovery
+  and incomplete history still require execution reconciliation.
 - Account synchronously on execution, status, modification and commission events.
   Eventkit schedules awaitable listeners separately and cannot catch their later
   exceptions through the event error handler. Keep broker work outside accounting.
@@ -273,6 +278,8 @@ and distinguish pre-existing failures from regressions.
   aggregate BAG record. Store the first report-ready instant and local offset
   even with reporting disabled. Offer one detached row per resident order.
   Never read blotter history or require a blotter acknowledgement.
+- Follow the [pending signal direction rule](haymaker/components/AGENTS.md#signal-execution-processing-and-allocation)
+  for processor decisions and intent validation.
 - SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState groups positions and concrete targets by registered declaration.
 - Physical collections are `orders`, `state`, `blotter`. State identities:
   `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`, `book:current`, `roll:{series_key}`,

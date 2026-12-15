@@ -270,7 +270,7 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert not book.orders._bound
 
 
-@pytest.mark.parametrize("reverse_during_roll", [False, True])
+@pytest.mark.parametrize("reverse_during_roll", [False, True, "back"])
 async def test_signal_roll_preserves_position_and_pending_reversal(
     rolling, reverse_during_roll, order_saver
 ):
@@ -306,6 +306,19 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
                 metadata={"atr": 9},
             )
         )
+    if reverse_during_roll == "back":
+        assert runtime.book.signal_direction("alpha") == -1
+        model.onData(
+            PositionTarget(
+                signal_key="alpha",
+                contract=old,
+                target_quantity=2,
+                intent=TargetIntent.REVERSE,
+                metadata={"atr": 7},
+            )
+        )
+        assert runtime.book.signal_direction("alpha") == 1
+        reverse_during_roll = False
     await broker.fill(combo, notify_filled=False)
     controller.future_roller.recover()
     await settle_events()

@@ -18,6 +18,9 @@ from haymaker.base import Pipe
 from haymaker.book import Book
 from haymaker.components import (
     BinarySignalProcessor,
+    BinaryEntryExitSignalProcessor,
+    Signal,
+    SignalPair,
     BracketExecutionModel,
     FixedSizeAllocator,
     FixedStop,
@@ -411,57 +414,108 @@ async def test_split_open_and_close_protect_before_reversal(position):
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
-@pytest.mark.parametrize("exit_index", [1, 2])
-@pytest.mark.parametrize("reverse", [False, True])
-async def test_protective_gap(position, direction, exit_index, reverse):
+@pytest.mark.parametrize("filled", [0, 1, 2])
+async def test_pending_reversal_flat(position, direction, filled):
     runtime, broker, signal, model, pipe = position
     signal.signal_type = SignalType.STATE
     signal.onData(observation(direction))
-    entry = broker.submitted[0]
-    await broker.fill(entry)
-    exit_trade = broker.submitted[exit_index]
-    fill = await broker.fill(exit_trade, withhold_execution=True)
-    signal.onData(observation(-direction if reverse else 0))
-    assert len(broker.submitted) == 3
-    assert runtime.book.targets.for_signal("alpha").target_quantity == (
-        -2 * direction if reverse else 0
-    )
-    await broker.deliver_execution(exit_trade, fill)
-    state = runtime.book.positions._for_signal("alpha")
-    assert state.blocked_direction == direction
-    assert state.filled_quantity == broker.quantities[entry.contract] == 0
-    assert runtime.book.targets.for_signal("alpha").target_quantity == 0
-    assert len(broker.submitted) == 3
+    await broker.fill(broker.submitted[0])
+    signal.onData(observation(-direction, atr=11))
+    close = broker.submitted[-1]
+    async with runtime.controller._sync_lock:
+        if filled:
+            await broker.fill(close, filled)
+        signal.onData(observation(-direction, atr=21))
+        assert runtime.book.targets.for_signal("alpha").metadata["atr"] == 11
+        signal.onData(observation(0))
+        assert runtime.book.targets.for_signal("alpha").target_quantity == 0
+    if filled < 2:
+        await broker.fill(close)
+    else:
+        runtime.controller._resume_adjustment(close.order.orderId)
+        await settle_events()
+    assert len(broker.submitted) == 4
+    assert broker.quantities[close.contract] == 0
 
 
-@pytest.mark.parametrize("history", [False, True])
-async def test_partial_protective_gap(position, history, monkeypatch):
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("case", ["repeat", "restore", "reverse_back", "close", "pair"])
+async def test_pending_decisions(position, direction, partial, case):
     runtime, broker, signal, model, pipe = position
     signal.signal_type = SignalType.STATE
-    signal.onData(observation(1))
+    processor = pipe[1]
+    if case == "close":
+        processor.opposing = OpposingSignalPolicy.CLOSE
+    requests = []
+    processor.dataEvent += requests.append
+    signal.onData(observation(direction))
     entry = broker.submitted[0]
+    if partial:
+        await broker.fill(entry, 1)
+    signal.onData(observation(direction, atr=21))
+    assert len(requests) == 1
+    if case == "restore":
+        signal.onData(observation(0))
+        signal.onData(observation(direction))
+        await broker.fill(entry)
+        assert len(broker.submitted) == 3
+        assert broker.quantities[entry.contract] == direction * 2
+        return
     await broker.fill(entry)
-    stop, limit = broker.submitted[1:]
-    broker.cancelOrder(limit.order)
-    fill = await broker.fill(stop, 1, withhold_execution=True)
-    signal.onData(observation(0))
-    assert len(broker.submitted) == 3
-    if history:
-        monkeypatch.setattr(broker, "isConnected", lambda: True)
-        async with runtime.controller._sync_lock:
-            stop.fills.append(fill)
-            runtime.book.apply_fill(stop, fill)
-            await settle_events()
-            assert len(broker.submitted) == 3
-        assert await runtime.controller._sync() is SyncOutcome.OK
+    if case == "pair":
+        processor = BinaryEntryExitSignalProcessor()
+        processor.connect(pipe[2])
+        processor.dataEvent += requests.append
+
+        def send(entry_value, exit_value):
+            processor.onData(
+                Signal(
+                    signal_key="alpha",
+                    contract=entry.contract,
+                    signal_type=SignalType.EVENT,
+                    value=SignalPair(entry=entry_value, exit=exit_value),
+                    metadata={"atr": 11},
+                )
+            )
+
+        send(0, -direction)
     else:
-        await broker.deliver_execution(stop, fill)
-        broker.execDetailsEvent.emit(stop, fill)
-    await settle_events()
-    assert len(broker.submitted) == 4
+        signal.onData(observation(0 if case == "repeat" else -direction))
     close = broker.submitted[-1]
-    assert close.order.totalQuantity == 1
-    assert close.order.ocaGroup == stop.order.ocaGroup
+    if partial:
+        await broker.fill(close, 1)
+    if case == "repeat":
+        signal.onData(observation(0))
+        assert len(requests) == 2
+    elif case == "reverse_back":
+        signal.onData(observation(direction))
+        assert requests[-1].intent is TargetIntent.REVERSE
+    elif case == "pair":
+        send(-direction, 0)
+        send(0, direction)
+        assert requests[-1].intent is TargetIntent.CLOSE
+    else:
+        signal.onData(observation(-direction))
+        signal.onData(observation(0))
+        assert len(requests) == 4
+    assert runtime.book.protection.for_signal("alpha").protection_inputs == {"atr": 5}
     await broker.fill(close)
-    assert broker.quantities[entry.contract] == 0
-    assert runtime.book.positions.for_signal("alpha").filled_quantity == 0
+    if case == "reverse_back":
+        await broker.fill(broker.submitted[-1])
+        assert broker.quantities[entry.contract] == direction * 2
+    else:
+        assert len(broker.submitted) == 4
+        assert broker.quantities[entry.contract] == 0
+
+
+def test_suppressed_entry_can_retry(position, monkeypatch):
+    runtime, broker, signal, model, pipe = position
+    monkeypatch.setattr(
+        runtime.controller, "verify_market_open", lambda contract: False
+    )
+    signal.onData(observation(1))
+    assert not broker.submitted
+    monkeypatch.setattr(runtime.controller, "verify_market_open", lambda contract: True)
+    signal.onData(observation(1))
+    assert len(broker.submitted) == 1

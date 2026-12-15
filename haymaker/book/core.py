@@ -19,7 +19,7 @@ import ib_insync as ibi
 
 from ..flex_csv import FlexExecution
 from .flex_recovery import validated_records
-from ..misc import valid_trade_fill
+from ..misc import sign, valid_trade_fill
 from ..validators import (
     aware_datetime,
     finite_number,
@@ -144,6 +144,7 @@ class Book:
         self.max_rejected_orders = max_rejected_orders
         self._writer.on_confirm = self._confirmed
         self._order_saver = order_saver
+        self._deferred_signals: dict[int, str] = {}
         self._on_eviction: Callable[[OrderInfo], None] | None = None
         self._restored = restore
         if restore:
@@ -757,6 +758,34 @@ class Book:
             state = state._released()
         self.rolls._put(state)
         return state
+
+    def defer_signal(self, order_id: int) -> None:
+        """Keep a pending decision visible through order eviction until callback."""
+        info = self.orders.by_id(order_id)
+        if info and info.signal_key:
+            self._deferred_signals[order_id] = info.signal_key
+
+    def release_signal(self, order_id: int | None = None) -> None:
+        """Release one callback reservation or all on workload suspension."""
+        if order_id is None:
+            self._deferred_signals.clear()
+        else:
+            self._deferred_signals.pop(order_id, None)
+
+    def signal_quantity(self, signal_key: str) -> float:
+        """Return the accepted quantity during pending work, else effective exposure."""
+        target = self.targets.for_signal(signal_key)
+        if target and (
+            signal_key in self._deferred_signals.values()
+            or self.orders.outstanding_adjustments(signal_key=signal_key)
+            or self.rolls.for_signal(signal_key) is not None
+        ):
+            return target.target_quantity
+        return self.effective_quantity(signal_key)
+
+    def signal_direction(self, signal_key: str) -> int:
+        """Use the pending reversal direction so STATE zero cancels its opening."""
+        return sign(self.signal_quantity(signal_key))
 
     def effective_quantity(self, signal_key: str) -> float:
         """Return fill-accounted quantity plus relevant working position orders."""
