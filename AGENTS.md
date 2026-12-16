@@ -40,9 +40,9 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
 - Give each multi-stage implementation plan its own directory directly
   under `docs/agents/plans/`. Routine task planning does not require a saved plan.
 - Split each plan into ordered stages. Save each stage in a separate numbered
-  Markdown file, such as `stage-01-order-identity.md`. Each file in the plan
-  directory represents exactly one stage. Each stage represents one logical
-  commit.
+  Markdown file, such as `stage-01-order-identity.md`. Apart from `overview.md`,
+  each file in the directory represents one stage. Each stage represents
+  one logical commit.
 - Plans record design decisions and implementation work. Keep authoritative
   project documentation and applicable `AGENTS.md` files current separately.
 - When creating a new directory start the name with a consequitive number 
@@ -62,6 +62,23 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
 - When preparing, reviewing or implementing a plan, read all its stages to
   understand the design, dependencies and sequence. Implement only the
   stages the user requests.
+- Apart from authoring or revising `overview.md`, use it only for an explicitly
+  requested [review of the plan's implementation](#reviewing-plan-implementation).
+
+### Plan overview
+
+- When creating a plan, write `overview.md` for an independent reviewer.
+  Aim for 200 words or fewer. Use three short sections and leave stage
+  summaries and implementation steps in the stage files.
+  - **Objectives** describe the problem and what should change for users
+    or the system.
+  - **Limits** identify what must stay unchanged, which constraints apply
+    and what the plan excludes.
+  - **Acceptance checks** give an observable result for each objective and
+    a way to verify it. Include checks for behavior that must be preserved.
+- After plan approval, revise the overview only if the user explicitly
+  approves a change to the objectives, limits or acceptance checks.
+  Keep implementation progress and actual results out of the overview.
 
 ### Creating and maintaining plans
 
@@ -80,6 +97,15 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
   starting the next stage. Follow the commit rules under Workflow and scope.
   Explicit authorization to commit each stage covers all requested stages.
   Without commit authorization, leave the stage uncommitted for review.
+
+### Reviewing plan implementation
+
+- When the user asks you to review the implementation of a plan, read
+  `overview.md` first if present, then read all stages.
+- Check the code and tests against the plan's objectives, limits and stage
+  requirements. Flag any objective the staged work left unmet.
+- For each acceptance check, report whether it passed, failed or remains
+  unverified. Cite the evidence or explain what is missing.
 
 ### Historical plans
 
