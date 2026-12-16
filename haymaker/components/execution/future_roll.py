@@ -144,6 +144,18 @@ class FutureRollExecutor(ABC):
     def advance(self, state: RollState) -> None:
         """Advance one persisted plan as far as current evidence permits."""
 
+    def suspend(self) -> None:
+        """Release broker callbacks before the next connection reconciles."""
+        for state in self.book.rolls.all(active_only=True):
+            self._detach(state)
+
+    def _detach(self, state: RollState) -> None:
+        if state.roll_order_id is not None:
+            self.book.unbind_order_events(state.roll_order_id, id(self))
+        for group in state.brackets.values():
+            for order_id in group.order_ids():
+                self.book.unbind_order_events(order_id, id(self))
+
     def recover(self, state: RollState) -> None:
         """Rebind or advance one persisted plan after synchronization."""
 
@@ -308,6 +320,7 @@ class FutureRollExecutor(ABC):
             failure_reason=reason,
             updated_at=datetime.now(timezone.utc),
         )
+        self._detach(state)
         self.book.update_roll(blocked)
         if self.controller.broker_ready:
             self.controller.request_reconciliation()
@@ -330,6 +343,7 @@ class FutureRollExecutor(ABC):
             failure_reason=None,
             updated_at=datetime.now(timezone.utc),
         )
+        self._detach(state)
         self.book.update_roll(completed)
         self.completedEvent.emit(completed)
 
@@ -563,7 +577,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         if state.generation in self._saving:
             return
-        if state.stage is FutureRollStage.RESTORING:
+        if state.stage in {FutureRollStage.RESTORING, FutureRollStage.CONFIRMING}:
             self._confirm_brackets(state)
             return
         if state.stage is FutureRollStage.SUBMITTING_ROLL:
@@ -575,11 +589,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._observe_bag(state)
             return
-        if state.stage in {
-            FutureRollStage.ROLL_FILLED,
-            FutureRollStage.INSTALLING_STOP,
-            FutureRollStage.INSTALLING_TAKE_PROFIT,
-        } and not self._ready_to_transfer(state):
+        if state.stage is FutureRollStage.ROLL_FILLED and not self._ready_to_transfer(
+            state
+        ):
             return
         if state.stage is FutureRollStage.ROLL_FILLED:
             self._after_roll_fill(state)
@@ -589,12 +601,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         if state.stage is FutureRollStage.CANCELLING_PROTECTION:
             self._continue_cancellation(state)
-            return
-        if state.stage is FutureRollStage.INSTALLING_STOP:
-            self._continue_stop_installation(state)
-            return
-        if state.stage is FutureRollStage.INSTALLING_TAKE_PROFIT:
-            self._continue_take_profit_installation(state)
             return
         if state.stage not in {
             FutureRollStage.PLANNED,
@@ -857,6 +863,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             loop.call_later(self.controller.broker_request_timeout, expired),
         )
 
+    def suspend(self) -> None:
+        """Invalidate outstanding signal roll continuations and deadlines."""
+        super().suspend()
+        for _, handle in self._waits.values():
+            handle.cancel()
+        self._waits.clear()
+        self._submitting.clear()
+        self._saving.clear()
+
     def _stop_wait(self, state: RollState) -> None:
         wait = self._waits.pop(state.generation, None)
         if wait:
@@ -969,7 +984,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 and self.book.rolls.for_series(state.series_key) is state
                 and self._safe(state)
             ):
-                action(state)
+                try:
+                    action(state)
+                except Exception as exc:
+                    self.controller.disable_trading(
+                        f"Roll bracket checkpoint failed for {state.series_key}: {exc}"
+                    )
 
         try:
             self.book.checkpoint_roll_brackets(state, confirmed)
@@ -1043,6 +1063,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if current and current.generation == state.generation:
             if current.stage is FutureRollStage.BLOCKED:
                 self._stop_wait(current)
+                self._detach(current)
                 self.controller.request_reconciliation()
             elif current.stage == state.stage:
                 self.advance(current)
@@ -1174,7 +1195,64 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
             self._checkpoint_brackets(pending, self._send_brackets)
 
+    def _after_roll_fill(self, state: RollState) -> None:
+        if not self._safe(state):
+            return
+        if not state._cancelled():
+            self._block(
+                state, "Missing confirmed group cancellations or unsafe transfer"
+            )
+            return
+        member = state.current_participant
+        if not member:
+            pending = replace(state, stage=FutureRollStage.CONFIRMING)
+            self._checkpoint_brackets(pending, self._send_brackets)
+            return
+        if member.filled_quantity:
+            try:
+                self.book.transfer_signal_position(state)
+            except ValueError as exc:
+                self._block(state, str(exc))
+                return
+            state = state._with_exits(replace(state._current_exits, transferred=True))
+        self.advance(
+            self.book.update_roll(
+                replace(state, participant_index=state.participant_index + 1)
+            )
+        )
+
+    def _expected_order(
+        self, state: RollState, group: RollBrackets, term: ProtectionTerms
+    ) -> ibi.Order:
+        if group.restoring:
+            return ibi.Order(
+                **{
+                    **ibi.util.dataclassNonDefaults(term.order),
+                    "orderId": 0,
+                    "permId": 0,
+                    "clientId": 0,
+                    "orderRef": "",
+                    "parentId": 0,
+                    "parentPermId": 0,
+                    "ocaGroup": group.oca_group,
+                    "transmit": True,
+                }
+            )
+        details = self.controller.contract_registry.get_details(state.new_contract)
+        if (
+            not details
+            or finite_number(details.minTick, "tick") <= 0
+            or state.reference_price is None
+        ):
+            raise ValueError("Missing destination tick or spread")
+        return self._replacement_order(
+            term, state.reference_price, group.oca_group, details.minTick
+        )
+
     def _send_brackets(self, state: RollState) -> None:
+        """Only the live checkpoint continuation may submit this batch."""
+        restoring = state.stage is FutureRollStage.RESTORING
+        contract = state.old_contract if restoring else state.new_contract
         for index, p in enumerate(state.participants):
             if not p.filled_quantity:
                 continue
@@ -1184,28 +1262,23 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 term = group.terms.get(role)
                 if not term:
                     continue
-                if (
-                    not self._safe(state)
-                    or not self._held(state, p, state.old_contract)
-                    or not self._zero_rejection_for(state)
-                ):
-                    self._block(state, "Changed holding during restoration")
+                if not self._safe(state):
                     return
-                order = ibi.Order(
-                    **{
-                        **ibi.util.dataclassNonDefaults(term.order),
-                        "orderId": 0,
-                        "permId": 0,
-                        "clientId": 0,
-                        "orderRef": "",
-                        "parentId": 0,
-                        "parentPermId": 0,
-                        "ocaGroup": group.oca_group,
-                        "transmit": True,
-                    }
-                )
+                if (
+                    not self._held(state, p, contract)
+                    or (restoring and not self._zero_rejection_for(state))
+                    or any(
+                        t.orderId not in state.brackets[key].replacements.values()
+                        for t in self.book.orders.unsettled_exits(key)
+                    )
+                ):
+                    self._block(
+                        state, "Holding or order changed during roll bracket submission"
+                    )
+                    return
+                order = self._expected_order(state, group, term)
                 trade = self.controller.trade(
-                    state.old_contract,
+                    contract,
                     order,
                     role=role,
                     execution_model_name=p.execution_model_name,
@@ -1219,367 +1292,140 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 )
                 current = self.book.rolls.for_series(state.series_key)
                 if (
+                    not current
+                    or current.generation != state.generation
+                    or current.stage != state.stage
+                ):
+                    return
+                if (
                     not trade
-                    or not current
                     or current.brackets[key].replacements.get(role)
                     != trade.order.orderId
                 ):
-                    self._block(current or state, "Unverified restoration submission")
+                    self._block(current, "Unverified roll bracket submission")
                     return
                 state = current
                 registered = self.book.orders.by_id(trade.order.orderId)
                 assert registered is not None
                 self._listen(registered, state)
+                if registered.fills or not self._held(state, p, contract):
+                    self._confirm_brackets(state)
+                    return
         self._confirm_brackets(state)
 
-    def _confirm_brackets(self, state: RollState) -> None:
+    def _confirm_brackets(self, state: RollState, *, verified: bool = False) -> None:
         if not self._safe(state):
             return
-        if not self._zero_rejection_for(state):
+        restoring = state.stage is FutureRollStage.RESTORING
+        if restoring and not self._zero_rejection_for(state):
             self._block(state, "Conflicting BAG evidence during restoration")
+            return
+        if not restoring and not self._ready_to_transfer(state):
+            return
+        if not state._cancelled() or any(
+            not (original := self.book.orders.by_id(term.order.orderId))
+            or not state._matches_old_exit(original)
+            or original.trade.orderStatus.status not in {"Cancelled", "ApiCancelled"}
+            for group in state.brackets.values()
+            for term in group.terms.values()
+        ):
+            self._block(state, "Missing old cancellations")
             return
         waiting = False
         for key, group in state.brackets.items():
-            if not self._held(state, group.participant, state.old_contract) or any(
-                t.orderId not in group.replacements.values()
-                for t in self.book.orders.unsettled_exits(key)
-            ):
-                self._block(state, "Position changed during restoration")
+            if group.restoring != restoring or group.transferred == restoring:
+                self._block(state, "Inconsistent roll bracket phase")
                 return
-            for role, term in group.terms.items():
-                info = self.book.orders.by_id(group.replacements.get(role, 0))
-                if (
-                    not info
-                    or not state._matches(info, role)
-                    or info.fills
-                    or info.execution_gap()
-                    or info.review_reason
-                    or info.discrepancy
-                    or not self._same_terms(
-                        info.trade.order,
-                        ibi.Order(
-                            **{
-                                **ibi.util.dataclassNonDefaults(term.order),
-                                "ocaGroup": group.oca_group,
-                            }
-                        ),
-                    )
-                    or info.trade.orderStatus.remaining
-                    != abs(group.participant.filled_quantity)
-                ):
-                    self._block(state, "Unverified restoration order")
-                    return
-                if info.trade.orderStatus.status in {"PendingSubmit", "PendingCancel"}:
-                    waiting = True
-                    self._listen(info, state)
-                elif info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}:
-                    self._block(state, "Failed bracket restoration")
-                    return
+            if any(
+                info.orderId not in group.replacements.values()
+                for info in self.book.orders.unsettled_exits(key)
+            ):
+                self._block(state, f"Competing roll exits for {key}")
+                return
+            outcome = self._check_group(state, key, group)
+            if outcome is None:
+                return
+            waiting |= not outcome
         if waiting:
             self._wait(state)
-        else:
+        elif not verified:
+            self.controller.verify_roll_positions(
+                state, partial(self._confirm_brackets, verified=True)
+            )
+        elif restoring:
             self._block(state, "BAG rejected, original brackets restored")
-
-    def _after_roll_fill(self, state: RollState) -> None:
-        if not state._cancelled():
-            self._block(state, "Missing confirmed group cancellations")
-            return
-        member = state.current_participant
-        if not member or not member.filled_quantity:
-            self._finish_participant(state)
-            return
-        try:
-            self.book.transfer_signal_position(state)
-        except ValueError as exc:
-            self._block(state, str(exc))
-            return
-        state = self.book.update_roll(
-            state._with_exits(replace(state._current_exits, transferred=True))
-        )
-        if StandardOrderRole.STOP_LOSS in state._current_exits.terms:
-            self._install_stop(state)
         else:
-            self._install_take_profit(state, None)
-
-    def _install_stop(self, state: RollState) -> None:
-        stop_info = state._current_exits.terms.get(StandardOrderRole.STOP_LOSS)
-        participant = state.current_participant
-        if stop_info is None or participant is None or state.reference_price is None:
-            self._block(state, "Critical stop evidence is unavailable")
-            return
-        position = self.book.positions.for_signal(participant.signal_key or "")
-        if (
-            position is None
-            or position.position_id != participant.position_id
-            or position.contract != state.new_contract
-            or position.filled_quantity != participant.filled_quantity
-            or position.execution_model_name != participant.execution_model_name
-            or state._current_exits.pending
-            or self.book.orders.active(
-                signal_key=participant.signal_key, role=StandardOrderRole.STOP_LOSS
-            )
-        ):
-            self._block(state, "Cannot verify held position for replacement stop")
-            return
-        details = self.controller.contract_registry.get_details(state.new_contract)
-        if details is None or finite_number(details.minTick, "destination tick") <= 0:
-            self._block(state, "Destination minimum tick is unavailable")
-            return
-        pending = self.book.update_roll(
-            replace(
-                state,
-                stage=FutureRollStage.INSTALLING_STOP,
-                updated_at=datetime.now(timezone.utc),
-            )
-        )
-        oca_group = state._current_exits.oca_group
-        order = self._replacement_order(
-            stop_info,
-            state.reference_price,
-            oca_group,
-            details.minTick,
-        )
-        params = {
-            **dict(stop_info.params),
-            **pending._order_params(),
-        }
-        trade = self.controller.trade(
-            pending.new_contract,
-            order,
-            role=StandardOrderRole.STOP_LOSS,
-            execution_model_name=participant.execution_model_name,
-            signal_key=participant.signal_key,
-            position_id=participant.position_id,
-            params=params,
-        )
-        if trade is None:
-            self._block(pending, "Replacement stop submission failed")
-            return
-        installed = self.book.rolls.for_series(state.series_key)
-        if (
-            installed is None
-            or installed._current_exits.replacements.get("STOP_LOSS")
-            != trade.order.orderId
-        ):
-            self._block(pending, "Replacement stop registration is inconsistent")
-            return
-        self._continue_stop_installation(installed)
-
-    def _replacement_info(
-        self, state: RollState, role: StandardOrderRole
-    ) -> OrderInfo | None:
-        order_id = (
-            state._current_exits.replacements.get("STOP_LOSS")
-            if role is StandardOrderRole.STOP_LOSS
-            else state._current_exits.replacements.get("TAKE_PROFIT")
-        )
-        if order_id is None:
-            return None
-        info = self.book.orders.by_id(order_id)
-        return (
-            info
-            if info
-            and state._matches(info, role)
-            and not (info.discrepancy or info.review_reason or info.execution_gap())
-            else None
-        )
-
-    def _continue_stop_installation(self, state: RollState) -> None:
-        self._continue_replacement(state, StandardOrderRole.STOP_LOSS)
-
-    def _continue_take_profit_installation(self, state: RollState) -> None:
-        self._continue_replacement(state, StandardOrderRole.TAKE_PROFIT)
-
-    def _continue_replacement(
-        self, expected: RollState, role: StandardOrderRole
-    ) -> None:
-        """Accept only a verified working exit, a settled rejection or a full exit."""
-        state = self.book.rolls.for_series(expected.series_key)
-        if (
-            not state
-            or state.stage != expected.stage
-            or state.generation != expected.generation
-            or state.participant_index != expected.participant_index
-            or state._current_exits.replacements.get("STOP_LOSS")
-            != expected._current_exits.replacements.get("STOP_LOSS")
-            or state._current_exits.replacements.get("TAKE_PROFIT")
-            != expected._current_exits.replacements.get("TAKE_PROFIT")
-            or not self._ready_to_transfer(state)
-        ):
-            return
-        participant = state.current_participant
-        if not participant or not participant.signal_key:
-            self._block(state, "Missing replacement participant")
-            return
-        position = self.book.positions.for_signal(participant.signal_key)
-        if state._current_exits.filled:
-            if (
-                position
-                and not position.filled_quantity
-                and position.contract == state.new_contract
-            ):
-                self._finish_participant(state)
-            else:
-                self._block(
-                    state, "Replacement fill conflicts with destination holding"
-                )
-            return
-        info = self._replacement_info(state, role)
-        if info and info.fills:
-            self._block(state, f"Partial destination exit requires review: {role}")
-            return
-        if (
-            not info
-            or not position
-            or position.contract != state.new_contract
-            or position.position_id != participant.position_id
-            or position.execution_model_name != participant.execution_model_name
-            or position.filled_quantity != participant.filled_quantity
-        ):
-            self._block(state, f"Cannot verify replacement {role} or holding")
-            return
-        status = info.trade.orderStatus.status
-        rejected = info.rejected and info.terminal
-        if not rejected and status not in {
-            ibi.OrderStatus.PreSubmitted,
-            ibi.OrderStatus.Submitted,
-        }:
-            if info.terminal or status == ibi.OrderStatus.Inactive:
-                self._block(state, f"Unconfirmed replacement {role} outcome")
-                return
-
-            def resume(trade: ibi.Trade) -> None:
-                if trade.order.orderId == info.orderId:
-                    self._defer(self._continue_replacement, state, role)
-
-            self.book.bind_order_events(
-                info.trade,
-                id(self),
-                statusEvent=resume,
-                fillEvent=lambda trade, fill: resume(trade),
-                filledEvent=resume,
-                cancelledEvent=resume,
-            )
-            return
-        survivors = [] if rejected else [info]
-        if (
-            role == StandardOrderRole.TAKE_PROFIT
-            and state._current_exits.replacements.get("STOP_LOSS")
-        ):
-            stop = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
-            if not stop:
-                self._block(state, "Replacement stop disappeared before take-profit")
-                return
-            if not (stop.terminal and stop.rejected and not stop.fills):
-                survivors.append(stop)
-        if not compatible_exits(position, tuple(survivors)):
-            self._block(state, "Inconsistent replacement exit terms")
-            return
-        if role == StandardOrderRole.STOP_LOSS:
-            self._install_take_profit(state, None if rejected else info)
-        else:
-            self._finish_participant(state)
-
-    def _install_take_profit(
-        self, state: RollState, stop_info: OrderInfo | None
-    ) -> None:
-        take_profit = state._current_exits.terms.get(StandardOrderRole.TAKE_PROFIT)
-        if take_profit is None:
-            self._finish_participant(state)
-            return
-        participant = state.current_participant
-        if participant is None or not participant.signal_key:
-            self._block(state, "Take-profit participant is missing")
-            return
-        position = self.book.positions.for_signal(participant.signal_key)
-        if (
-            state.reference_price is None
-            or not position
-            or position.position_id != participant.position_id
-            or position.contract != state.new_contract
-            or position.execution_model_name != participant.execution_model_name
-            or position.filled_quantity != participant.filled_quantity
-            or (
-                stop_info
-                and (not compatible_exits(position, (stop_info,)) or stop_info.fills)
-            )
-            or self.book.orders.active(
-                signal_key=participant.signal_key, role=StandardOrderRole.TAKE_PROFIT
-            )
-        ):
-            self._block(state, "Cannot verify protection for replacement take-profit")
-            return
-        details = self.controller.contract_registry.get_details(state.new_contract)
-        if details is None or finite_number(details.minTick, "destination tick") <= 0:
-            self._block(state, "Destination minimum tick is unavailable")
-            return
-        pending = self.book.update_roll(
-            replace(
-                state,
-                stage=FutureRollStage.INSTALLING_TAKE_PROFIT,
-                updated_at=datetime.now(timezone.utc),
-            )
-        )
-        order = self._replacement_order(
-            take_profit,
-            state.reference_price,
-            state._current_exits.oca_group,
-            details.minTick,
-        )
-        if stop_info:
-            order.ocaType = stop_info.trade.order.ocaType
-        params = {
-            **dict(take_profit.params),
-            **pending._order_params(),
-        }
-        trade = self.controller.trade(
-            pending.new_contract,
-            order,
-            role=StandardOrderRole.TAKE_PROFIT,
-            execution_model_name=participant.execution_model_name,
-            signal_key=participant.signal_key,
-            position_id=participant.position_id,
-            params=params,
-        )
-        if trade is None:
-            self._block(pending, "Take-profit replacement submission failed")
-            return
-        installed = self.book.rolls.for_series(state.series_key)
-        if (
-            not installed
-            or installed._current_exits.replacements.get("TAKE_PROFIT")
-            != trade.order.orderId
-        ):
-            self._block(pending, "Replacement take-profit registration is inconsistent")
-            return
-        self._continue_take_profit_installation(installed)
-
-    def _finish_participant(self, state: RollState) -> None:
-        current = self.book.rolls.for_series(state.series_key)
-        if (
-            current is None
-            or current.participant_index != state.participant_index
-            or current.generation != state.generation
-            or current.terminal
-        ):
-            return
-        state = current
-        if not self._ready_to_transfer(state):
-            return
-        index = state.participant_index + 1
-        if index >= len(state.participants):
             self._complete(state)
-            return
-        next_state = self.book.update_roll(
-            replace(
-                state,
-                participant_index=index,
-                stage=FutureRollStage.ROLL_FILLED,
-                failure_reason=None,
-                updated_at=datetime.now(timezone.utc),
-            )
-        )
-        self.advance(next_state)
+
+    def _check_group(
+        self, state: RollState, key: str, group: RollBrackets
+    ) -> bool | None:
+        """Return readiness, or None after blocking for review."""
+        contract = state.old_contract if group.restoring else state.new_contract
+        position = self.book.positions.for_signal(key)
+        size = abs(group.participant.filled_quantity)
+        orders = []
+        for role, term in group.terms.items():
+            info = self.book.orders.by_id(group.replacements.get(role, 0))
+            if (
+                not info
+                or not state._matches(info, role)
+                or info.execution_gap()
+                or info.review_reason
+                or info.discrepancy
+                or not self._same_terms(
+                    info.trade.order, self._expected_order(state, group, term)
+                )
+            ):
+                self._block(state, f"Unverified {role} for {key}")
+                return None
+            self._listen(info, state)
+            orders.append(info)
+        filled = [info for info in orders if info.fills]
+        if filled:
+            if (
+                len(filled) != 1
+                or not group.filled
+                or not position
+                or position.filled_quantity
+                or position.contract != contract
+                or sum(f.execution.shares for f in filled[0].fills) != size
+            ):
+                remaining = {i.orderId: i.trade.remaining() for i in orders}
+                self._block(
+                    state,
+                    f"Partial or conflicting exit for {key}, check excess working quantities {remaining}",
+                )
+                return None
+        elif not self._held(state, group.participant, contract):
+            self._block(state, f"Holding changed for {key}")
+            return None
+        ready = True
+        for info in orders:
+            if info.fills:
+                continue
+            status = info.trade.orderStatus.status
+            if self._zero_rejection(info) and not group.restoring:
+                continue
+            if (
+                filled
+                and status in {"Cancelled", "ApiCancelled"}
+                and not info.required_quantity
+            ):
+                continue
+            if status in {"PendingCancel", "PendingSubmit"}:
+                ready = False
+            elif (
+                status not in {"Submitted", "PreSubmitted"}
+                or info.trade.orderStatus.remaining != size
+                or info.trade.remaining() != size
+            ):
+                self._block(state, f"Unconfirmed {info.role} for {key}")
+                return None
+            if filled and status != "PendingCancel":
+                self.controller.cancel(info.trade)
+                ready = False
+        return ready
 
     @staticmethod
     def _replacement_order(

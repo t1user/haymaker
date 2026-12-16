@@ -239,7 +239,7 @@ a shared Portfolio or make execution models own contract allocation policy.
   pair of signed movements on RollState across every transfer. Explicit
   legs supersede the BAG fallback. Pause transfers until balanced and
   preserve movements on BLOCKED. Use the cursor only to transfer each
-  holding and its own full-size exits. Never re-net a partial group.
+  logical holding. Never re-net a partial group.
 - Keep original terms, outstanding IDs, fresh OCA group and replacement IDs
   per signal in RollState. Bind PendingCancel without resending.
 - Save old exit terms before cancellation and remove outstanding IDs only with
@@ -254,7 +254,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   Keep flat, opposite and separately directed targets unchanged.
   A legacy position without a verified basis retains an unknown adjustment.
 - For established holdings, confirm old cancellations before transferring
-  the logical holding. Copy only working exits, stop first if present.
+  the logical holding. After the batch checkpoint, send captured exits
+  consecutively in one turn, stop first per signal, with default transmit.
+  Require matching terms, OCA group, type, quantity and broker acknowledgement
+  for every survivor. Cancel any live sibling after a full fill. Recheck
+  both expiries with fresh positions before completing the group.
   A lone take-profit gets a fresh OCA group. With neither exit, transfer
   the holding alone. Controller applies policy after group completion.
 

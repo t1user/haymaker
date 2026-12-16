@@ -595,6 +595,13 @@ class Book:
         self.orders._rebind(info, trade)
         return info
 
+    def unbind_order_events(self, order_id: int, owner: object) -> None:
+        """Release one listener's callbacks while keeping other owners bound."""
+        info = self.orders.by_id(order_id)
+        if info:
+            for event, callback in info._bindings.pop(owner, ()):
+                event.disconnect(callback)
+
     def bind_order_events(
         self, trade: ibi.Trade, owner: object, **callbacks: Any
     ) -> None:
@@ -875,6 +882,7 @@ class Book:
         if state.stage not in {
             FutureRollStage.CANCELLING_PROTECTION,
             FutureRollStage.RESTORING,
+            FutureRollStage.CONFIRMING,
         }:
             raise ValueError("Invalid signal bracket checkpoint")
         self.update_roll(state)

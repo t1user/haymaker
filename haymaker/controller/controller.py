@@ -330,6 +330,8 @@ class Controller(Atom):
         for task in self._roll_checks.values():
             task.cancel()
         self._roll_checks.clear()
+        if self.future_roller.executor:
+            self.future_roller.executor.suspend()
         self._sync_requested = self._roll_after_sync = False
         self._scheduled = False
         self._cancel_deadline()

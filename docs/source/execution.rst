@@ -817,7 +817,9 @@ automatic restoration on the original expiry after a fresh position check.
 The roll remains blocked for review even after confirmed restoration.
 A cancellation alone, missing evidence or a partial execution cannot
 authorize restoration.
-It copies the stop first if present. A lone take-profit gets its own fresh
+After transferring the logical holdings, the executor confirms the batch
+checkpoint and sends each signal's exits consecutively with normal transmission.
+It sends the stop first if present. A lone take-profit gets its own fresh
 OCA group. An established holding without exits rolls without submitting
 either leg. Controller then applies the configured missing-bracket policy.
 
@@ -866,7 +868,8 @@ Finish any signal rolls before upgrading. An unfinished record without
 per-signal bracket evidence requires offline review. Completed schedule
 markers remain valid. A pending cancellation still counts as outstanding.
 
-For a zero-net group, obtain the spread quote before cancellation. Recovery waits for cancellation confirmation and checks any
+The executor obtains the zero-net quote before cancellation. Recovery
+waits for cancellation confirmation and checks any
 registered replacement before submitting another order. An absent exit alone
 cannot confirm cancellation. Completion releases these temporary inputs and
 retains the schedule markers. Book saves contract target transfers with
@@ -890,7 +893,12 @@ ambiguous submission, or explicit ``BLOCKED`` state fails closed. Process
 shutdown warns about incomplete roll work; preserve the mode and executor name
 until it completes or is reviewed.
 
-A confirmed rejection of a copied exit without fills leaves that leg missing.
+Each signal gets a separate OCA group. Both restoration and transfer wait
+for every working exit to reach PreSubmitted or Submitted with matching
+terms and quantity. After a full fill, any executable sibling must be
+cancelled. A fresh comparison on both expiries precedes release.
+
+A confirmed rejection of a destination exit without fills leaves that leg missing.
 The executor continues with any other saved leg. Controller applies the
 missing-bracket policy after completion. A rejected initial stop always
 requires review. An unresolved replacement must never be resubmitted solely
@@ -915,7 +923,7 @@ the working remainder and the accepted target before resuming.
 
 Custom executors keep logical quantities on ``RollParticipant`` and signed
 ``old_movement`` and ``new_movement`` on ``RollState``. The participant
-cursor tracks exit transfers. The group retains its order ID and price.
+cursor tracks logical transfers. The group retains its order ID and price.
 
 Settle earlier rolls and drain Book writes before upgrading. Startup
 rejects unfinished records with participant-level movements, including

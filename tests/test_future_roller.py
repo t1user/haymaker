@@ -1045,9 +1045,7 @@ def restore_unfinished(book, order_saver, state_saver):
     "pause",
     [
         "_after_roll_fill",
-        "_install_stop",
-        "_continue_stop_installation",
-        "_finish_participant",
+        "_confirm_brackets",
     ],
 )
 def test_restart_roll_without_terminal_history(
@@ -1190,7 +1188,7 @@ def test_replacement_fill_before_roll_advancement(
     roller = FutureRoller(controller)
     executor = roller.register_executor()
     roller.roll()
-    monkeypatch.setattr(executor, "_continue_stop_installation", lambda state: None)
+    monkeypatch.setattr(executor, "_confirm_brackets", lambda state: None)
     apply_fill(book, controller.trades[-1], 2, "short-bag")
     assert book.positions.by_contract() == {active: -2}
     apply_fill(book, controller.trades[-1], 2, "replacement-stop")
@@ -1352,9 +1350,7 @@ def test_restart_registered_profit_without_stop(
     roller = FutureRoller(controller)
     executor = roller.register_executor()
     roller.roll()
-    monkeypatch.setattr(
-        executor, "_continue_take_profit_installation", lambda state: None
-    )
+    monkeypatch.setattr(executor, "_confirm_brackets", lambda state: None)
     apply_fill(book, controller.trades[-1], 1, "bag")
     assert len(controller.trades) == 3
     controller.book = restore_unfinished(book, order_saver, state_saver)
