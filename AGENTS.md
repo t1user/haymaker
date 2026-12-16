@@ -289,6 +289,10 @@ and distinguish pre-existing failures from regressions.
   `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`, `book:current`, `roll:{series_key}`,
   `portfolio:{portfolio_key}`, `execution_safety:current`. Do not add snapshot/decision/lock collections
   without an explicit design change.
+- Use `params["roll_signals"]` for a shared signal BAG. Validate every
+  participating position, both registered endpoints and the signed net.
+  Keep single-owner fields empty. Preserve one actual order, its executions
+  and fees through reporting and audit, even after the roll is released.
 - Before sending a signal roll BAG, confirm its exact `SUBMITTING_ROLL`
   operation through the shared writer. Register the actual ID with the
   order in one mutation. An orphaned intent requires broker review.

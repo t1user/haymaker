@@ -47,7 +47,14 @@ from .positions import (
     ProtectionState,
 )
 from .targets import ContractTarget, TargetStore, ContractExecutionState
-from .rolls import RollState, RollStore, FutureRollStage, roll_endpoints, roll_movements
+from .rolls import (
+    RollState,
+    RollStore,
+    FutureRollStage,
+    roll_endpoints,
+    roll_movements,
+    shared_signals,
+)
 from .portfolio import PortfolioStateStore
 from .persistence import (
     DEFAULT_ORDER_COLLECTION_NAME,
@@ -313,8 +320,70 @@ class Book:
             contract_spec_key=key, contract_spec=registry.contract_spec_for(contract)
         )
 
+    def _verify_shared_roll(self, info: OrderInfo, *, registering: bool) -> None:
+        members = shared_signals(info)
+        old, new = roll_endpoints(info)
+        registry = self.contract_registry
+        if (
+            self.execution_mode is not ExecutionMode.SIGNAL
+            or not self.account
+            or info.trade.order.account not in ("", self.account)
+            or registry is None
+            or not isinstance(old, ibi.Future)
+            or not isinstance(new, ibi.Future)
+            or self._member_key(old) != self._member_key(new)
+            or registry.series_key(old) != info.params.get("roll_state_key")
+            or registry.series_key(new) != info.params.get("roll_state_key")
+        ):
+            raise ValueError("Shared roll account, mode or series mismatch")
+        roll = self.rolls.for_series(info.params["roll_state_key"])
+        if (
+            not registering
+            and info.terminal
+            and not info.execution_gap()
+            and (
+                roll is None
+                or roll.stage is FutureRollStage.COMPLETE
+                or roll.generation != info.params["roll_generation"]
+            )
+        ):
+            # A settled order can outlive its generation while awaiting fees.
+            return
+        if (
+            roll is None
+            or roll.mode is not ExecutionMode.SIGNAL
+            or roll.executor_name != info.execution_model_name
+            or any(
+                info.params.get(key) != value
+                for key, value in roll._bag_params().items()
+            )
+            or (registering and roll.stage is not FutureRollStage.SUBMITTING_ROLL)
+            or (not registering and roll.roll_order_id != info.orderId)
+        ):
+            raise ValueError("Shared roll differs from the reserved group")
+        if registering:
+            if self.safety.for_contract(old) or self.safety.for_contract(new):
+                raise ValueError("Shared roll endpoint reserved for manual close")
+            for member in members:
+                key = member["signal_key"]
+                held = self.positions.for_signal(key)
+                if (
+                    self.safety.for_signal(key)
+                    or not held
+                    or held.contract != old
+                    or held.position_id != member["position_id"]
+                    or held.filled_quantity != member["filled_quantity"]
+                    or held.execution_model_name != member["execution_model_name"]
+                ):
+                    raise ValueError("Shared roll position unavailable")
+
     def order_owner(self, info: OrderInfo) -> ContractExecutionState | None:
         """Resolve contract execution attribution before broker submission."""
+        if "roll_signals" in info.params:
+            self._verify_shared_roll(
+                info, registering=self.orders.by_id(info.orderId) is None
+            )
+            return None
         if info.signal_key and info.contract_spec_key is not None:
             raise ValueError("Conflicting order attribution")
         if info.role == "UNKNOWN":
@@ -335,6 +404,13 @@ class Book:
         if not isinstance(info.trade.contract, ibi.Bag):
             return self._owner(info.trade.contract)
         old, new = roll_endpoints(info)
+        if (
+            self.execution_mode is ExecutionMode.SIGNAL
+            and not info.signal_key
+            or self.execution_mode is ExecutionMode.CONTRACT
+            and info.signal_key
+        ):
+            raise ValueError("Roll ownership conflicts with execution mode")
         owner = self._owner(old)
         if self._owner(new).contract_spec_key != owner.contract_spec_key:
             raise ValueError("Roll endpoints require one contract owner")
@@ -357,6 +433,9 @@ class Book:
             if signal.target_quantity and signal.target_contract:
                 self._member_key(signal.target_contract)
         for info in self.orders.query():
+            if "roll_signals" in info.params:
+                self._verify_shared_roll(info, registering=False)
+                continue
             if info._incomplete_reason() is None:
                 continue
             if info.signal_key:
@@ -1216,22 +1295,26 @@ class Book:
         self, info: OrderInfo, additions: Sequence[FillRecord]
     ) -> None:
         """Reject historical fills when the position may already reflect them."""
-        state = (
-            self.positions._for_signal(info.signal_key)
-            if info.signal_key is not None
-            else None
-        )
-        if (
-            info.discrepancy
-            and state is not None
-            and state.fill_recovery_cutoff is not None
-            and state.fill_recovery_cutoff >= info.submitted_at
-        ):
-            raise ValueError(
-                f"Reconcile the correction before recovering order {info.orderId}"
-            )
         boundaries = [self._reset_at]
-        if state is not None:
+        signals = [(info.signal_key, info.position_id)] if info.signal_key else []
+        if "roll_signals" in info.params:
+            signals = [
+                (m["signal_key"], m["position_id"]) for m in shared_signals(info)
+            ]
+        for key, position_id in signals:
+            state = self.positions._for_signal(key)
+            if state is None:
+                if "roll_signals" in info.params:
+                    raise ValueError("Missing shared roll position")
+                continue
+            if (
+                info.discrepancy
+                and state.fill_recovery_cutoff is not None
+                and state.fill_recovery_cutoff >= info.submitted_at
+            ):
+                raise ValueError(
+                    f"Reconcile the correction before recovering order {info.orderId}"
+                )
             if (
                 state.filled_quantity
                 and not isinstance(info.trade.contract, ibi.Bag)
@@ -1239,9 +1322,9 @@ class Book:
             ):
                 raise ValueError("Execution conflicts with held signal Contract")
             boundaries.append(state.fill_recovery_cutoff)
-            if info.position_id != state.position_id:
+            if position_id != state.position_id:
                 boundaries.append(state.updated_at)
-        elif info.contract_spec_key:
+        if info.contract_spec_key:
             owner = self.positions._contracts.get(info.contract_spec_key)
             if owner is None:
                 raise ValueError("Missing contract execution owner")

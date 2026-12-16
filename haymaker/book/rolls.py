@@ -47,6 +47,51 @@ def roll_endpoints(info: OrderInfo) -> tuple[ibi.Contract, ibi.Contract]:
     return old, new
 
 
+def shared_signals(info: OrderInfo) -> list[dict[str, Any]]:
+    """Validate detached membership even after the roll has been released."""
+    members = info.params.get("roll_signals")
+    if (
+        not isinstance(members, list)
+        or len(members) < 2
+        or info.signal_key is not None
+        or info.position_id is not None
+        or info.contract_spec_key is not None
+        or "roll_participant" in info.params
+        or not isinstance(info.trade.contract, ibi.Bag)
+        or info.role != "ROLL"
+    ):
+        raise ValueError("Invalid shared roll ownership")
+    non_empty_string(info.params.get("roll_generation"), "roll_generation")
+    signals: set[str] = set()
+    positions: set[str] = set()
+    quantity = 0.0
+    for member in members:
+        if not isinstance(member, dict) or set(member) != {
+            "signal_key",
+            "position_id",
+            "execution_model_name",
+            "filled_quantity",
+        }:
+            raise ValueError("Invalid shared roll member")
+        key = non_empty_string(member["signal_key"], "signal_key")
+        position = non_empty_string(member["position_id"], "position_id")
+        non_empty_string(member["execution_model_name"], "execution_model_name")
+        amount = finite_number(member["filled_quantity"], "filled_quantity")
+        if not amount or key in signals or position in positions:
+            raise ValueError("Duplicate or flat shared roll member")
+        signals.add(key)
+        positions.add(position)
+        quantity += amount
+    if (
+        not quantity
+        or info.trade.order.action not in {"BUY", "SELL"}
+        or info.trade.order.totalQuantity <= 0
+        or info.signed_total_quantity != quantity
+    ):
+        raise ValueError("Shared roll size or side differs from its members")
+    return members
+
+
 def roll_movements(info: OrderInfo) -> tuple[float, float]:
     """Count explicit legs when present, otherwise use the aggregate BAG."""
     old, new = roll_endpoints(info)
@@ -379,6 +424,28 @@ class RollState:
             "roll_generation": self.generation,
             "roll_participant": self.participant_index,
         }
+
+    def _bag_params(self) -> dict[str, Any]:
+        """Keep physical attribution independent of individual exit orders."""
+        params = {
+            **self._order_params(),
+            "old_contract": self.old_contract,
+            "new_contract": self.new_contract,
+        }
+        members = [
+            dict(
+                signal_key=p.signal_key,
+                position_id=p.position_id,
+                execution_model_name=p.execution_model_name,
+                filled_quantity=p.filled_quantity,
+            )
+            for p in self.participants
+            if p.signal_key and p.filled_quantity
+        ]
+        if len(members) > 1:
+            del params["roll_participant"]
+            params["roll_signals"] = members
+        return params
 
     def _matches(self, info: OrderInfo, role: str) -> bool:
         participant = self.current_participant

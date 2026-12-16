@@ -830,8 +830,15 @@ blocks before submission. Completed logical offsets are preserved; if changed
 remaining quantities cannot represent that offset safely, the roll blocks for
 review instead of submitting an inconsistent BAG.
 
-Book records each spread order and replacement against one roll generation
-and participant. For an unfinished signal roll, physical exposure includes
+Book records the roll generation on each spread and replacement. A single
+signal keeps its signal key and position ID. A shared spread records each
+nonzero signal, position ID, owning model and signed quantity in
+``OrderInfo.params["roll_signals"]``. Its single-owner fields are empty.
+The blotter and offline execution audit retain the membership alongside
+the actual broker executions and fees. Each replacement exit belongs to
+its own participant.
+
+For an unfinished signal roll, physical exposure includes
 the group's starting quantity, subsequent position fills and signed movement
 on each expiry. Explicit legs replace the aggregate BAG movement. A missing
 leg prevents completion. A blocked roll still counts toward exposure.

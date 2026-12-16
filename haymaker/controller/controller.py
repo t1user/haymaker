@@ -711,6 +711,8 @@ class Controller(Atom):
         ):
             raise ValueError("Order account differs from the reconciled account")
         self.book.order_owner(metadata)
+        if "roll_signals" in metadata.params:
+            raise ValueError("Shared signal roll submission is disabled")
         self.book.check_writable()
         reference = uuid4().hex
         order.orderRef = reference

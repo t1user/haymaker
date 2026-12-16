@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
@@ -381,6 +381,11 @@ class OrderInfo:
             self.signal_key = non_empty_string(self.signal_key, "signal_key")
         if self.position_id is not None:
             self.position_id = non_empty_string(self.position_id, "position_id")
+        if "roll_signals" in self.params:
+            self.params = {
+                **self.params,
+                "roll_signals": deepcopy(self.params["roll_signals"]),
+            }
         self.params = readonly_mapping(self.params, "params")
         if self.report_ready_at is not None:
             aware_datetime(self.report_ready_at, "report_ready_at")

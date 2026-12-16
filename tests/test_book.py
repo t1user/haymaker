@@ -1242,3 +1242,178 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
     book.save_order(order_info(close, role="CLOSE"))
     book.apply_fill(close, fill(close, exec_id="closing"))
     assert book.protection.for_signal("alpha").price_adjustment is None
+
+
+@pytest.fixture
+def shared_bag(book, monkeypatch):
+    book.publish_identity(mode=ExecutionMode.SIGNAL, account="paper")
+    old, new = contract(1), contract(2)
+    monkeypatch.setattr(book.contract_registry, "series_key", lambda c: "es")
+    participants = []
+    for key, quantity in (("long", 3), ("short", -2)):
+        fields = dict(
+            signal_key=key,
+            position_id=key + "-id",
+            execution_model_name=key + "-model",
+            filled_quantity=quantity,
+        )
+        participants.append(RollParticipant(**fields))
+        book._update_signal_state(signal_execution_state(**fields, contract=old))
+    state = book.update_roll(
+        RollState(
+            series_key="es",
+            mode=ExecutionMode.SIGNAL,
+            executor_name="roller",
+            old_contract=old,
+            new_contract=new,
+            participants=participants,
+            stage=FutureRollStage.SUBMITTING_ROLL,
+        )
+    )
+    combo = trade(quantity=1)
+    combo.contract = FutureRollExecutor.make_combo(old, new)
+    params = dict(
+        roll_state_key="es",
+        roll_generation=state.generation,
+        old_contract=old,
+        new_contract=new,
+        roll_signals=[
+            dict(
+                signal_key=p.signal_key,
+                position_id=p.position_id,
+                execution_model_name=p.execution_model_name,
+                filled_quantity=p.filled_quantity,
+            )
+            for p in participants
+        ],
+    )
+    return state, order_info(
+        combo,
+        role="ROLL",
+        execution_model_name="roller",
+        signal_key=None,
+        position_id=None,
+        params=params,
+    )
+
+
+def test_group_order_ownership_and_report(book, shared_bag):
+    from haymaker.blotter import Blotter
+
+    state, info = shared_bag
+    assert book.order_owner(info) is None
+    assert state._bag_params() == info.params
+    info.fills = (FillRecord.from_fill(info.trade, fill(info.trade)),)
+    info.report_ready_at = datetime.now(timezone.utc)
+    restored = OrderInfo.decode(info.encode())
+    assert restored.params == info.params
+    assert (
+        restored.contract_spec_key
+        is restored.signal_key
+        is restored.position_id
+        is None
+    )
+    assert (restored.orderId, restored.permId) == (1, 101)
+    blotter = Blotter(save_immediately=False, saver=Mock())
+    blotter.log_trade(restored)
+    (row,) = blotter.blotter
+    assert row["params"]["roll_signals"] == info.params["roll_signals"]
+    assert row["amount"] == row["commission"] == 1
+    assert len(row["fills"]) == 1
+    assert book.positions.by_contract() == {state.old_contract: 1}
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "side",
+        "size",
+        "duplicate",
+        "position",
+        "generation",
+        "owner",
+        "endpoint",
+        "model",
+        "account",
+        "participant",
+        "manual",
+        "stage",
+        "mode",
+    ],
+)
+def test_shared_order_requires_exact_reservation(
+    book, shared_bag, conflict, monkeypatch
+):
+    state, info = shared_bag
+    params = dict(info.params)
+    members = params["roll_signals"]
+    if conflict == "side":
+        info.trade.order.action = "SELL"
+    if conflict == "size":
+        info.trade.order.totalQuantity = 5
+    if conflict == "duplicate":
+        members[1]["signal_key"] = "long"
+    if conflict == "position":
+        members[1]["position_id"] = "wrong"
+    if conflict == "generation":
+        params["roll_generation"] = "other"
+    if conflict == "owner":
+        info.signal_key = "long"
+    if conflict == "endpoint":
+        params["new_contract"] = contract(3)
+    if conflict == "model":
+        members[0]["execution_model_name"] = "other"
+    if conflict == "account":
+        info.trade.order.account = "other"
+    if conflict == "participant":
+        params["roll_participant"] = 0
+    if conflict == "manual":
+        monkeypatch.setattr(book.safety, "for_signal", lambda key: key == "short")
+    if conflict == "stage":
+        book.update_roll(replace(state, stage=FutureRollStage.PLANNED))
+    if conflict == "mode":
+        book.execution_mode = ExecutionMode.CONTRACT
+    with pytest.raises(ValueError):
+        book.order_owner(replace(info, params=params))
+    assert not book.orders.query()
+
+
+def test_shared_order_respects_each_correction(book, shared_bag):
+    state, info = shared_bag
+    book._update_signal_state(
+        replace_signal_state(
+            book.positions._for_signal("short"),
+            fill_recovery_cutoff=datetime.now(timezone.utc),
+        )
+    )
+    info.discrepancy = {"reason": "missing"}
+    with pytest.raises(ValueError, match="correction"):
+        book._verify_new_executions(
+            info, [FillRecord.from_fill(info.trade, fill(info.trade))]
+        )
+
+
+def test_shared_order_after_release_accepts_late_fee(
+    book, shared_bag, order_saver, state_saver
+):
+    state, info = shared_bag
+    item = fill(info.trade)._replace(commissionReport=ibi.CommissionReport())
+    info.trade.orderStatus.status = ibi.OrderStatus.Filled
+    info.fills = (FillRecord.from_fill(info.trade, item),)
+    book.save_order(info)
+    book.update_roll(replace(state, stage=FutureRollStage.COMPLETE))
+    book = Book(
+        contract_registry=book.contract_registry,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        restore=True,
+        save_async=False,
+    )
+    book.validate_ownership()
+    before = book.positions.by_contract()
+    book.update_commission(
+        info.trade, item, ibi.CommissionReport(execId="exec-1", commission=2)
+    )
+    assert book.positions.by_contract() == before
+    assert book.rolls.for_series("es").stage is FutureRollStage.COMPLETE
+    assert book.orders.by_id(1).fees_complete()

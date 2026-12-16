@@ -262,3 +262,25 @@ def test_runtime_has_no_audit_dependency():
         for p in package.rglob("*.py")
         if "dashboard" not in p.parts
     )
+
+
+def test_shared_roll_attribution_does_not_duplicate_audit(tmp_path):
+    row = archived()
+    members = [
+        dict(
+            signal_key=key,
+            position_id=key + "-id",
+            execution_model_name="model",
+            filled_quantity=size,
+        )
+        for key, size in (("long", 3), ("short", -2))
+    ]
+    row.update(
+        role="ROLL", signal_key=None, position_id=None, params={"roll_signals": members}
+    )
+    items, result = run(tmp_path, [row], {"OrderReference": ""})
+    order = items[0]["local"]["order"]
+    assert order["owner"] is None and order["roll_signals"] == members
+    assert command["PROJECTION"]["params.roll_signals"] == 1
+    assert result["counts"] == {"exact": 1}
+    assert result["report"]["fees"] == {"USD": Decimal("4.02")}
