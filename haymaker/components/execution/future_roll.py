@@ -971,6 +971,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         ):
             self._block(state, "Cannot verify held position for replacement stop")
             return
+        details = self.controller.contract_registry.get_details(state.new_contract)
+        if details is None or finite_number(details.minTick, "destination tick") <= 0:
+            self._block(state, "Destination minimum tick is unavailable")
+            return
         pending = self.book.update_roll(
             replace(
                 state,
@@ -983,6 +987,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             stop_info,
             state.reference_price,
             oca_group,
+            details.minTick,
         )
         params = {
             **dict(stop_info.params),
@@ -1148,6 +1153,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         ):
             self._block(state, "Cannot verify protection for replacement take-profit")
             return
+        details = self.controller.contract_registry.get_details(state.new_contract)
+        if details is None or finite_number(details.minTick, "destination tick") <= 0:
+            self._block(state, "Destination minimum tick is unavailable")
+            return
         pending = self.book.update_roll(
             replace(
                 state,
@@ -1159,6 +1168,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             take_profit,
             state.reference_price,
             stop_info.trade.order.ocaGroup if stop_info else str(uuid4()),
+            details.minTick,
         )
         if stop_info:
             order.ocaType = stop_info.trade.order.ocaType
@@ -1229,6 +1239,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         info: ProtectionTerms,
         roll_price: float,
         oca_group: str,
+        tick: float,
     ) -> ibi.Order:
         options = ibi.util.dataclassNonDefaults(info.order)
         for key in ("orderId", "permId", "softDollarTier", "clientId"):
@@ -1246,18 +1257,18 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 * info.params["sl_points"],
                 info.params["min_tick"],
             )
-        _translate_exit_prices(options, roll_price)
+        _translate_exit_prices(options, roll_price, tick)
         return ibi.Order(**options)
 
 
-def _translate_exit_prices(options: dict[str, Any], spread: float) -> None:
+def _translate_exit_prices(options: dict[str, Any], spread: float, tick: float) -> None:
     """Translate absolute prices once. TRAIL auxPrice is a distance."""
     fields = ["lmtPrice", "trailStopPrice", "triggerPrice", "adjustedStopPrice"]
     if options.get("orderType") in {"STP", "STP LMT"}:
         fields.append("auxPrice")
     for name in fields:
         if options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE:
-            options[name] += spread
+            options[name] = misc.round_tick(options[name] + spread, tick)
 
 
 __all__ = [

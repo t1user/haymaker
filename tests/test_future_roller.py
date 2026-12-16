@@ -90,10 +90,8 @@ class FakeRegistry:
         assert series_key == "ng-series"
         return self.active, self.next_contract
 
-    def get_details(self, contract: ibi.Contract) -> None:
-        """Disable market-hours filtering in focused tests."""
-
-        return None
+    def get_details(self, contract: ibi.Contract) -> SimpleNamespace:
+        return SimpleNamespace(is_open=lambda: True, minTick=0.25)
 
 
 class FakeTrader:
@@ -1318,7 +1316,7 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     terms = ProtectionTerms(
         original, {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25}
     )
-    new = SignalFutureRollExecutor._replacement_order(terms, spread, "new")
+    new = SignalFutureRollExecutor._replacement_order(terms, spread, "new", 0.25)
     assert new.action == side and new.totalQuantity == 2
     assert new.orderId == new.permId == 0
     assert new.orderType == ("TRAIL" if kind == "FIX PEGGED" else kind)

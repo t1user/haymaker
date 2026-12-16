@@ -16,6 +16,7 @@ from signal_execution_harness import (
     settle_events,
 )
 
+from haymaker.order_defaults import OrderDefaults
 from haymaker.base import Pipe
 from haymaker.book import Book, OrderInfo
 from haymaker.blotter import Blotter
@@ -40,7 +41,7 @@ from haymaker.controller.controller import SyncOutcome
 
 
 @pytest.fixture
-def entry_path(atom_runtime_factory):
+def entry_path(atom_runtime_factory, request):
     """Build the complete signal execution pipeline with real Controller accounting."""
     broker = PositionBroker()
     runtime = atom_runtime_factory(ib=broker)
@@ -51,9 +52,13 @@ def entry_path(atom_runtime_factory):
         minTick=0.25, is_open=Mock(return_value=True)
     )
     signal = PositionSignalModel("alpha", contract, SignalType.EVENT)
+    defaults, options = getattr(request, "param", ({}, {}))
+    runtime.order_defaults = OrderDefaults(stop=defaults, take_profit=defaults)
     model = BracketExecutionModel(
         "alpha",
         name="brackets",
+        stop_order=options,
+        take_profit_order=options,
         stop=FixedStop(2),
         take_profit=TakeProfitAsStopMultiple(2, 2),
     )
@@ -1111,3 +1116,63 @@ async def test_immediate_stop_rejection_skips_profit(entry_path, monkeypatch):
     assert len(broker.submitted) == 2
     assert runtime.controller._trading_disabled
     assert runtime.book.safety.review_reason
+
+
+@pytest.mark.parametrize(
+    "entry_path,expected",
+    [
+        (({}, {}), (True, "GTC")),
+        (({"outsideRth": False, "tif": "DAY"}, {}), (False, "DAY")),
+        (
+            (
+                {"outsideRth": True, "tif": "GTC"},
+                {
+                    "outsideRth": False,
+                    "tif": "DAY",
+                    "orderType": "MKT",
+                    "action": "BUY",
+                    "totalQuantity": 12,
+                    "ocaGroup": "wrong",
+                },
+            ),
+            (False, "DAY"),
+        ),
+        (
+            ({"outsideRth": False, "tif": "DAY"}, {"outsideRth": True, "tif": "GTC"}),
+            (True, "GTC"),
+        ),
+    ],
+    indirect=["entry_path"],
+)
+@pytest.mark.parametrize("saved", [True, False])
+async def test_bracket_options(entry_path, expected, saved, monkeypatch):
+    runtime, broker, model, _ = entry_path
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    model.stop = TrailingStop(2)
+    entry = broker.submitted[0]
+    fill = await broker.fill(entry, price=100, notify_filled=not saved)
+    await broker.commission(entry, fill)
+    if saved:
+        assert runtime.book.orders.by_id(1) is None
+        model.recover_protection()
+    initial = broker.openTrades()
+    for trade in initial:
+        broker.cancelOrder(trade.order)
+    assert model.restore_brackets()
+    for pair in (initial, broker.openTrades()):
+        stop, profit = [t.order for t in pair]
+        assert stop.ocaGroup == profit.ocaGroup != "wrong"
+        assert (stop.orderType, stop.auxPrice) == ("TRAIL", 10)
+        assert (profit.orderType, profit.lmtPrice) == ("LMT", 120)
+        for order in (stop, profit):
+            assert (order.action, order.totalQuantity) == ("SELL", 3)
+            assert (order.outsideRth, order.tif) == expected
+
+
+def test_take_profit_exports():
+    from haymaker import components
+    from haymaker.components import execution
+
+    for package in (components, execution):
+        assert "TakeProfitAsStopMultiple" in package.__all__
+        assert package.TakeProfitAsStopMultiple is TakeProfitAsStopMultiple

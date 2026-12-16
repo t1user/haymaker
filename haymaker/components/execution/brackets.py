@@ -34,7 +34,9 @@ class AbstractBracketLeg(ABC):
 
     BracketExecutionModel calls the leg with validated PositionTarget metadata,
     the completely filled entry Trade, and Contract details. Subclasses return
-    IB Order keyword arguments for a stop or take-profit order.
+    IB Order keyword arguments for a stop or take-profit order. The model
+    can override the leg's tif and outsideRth defaults and sets OCA membership.
+    All other generated fields take precedence over configured options.
 
     Args:
         stop_multiple: Multiple applied to the configured volatility field.
@@ -62,6 +64,12 @@ class AbstractBracketLeg(ABC):
         # trade params are params extracted from trade
         # params are passed by the caller
         return self._build(params, self._extract_trade(trade), memo, details)
+
+    def _requires_trade(self) -> bool:
+        return (
+            type(self).__call__ is not AbstractBracketLeg.__call__
+            or type(self)._extract_trade is not AbstractBracketLeg._extract_trade
+        )
 
     def _build(
         self,
@@ -131,8 +139,8 @@ class FixedStop(AbstractBracketLeg):
     """Create a fixed-price stop from entry price and volatility distance.
 
     ``stop_multiple * metadata[vol_field]`` determines the distance, rounded
-    to Contract minimum tick. The generated GTC stop closes the completely
-    filled entry quantity and is permitted outside regular trading hours.
+    to Contract minimum tick. The stop closes the filled quantity and defaults
+    to GTC with execution outside regular trading hours.
     """
 
     def _order(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -155,7 +163,7 @@ class TrailingStop(AbstractBracketLeg):
     """Create a fixed-distance trailing stop for the filled entry quantity.
 
     The trailing distance is ``stop_multiple * metadata[vol_field]`` rounded to
-    Contract minimum tick. The generated trailing order is GTC and active
+    Contract minimum tick. By default the trailing order is GTC and active
     outside regular trading hours.
     """
 
@@ -331,8 +339,8 @@ class TakeProfitAsStopMultiple(AbstractBracketLeg):
         tp_multiple: Multiple converting stop distance to take-profit distance.
         **kwargs: Optional ``vol_field`` accepted by AbstractBracketLeg.
 
-    The generated GTC limit closes the filled entry quantity and is permitted
-    outside regular trading hours.
+    The limit closes the filled quantity. It defaults to GTC with execution
+    outside regular trading hours. Use take_profit_order to override either.
     """
 
     def __init__(self, stop_multiple: float, tp_multiple: float, **kwargs) -> None:
@@ -352,38 +360,6 @@ class TakeProfitAsStopMultiple(AbstractBracketLeg):
             "totalQuantity": params["amount"],
             "lmtPrice": tp_price,
             "outsideRth": True,
-            "tif": "GTC",
-        }
-
-
-class FlexibleTakeProfitAsStopMultiple(AbstractBracketLeg):
-    """Create a GTC take-profit limit without forcing ``outsideRth``.
-
-    Args:
-        stop_multiple: Multiple converting ``vol_field`` to stop distance.
-        tp_multiple: Multiple converting stop distance to take-profit distance.
-        **kwargs: Optional ``vol_field`` accepted by AbstractBracketLeg.
-
-    Use this variant when order defaults or model options should decide
-    outside-regular-hours behavior.
-    """
-
-    def __init__(self, stop_multiple: float, tp_multiple: float, **kwargs) -> None:
-        super().__init__(stop_multiple, **kwargs)
-        self.tp_multiple = tp_multiple
-
-    def _order(self, params: dict[str, Any]) -> dict[str, Any]:
-        tp_price = round_tick(
-            params["price"]
-            - params["sl_points"] * params["direction"] * self.tp_multiple,
-            params["min_tick"],
-        )
-        log.info(f"TAKE PROFIT PRICE: {tp_price}")
-        return {
-            "orderType": "LMT",
-            "action": params["reverseAction"],
-            "totalQuantity": params["amount"],
-            "lmtPrice": tp_price,
             "tif": "GTC",
         }
 
@@ -643,10 +619,7 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError("Incomplete or inconsistent entry evidence for brackets")
         dynamic, has_take_profit = self._initial_oca_options(orders, state)
         for leg in (self.stop, None if has_take_profit else self.take_profit):
-            if leg and (
-                type(leg).__call__ is not AbstractBracketLeg.__call__
-                or type(leg)._extract_trade is not AbstractBracketLeg._extract_trade
-            ):
+            if leg and leg._requires_trade():
                 raise RuntimeError("Custom bracket leg requires a resident entry Trade")
         self._install_entry_brackets(None, state, dynamic, has_take_profit)
 
@@ -1104,27 +1077,8 @@ class BracketExecutionModel(ExecutionModel):
         options: Mapping[str, Any],
         dynamic: Mapping[str, Any],
     ) -> ibi.Trade:
-        """Rebuild the original leg before translating absolute prices."""
-        saved = self.book.protection.for_signal(self.signal_key)
-        if (
-            not saved
-            or not saved.entry_contract
-            or saved.entry_price is None
-            or saved.price_adjustment is None
-            or saved.entry_quantity * state.filled_quantity <= 0
-            or not state.contract
-        ):
-            raise RuntimeError("Unverified entry price or roll adjustment")
-        details = self.contract_registry.get_details(state.contract)
-        if details is None or finite_number(details.minTick, "minimum tick") <= 0:
-            raise RuntimeError("Held Contract minimum tick is unavailable")
-        params = dict(saved.protection_inputs)
-        params[leg.vol_field] = finite_number(params[leg.vol_field], leg.vol_field)
-        memo: dict[str, Any] = {}
-        if (
-            type(leg).__call__ is not AbstractBracketLeg.__call__
-            or type(leg)._extract_trade is not AbstractBracketLeg._extract_trade
-        ):
+        entry = None
+        if leg._requires_trade():
             entries = [
                 info
                 for info in self._position_orders(state)
@@ -1133,31 +1087,8 @@ class BracketExecutionModel(ExecutionModel):
             if len(entries) != 1:
                 raise RuntimeError("Custom bracket leg requires a resident entry Trade")
             entry = self._entry_for_brackets(entries[0], state)
-            terms = leg(params, entry, memo, self.contract_registry.details)
-        else:
-            original = self.contract_registry.get_details(saved.entry_contract)
-            if (
-                original is not None
-                and finite_number(original.minTick, "entry tick") <= 0
-            ):
-                raise RuntimeError("Invalid entry Contract tick")
-            basis = leg._entry_params(
-                saved.entry_contract if original else state.contract,
-                action(sign(saved.entry_quantity)),
-                abs(state.filled_quantity),
-                saved.entry_price,
-            )
-            terms = leg._build(params, basis, memo, self.contract_registry.details)
-        fields = {**options, **terms, **dynamic}
-        _translate_exit_prices(fields, saved.price_adjustment)
-        if fields["orderType"] == "TRAIL":
-            fields.pop("trailStopPrice", None)
-        order = ibi.Order(**fields)
-        if order.action != action(
-            -sign(state.filled_quantity)
-        ) or order.totalQuantity != abs(state.filled_quantity):
-            raise RuntimeError("Restored exit does not match the held position")
-        memo["restored_bracket"] = True
+        order, memo = self._build_leg(state, leg, options, dynamic, entry, restore=True)
+        assert state.contract
         trade = self.controller.trade(
             state.contract,
             order,
@@ -1173,6 +1104,66 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError(f"Restored {role} submission failed")
         return trade
 
+    def _build_leg(
+        self,
+        state: SignalPosition,
+        leg: AbstractBracketLeg,
+        options: Mapping[str, Any],
+        dynamic: Mapping[str, Any],
+        entry: ibi.Trade | None,
+        *,
+        restore: bool = False,
+    ) -> tuple[ibi.Order, dict[str, Any]]:
+        """Build from held inputs and the original entry before translating prices."""
+        saved = self.book.protection.for_signal(self.signal_key)
+        if not saved or saved.position_id != state.position_id or not state.contract:
+            raise RuntimeError("Position protection identity is unavailable")
+        if restore and (
+            saved.price_adjustment is None
+            or saved.entry_quantity * state.filled_quantity <= 0
+        ):
+            raise RuntimeError("Unverified entry price or roll adjustment")
+        params = dict(saved.protection_inputs)
+        params[leg.vol_field] = finite_number(params[leg.vol_field], leg.vol_field)
+        memo: dict[str, Any] = {}
+        if entry is not None:
+            terms = leg(params, entry, memo, self.contract_registry.details)
+        else:
+            if not saved.entry_contract or saved.entry_price is None:
+                raise RuntimeError("Unverified entry price or roll adjustment")
+            original = self.contract_registry.get_details(saved.entry_contract)
+            if (
+                original is not None
+                and finite_number(original.minTick, "entry tick") <= 0
+            ):
+                raise RuntimeError("Invalid entry Contract tick")
+            basis = leg._entry_params(
+                saved.entry_contract if original else state.contract,
+                action(sign(saved.entry_quantity)),
+                abs(state.filled_quantity),
+                finite_number(saved.entry_price, "entry_price"),
+            )
+            terms = leg._build(params, basis, memo, self.contract_registry.details)
+        fields = {**options, **terms, **dynamic}
+        for key in ("outsideRth", "tif"):
+            if key in options:
+                fields[key] = options[key]
+        if restore:
+            details = self.contract_registry.get_details(state.contract)
+            if details is None or finite_number(details.minTick, "minimum tick") <= 0:
+                raise RuntimeError("Held Contract minimum tick is unavailable")
+            assert saved.price_adjustment is not None
+            _translate_exit_prices(fields, saved.price_adjustment, details.minTick)
+            if fields["orderType"] == "TRAIL":
+                fields.pop("trailStopPrice", None)
+            memo["restored_bracket"] = True
+        order = ibi.Order(**fields)
+        if order.action != action(
+            -sign(state.filled_quantity)
+        ) or order.totalQuantity != abs(state.filled_quantity):
+            raise RuntimeError("Bracket exit does not match the held position")
+        return order, memo
+
     def _install_entry_brackets(
         self,
         trade: ibi.Trade | None,
@@ -1181,7 +1172,7 @@ class BracketExecutionModel(ExecutionModel):
         has_take_profit: bool,
     ) -> None:
         """Use the configured leg builders for both live and recovered entries."""
-        params = dict(self._protection_inputs(self._current_protection_inputs(state)))
+        self._protection_inputs(self._current_protection_inputs(state))
         for leg, role, base_options in (
             (self.stop, StandardOrderRole.STOP_LOSS, self.stop_options),
             (
@@ -1194,23 +1185,8 @@ class BracketExecutionModel(ExecutionModel):
                 role == StandardOrderRole.TAKE_PROFIT and has_take_profit
             ):
                 continue
-            memo: dict[str, Any] = {}
-            if trade is None:
-                saved = self.book.protection.for_signal(self.signal_key)
-                assert saved and saved.entry_contract and saved.entry_price is not None
-                entry = leg._entry_params(
-                    saved.entry_contract,
-                    action(sign(saved.entry_quantity)),
-                    abs(saved.entry_quantity),
-                    finite_number(saved.entry_price, "entry_price"),
-                )
-                leg_options = leg._build(
-                    params, entry, memo, self.contract_registry.details
-                )
-            else:
-                leg_options = leg(params, trade, memo, self.contract_registry.details)
+            order, memo = self._build_leg(state, leg, base_options, dynamic, trade)
             assert state.contract is not None
-            order = ibi.Order(**{**base_options, **leg_options, **dynamic})
             submitted = self.controller.trade(
                 state.contract,
                 order,
@@ -1238,7 +1214,6 @@ __all__ = [
     "AdjustableTrailingStop",
     "BracketExecutionModel",
     "FixedStop",
-    "FlexibleTakeProfitAsStopMultiple",
     "TakeProfitAsStopMultiple",
     "TrailingStop",
 ]

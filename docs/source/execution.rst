@@ -918,6 +918,25 @@ family. The legs convert a completely filled entry Trade and validated Signal
 metadata into IB stop or take-profit order fields. Their ``vol_field`` defaults
 to ``atr`` and must be present in PositionTarget metadata.
 
+Built-in exits default to GTC and allow trading outside regular hours.
+Global ``orders.stop`` and ``orders.take_profit`` override these defaults.
+Constructor options take precedence, including explicit ``False``. For example,
+to restrict the take-profit to regular hours even when the global setting
+allows extended hours, use the following model.
+
+.. code-block:: python
+
+   model = BracketExecutionModel(
+       "alpha", stop=FixedStop(2), take_profit=TakeProfitAsStopMultiple(2, 2),
+       take_profit_order={"outsideRth": False},
+   )
+
+Omitting the option inherits the global value or the leg's default of
+``True``. Legs control order type, side, quantity and calculated prices,
+distances and triggers. The model sets the OCA group. Restored and copied
+exits round translated absolute prices to the destination tick. Book retains
+the full spread.
+
 At acceptance, the model copies the decision into ``SignalTarget.metadata``.
 Book stores it as ``target_metadata``. Each OPEN and CLOSE records that decision
 in ``OrderInfo.params["metadata"]``. For example, a CLOSE can record a new
@@ -951,8 +970,6 @@ levels and metadata over 1 MiB in BSON before it replaces the accepted target.
 .. autoclass:: haymaker.components.AdjustableTrailingStop
 
 .. autoclass:: haymaker.components.TakeProfitAsStopMultiple
-
-.. autoclass:: haymaker.components.FlexibleTakeProfitAsStopMultiple
 
 Book and Controller ownership
 =============================

@@ -451,9 +451,12 @@ async def test_restore_rolled_brackets_on_cold_restart(
     await broker.commission(entry, item)
     controller.future_roller.roll()
     combo = broker.submitted[-1]
-    item = await broker.fill(combo, price=1.25)
+    item = await broker.fill(combo, price=1.32)
     await broker.commission(combo, item)
+    assert runtime.book.protection.for_signal("alpha").price_adjustment == 1.32
     original = broker.openTrades()
+    assert original[0].order.auxPrice == 91.5
+    assert original[1].order.lmtPrice == 121.5
     assert len(original) == 2
     for exit_trade in original:
         assert exit_trade.contract == active

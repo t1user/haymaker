@@ -146,6 +146,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   and creation time; metadata-based recovery routing is unsupported.
 - SerialTargetExecutionModel permits one active adjustment per concrete conId,
   supports same-side resizing and independently converges multiple expiries.
+- Build initial and restored brackets from held inputs. For `outsideRth`
+  and `tif`, constructor values override global defaults and leg fallbacks,
+  including explicit false. Preserve other generated fields and set the
+  shared OCA identity. Round translated absolute prices to the destination
+  tick and keep the unrounded adjustment in Book.
 - BracketExecutionModel owns one signal position: OPEN uses the incoming
   Contract; CLOSE uses Book's held/pending-entry Contract; REVERSE closes that
   position completely before opening the incoming Contract under a new
