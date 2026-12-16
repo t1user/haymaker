@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import ib_insync as ibi
@@ -189,6 +190,30 @@ class PositionBroker(ibi.IB):
                 trade.filledEvent.emit(trade)
         await settle_events()
         return fill
+
+    def leg_evidence(
+        self, spread: ibi.Fill, old_price: float
+    ) -> tuple[ibi.Fill, ibi.Fill]:
+        """Describe a booked spread using its two legs without moving the ledger."""
+        old, new = spread.contract.comboLegs
+        assert (old.action, new.action) == ("SELL", "BUY")
+        order = spread.execution
+
+        def detail(leg: ibi.ComboLeg, side: str, price: float) -> ibi.Fill:
+            execution = replace(
+                order, execId=f"{order.execId}-{leg.conId}", side=side, price=price
+            )
+            return ibi.Fill(
+                self.contracts[leg.conId],
+                execution,
+                ibi.CommissionReport(),
+                spread.time,
+            )
+
+        return (
+            detail(old, "SLD" if order.side == "BOT" else "BOT", old_price),
+            detail(new, order.side, old_price + order.price),
+        )
 
     async def deliver_execution(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Deliver a withheld execution without repeating status or broker movement."""

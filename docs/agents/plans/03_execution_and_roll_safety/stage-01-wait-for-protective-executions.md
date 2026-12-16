@@ -1,5 +1,12 @@
 # Stage 01. Wait for protective executions before trading again
 
+> **Stage 02 superseded the live scenario below.** The operator's broker
+> logs show executions arriving before their corresponding fill status.
+> [Stage 02](stage-02-follow-pending-signal-direction.md#broker-ordering-decision)
+> removed the speculative handling and tests. Follow the
+> [current broker rule](../../../../AGENTS.md#book-controller-and-recovery-safety).
+> Offline reconciliation still checks incomplete execution history.
+
 ## Plan scope
 
 The starting point is `components-model-refactor` at `9e035ce`. This plan covers
@@ -15,7 +22,7 @@ stages together if a decision changes.
 
 | Stage | Commit scope | Depends on |
 | --- | --- | --- |
-| 01 | Hold signal convergence through a protective execution gap | None |
+| 01 | Superseded in stage 02 after review of live execution ordering | None |
 | [02](stage-02-follow-pending-signal-direction.md) | Use the pending signal direction in processors and intent validation | 01 |
 | [03](stage-03-renew-unfilled-entries.md) | Give each fresh OPEN its own identity and inputs | 01, 02 |
 | [04](stage-04-handle-initial-stop-rejections.md) | Treat a rejected initial stop as an installation failure | 01 |

@@ -905,33 +905,38 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if trade.order.orderId in state.old_protection_order_ids:
             self._defer(self._continue_cancellation, state)
 
-    def _continue_cancellation(self, state: RollState) -> None:
-        current = self.book.rolls.for_series(state.series_key)
+    def _cancelling_participant(self, expected: RollState) -> RollState | None:
+        current = self.book.rolls.for_series(expected.series_key)
         if (
             current is None
             or current.stage is not FutureRollStage.CANCELLING_PROTECTION
-            or current.generation != state.generation
-            or current.participant_index != state.participant_index
+            or current.generation != expected.generation
+            or current.participant_index != expected.participant_index
             or not self._ready_to_transfer(current)
         ):
+            return None
+        return current
+
+    def _continue_cancellation(self, state: RollState) -> None:
+        current = self._cancelling_participant(state)
+        if current is None:
             return
         state = current
+        for order_id in state.old_protection_order_ids:
+            if order_id not in state.old_protection_order_ids:
+                continue
+            info = self.book.orders.by_id(order_id)
+            if info is None or not info.active or not state._matches_old_exit(info):
+                self._block(state, "Old protection cancellation is unconfirmed")
+                return
+            self._cancel_protection(info, state)
+            # A synchronous confirmation can clear one or both IDs, or even
+            # finish this participant. Continue only on the same saved cursor.
+            current = self._cancelling_participant(state)
+            if current is None:
+                return
+            state = current
         if state.old_protection_order_ids:
-            for order_id in state.old_protection_order_ids:
-                info = self.book.orders.by_id(order_id)
-                if info is None or not info.active or not state._matches_old_exit(info):
-                    self._block(state, "Old protection cancellation is unconfirmed")
-                    return
-                self._cancel_protection(info, state)
-                # A synchronous cancellation can already have advanced the roll.
-                current = self.book.rolls.for_series(state.series_key)
-                if current is not state:
-                    if (
-                        current
-                        and current.stage == FutureRollStage.CANCELLING_PROTECTION
-                    ):
-                        self._defer(self._continue_cancellation, current)
-                    return
             return
         try:
             self.book.transfer_signal_position(state)

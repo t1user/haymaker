@@ -10,7 +10,7 @@ import mongomock
 import pytest
 from helpers import wait_for_condition
 from runtime_helpers import replace_signal_state, signal_execution_state
-from test_book import fill, order_info, trade
+from test_book import fill, order_info, trade, shared_bag
 
 from haymaker.async_wrappers import QueueDrainTimeoutError, QueueProcessingError
 from haymaker.book import Book, OrderInfo, persistence
@@ -655,3 +655,48 @@ def test_writer_requires_boolean_termination_flag(order_saver, state_saver, fiel
     with pytest.raises(ValueError, match="Invalid Book termination flag"):
         writer.save(order_saver, {"orderId": 1, **fields})
     assert not order_saver.has_orders()
+
+
+@pytest.mark.parametrize("cut", ["prepare", "order", "roll"])
+@pytest.mark.parametrize("registration", [True, False])
+def test_shared_spread_replays_one_order_and_one_movement(
+    book, order_saver, state_saver, monkeypatch, shared_bag, cut, registration
+):
+    """Interrupt each replacement of the actual BAG and its group checkpoint."""
+    state, info = shared_bag
+    if not registration:
+        book.save_order(info)
+
+    def intercept(saver):
+        write = saver.replace_book
+
+        def persist(document, expected):
+            write(document, expected)
+            step = document.get(
+                "state_type", "order" if "orderId" in document else "prepare"
+            )
+            if step == cut:
+                raise RuntimeError("interrupted group write")
+
+        return persist
+
+    with monkeypatch.context() as patch:
+        for saver in (order_saver, state_saver):
+            patch.setattr(saver, "replace_book", intercept(saver))
+        with pytest.raises(RuntimeError, match="interrupted group write"):
+            if registration:
+                book.save_order(info)
+            else:
+                book.apply_fill(info.trade, fill(info.trade))
+    assert state_saver.read({"state_key": "pending_write_targets"})
+    for _ in range(2):
+        fresh = restore(order_saver, state_saver)
+        saved = fresh.rolls.for_series(state.series_key)
+        (spread,) = fresh.orders.query()
+        assert spread.orderId == saved.roll_order_id == info.orderId
+        assert spread.params["roll_signals"] == info.params["roll_signals"]
+        assert len(spread.fills) == int(not registration)
+        assert fresh.positions.by_contract() == {
+            (state.old_contract if registration else state.new_contract): 1
+        }
+        assert not state_saver.read({"state_key": "pending_write_targets"})

@@ -852,3 +852,583 @@ async def test_roll_waits_for_confirmed_intent(
                 await book.close()
         else:
             await book.close()
+
+
+def _group_models(runtime):
+    models = {
+        key: BracketExecutionModel(
+            key,
+            name=key + "-model",
+            stop=FixedStop(2),
+            take_profit=TakeProfitAsStopMultiple(2, 2),
+            auto_roll_futures=key != "stay",
+        )
+        for key in ("alpha", "beta", "stay", "other")
+    }
+    runtime.controller.set_future_roll_policies(runtime.future_roll_policies)
+    runtime.book.publish_identity(mode=runtime.controller.execution_mode)
+    return models
+
+
+async def _open_group(rolling, quantities=(5, -2)):
+    runtime, broker, controller, (old, active, _) = rolling
+    models = _group_models(runtime)
+    controller.verify_broker_account(())
+    controller.sync_resync_delay = 0
+    for key, quantity in zip(models, (*quantities, 4, -1)):
+        models[key].onData(
+            PositionTarget(
+                signal_key=key,
+                contract=active if key == "other" else old,
+                target_quantity=quantity,
+                intent=TargetIntent.OPEN,
+                metadata={"atr": 5},
+            )
+        )
+        entry = broker.submitted[-1]
+        item = await broker.fill(entry, price=100)
+        await broker.commission(entry, item)
+    assert await controller.sync() is SyncOutcome.OK
+    return models
+
+
+@pytest.fixture
+def restart_group(atom_runtime_factory, order_saver, state_saver, monkeypatch):
+    def restart(rolling):
+        runtime, broker, _, chain = rolling
+        session = broker.restarted()
+        monkeypatch.setattr(session, "isConnected", lambda: True)
+        book = Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            restore=True,
+            save_async=False,
+        )
+        fresh = atom_runtime_factory(
+            ib=session, book_=book, contract_registry=runtime.contract_registry
+        )
+        controller = Controller(trader=fresh.trader, sync_resync_delay=0)
+        fresh.bind_controller(controller)
+        _group_models(fresh)
+        book.validate_ownership()
+        return fresh, session, controller, chain
+
+    return restart
+
+
+def _check_endpoints(rolling, state_saver, old_quantity, new_quantity):
+    runtime, broker, _, (old, active, _) = rolling
+    expected = {c: q for c, q in ((old, old_quantity), (active, new_quantity)) if q}
+    assert {c: q for c, q in broker.quantities.items() if q} == expected
+    assert runtime.book.positions.by_contract() == expected
+    assert read_positions(state_saver) == {c.conId: q for c, q in expected.items()}
+
+
+def _spreads(broker):
+    return [t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]
+
+
+def _check_transfers(rolling, quantities, spread, ids):
+    runtime, broker, _, (old, active, _) = rolling
+    book = runtime.book
+    groups = set()
+    assert (
+        book.rolls.for_series(runtime.contract_registry.series_key(old)).stage
+        is FutureRollStage.COMPLETE
+    )
+    for key, quantity in zip(("alpha", "beta"), quantities):
+        held = book.positions.for_signal(key)
+        assert (held.contract, held.filled_quantity, held.position_id) == (
+            active,
+            quantity,
+            ids[key],
+        )
+        basis = book.protection.for_signal(key)
+        assert basis.entry_price == 100 and basis.entry_contract == old
+        assert basis.price_adjustment == pytest.approx(spread)
+        (stop,) = book.orders.active(signal_key=key, role="STOP_LOSS")
+        (profit,) = book.orders.active(signal_key=key, role="TAKE_PROFIT")
+        assert stop.signed_total_quantity == profit.signed_total_quantity == -quantity
+        assert stop.trade.order.ocaGroup == profit.trade.order.ocaGroup
+        groups.add(stop.trade.order.ocaGroup)
+        assert (
+            stop.trade.order.auxPrice
+            == (90 if quantity > 0 else 110) + round(spread * 4) / 4
+        )
+    assert len(groups) == 2
+    assert book.positions.for_signal("stay").contract == old
+    assert book.positions.for_signal("other").contract == active
+    references = [t.order.orderRef for t in broker.submitted]
+    assert all(references) and len(set(references)) == len(references)
+
+
+@pytest.mark.parametrize(
+    "quantities,prices,spread",
+    [
+        ((5, -2), (1, 1.75), 1.5),
+        ((-5, 2), (-1, -1.75), -1.5),
+        ((5, -2), (1, 1.25), 7 / 6),
+    ],
+)
+async def test_group_price_and_endpoints_across_restart(
+    rolling, state_saver, restart_group, quantities, prices, spread
+):
+    await _open_group(rolling, quantities)
+    runtime, broker, controller, _ = rolling
+    ids = {
+        key: runtime.book.positions.for_signal(key).position_id
+        for key in ("alpha", "beta")
+    }
+    sign = 1 if quantities[0] > 0 else -1
+    _check_endpoints(rolling, state_saver, 4 + 3 * sign, -1)
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    assert (combo.order.action, combo.order.totalQuantity) == (
+        "BUY" if sign > 0 else "SELL",
+        3,
+    )
+    await broker.fill(combo, 1, price=prices[0])
+    _check_endpoints(rolling, state_saver, 4 + 2 * sign, -1 + sign)
+    rolling = restart_group(rolling)
+    runtime, broker, controller, _ = rolling
+    assert await controller.sync() is SyncOutcome.OK
+    (combo,) = _spreads(broker)
+    await broker.fill(combo, 2, price=prices[1])
+    await settle_events()
+    _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
+    _check_transfers(rolling, quantities, spread, ids)
+    for item in combo.fills:
+        await broker.commission(combo, item)
+    await controller._extra_sync
+    assert not controller._trading_disabled
+    rolling = restart_group(rolling)
+    for _ in range(2):
+        assert await rolling[2].sync() is SyncOutcome.OK
+    _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
+    _check_transfers(rolling, quantities, spread, ids)
+    assert len(_spreads(rolling[1])) == 1
+
+
+async def test_offsetting_group_observes_one_price(rolling, state_saver, monkeypatch):
+    from unittest.mock import Mock
+
+    await _open_group(rolling, (3, -3))
+    runtime, broker, controller, _ = rolling
+    ids = {
+        key: runtime.book.positions.for_signal(key).position_id
+        for key in ("alpha", "beta")
+    }
+    quote = Mock()
+    quote.return_value.marketPrice.return_value = 1.5
+    monkeypatch.setattr(broker, "reqMktData", quote)
+    cancel = Mock()
+    monkeypatch.setattr(broker, "cancelMktData", cancel)
+    controller.future_roller.roll()
+    controller.future_roller.recover()
+    await settle_events()
+    await controller._extra_sync
+    _check_transfers(rolling, (3, -3), 1.5, ids)
+    _check_endpoints(rolling, state_saver, 4, -1)
+    assert not _spreads(broker) and not runtime.book.orders.query(role="ROLL")
+    quote.assert_called_once()
+    cancel.assert_called_once_with(quote.call_args.args[0])
+
+
+@pytest.mark.parametrize("pause", ["balanced", "cancel", "stop", "next"])
+async def test_group_transfer_restarts_at_saved_cursor(
+    rolling, restart_group, state_saver, monkeypatch, pause
+):
+    await _open_group(rolling)
+    runtime, broker, controller, (old, active, _) = rolling
+    ids = {
+        key: runtime.book.positions.for_signal(key).position_id
+        for key in ("alpha", "beta")
+    }
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    executor = controller.future_roller.executor
+    if pause == "cancel":
+        monkeypatch.setattr(controller, "cancel", lambda trade: None)
+    elif pause == "stop":
+        monkeypatch.setattr(executor, "_continue_stop_installation", lambda state: None)
+    elif pause == "next":
+        advance = executor.advance
+        monkeypatch.setattr(
+            executor,
+            "advance",
+            lambda state: advance(state) if state.participant_index == 0 else None,
+        )
+    await broker.fill(combo, price=1.5, notify_filled=pause != "balanced")
+    await broker.commission(combo, combo.fills[0])
+    _check_endpoints(rolling, state_saver, 4, 2)
+    assert runtime.book.orders.by_id(combo.order.orderId) is None
+    state = runtime.book.rolls.for_signal("alpha")
+    assert state.participant_index == int(pause == "next")
+    assert state.reference_price == 1.5
+    assert runtime.book.positions.for_signal("alpha").contract == (
+        active if pause in ("stop", "next") else old
+    )
+    rolling = restart_group(rolling)
+    fresh, session, restarted, _ = rolling
+    assert await restarted.sync() is SyncOutcome.OK
+    await settle_events()
+    if restarted._extra_sync:
+        await restarted._extra_sync
+    assert await restarted.sync() is SyncOutcome.OK
+    _check_endpoints(rolling, state_saver, 4, 2)
+    _check_transfers(rolling, (5, -2), 1.5, ids)
+    assert len(session.submitted) == 17
+    assert len(_spreads(session)) == 1
+
+
+@pytest.mark.parametrize("aggregate", [True, False])
+@pytest.mark.parametrize("direction", [1, -1])
+async def test_group_recover_missing_leg(
+    rolling, aggregate, direction, monkeypatch, restart_group, state_saver
+):
+    from unittest.mock import Mock
+    from haymaker.blotter import Blotter
+
+    quantities = (5 * direction, -2 * direction)
+    await _open_group(rolling, quantities)
+    runtime, broker, controller, (old, active, _) = rolling
+    ids = {
+        key: runtime.book.positions.for_signal(key).position_id
+        for key in ("alpha", "beta")
+    }
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    spread = await broker.fill(
+        combo, price=1.5 * direction, notify_filled=False, notify_events=aggregate
+    )
+    first, second = broker.leg_evidence(spread, 100)
+    if not aggregate:
+        combo.fills.clear()
+    await broker.deliver_execution(combo, first)
+    broker.execDetailsEvent.emit(combo, first)
+    assert runtime.book.positions.by_contract() == {old: 4, active: -1}
+    assert (broker.quantities[old], broker.quantities[active]) == (4, 3 * direction - 1)
+    assert read_positions(state_saver) == {old.conId: 4, active.conId: -1}
+    assert runtime.book.orders.by_id(combo.order.orderId).execution_gap()
+    assert len(broker.submitted) == 13
+    rolling = restart_group(rolling)
+    fresh, session, restarted, _ = rolling
+    (combo,) = _spreads(session)
+    restarted.position_mismatch_policy = "correct"
+    fresh.book.blotter = Blotter(save_immediately=False, saver=Mock())
+
+    async def refresh():
+        assert fresh.book.positions.by_contract() == {old: 4, active: -1}
+        assert len(session.submitted) == 13
+        session.history_requests += 1
+        combo.fills.append(second)
+        return session.fills()
+
+    monkeypatch.setattr(session, "reqExecutionsAsync", refresh)
+    assert await restarted.sync() is SyncOutcome.OK
+    assert session.history_requests == 1
+    await settle_events()
+    if restarted._extra_sync:
+        await restarted._extra_sync
+    _check_endpoints(rolling, state_saver, 4, 3 * direction - 1)
+    _check_transfers(rolling, quantities, 1.5 * direction, ids)
+    assert len(_spreads(session)) == 1
+    await session.commission(combo, first)
+    await session.commission(combo, second)
+    await session.commission(combo, second)
+    (row,) = fresh.book.blotter.blotter
+    assert (row["amount"], row["price"], row["commission"]) == (3, 1.5 * direction, 2.5)
+    assert len(row["params"]["roll_signals"]) == 2
+
+
+async def test_group_cancelled_partial_requires_review(
+    rolling, restart_group, state_saver
+):
+    await _open_group(rolling)
+    runtime, broker, controller, _ = rolling
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    await broker.fill(combo, 1, price=1)
+    broker.cancelOrder(combo.order)
+    assert runtime.book.rolls.for_signal("alpha").stage is FutureRollStage.BLOCKED
+    rolling = restart_group(rolling)
+    assert await rolling[2].sync() is SyncOutcome.FAILED
+    _check_endpoints(rolling, state_saver, 6, 0)
+    assert len(_spreads(rolling[1])) == 1 and len(rolling[1].submitted) == 13
+
+
+@pytest.mark.parametrize("expiry", ["old", "new", "partial"])
+async def test_group_exit_race(
+    rolling, monkeypatch, restart_group, state_saver, expiry
+):
+    await _open_group(rolling)
+    runtime, broker, controller, (old, active, _) = rolling
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    if expiry == "old":
+        monkeypatch.setattr(controller, "cancel", lambda trade: None)
+    else:
+        place = broker.placeOrder
+
+        def pause(contract, order):
+            t = place(contract, order)
+            if t.order.orderId == 14:
+                t.orderStatus.status = ibi.OrderStatus.PendingSubmit
+            return t
+
+        monkeypatch.setattr(broker, "placeOrder", pause)
+    await broker.fill(combo, price=1.5)
+    (info,) = runtime.book.orders.active(signal_key="alpha", role="STOP_LOSS")
+    stop = info.trade
+    assert stop.contract == (old if expiry == "old" else active)
+    if expiry != "old":
+        stop.orderStatus.status = ibi.OrderStatus.Submitted
+        broker.orderStatusEvent.emit(stop)
+        stop.statusEvent.emit(stop)
+    await broker.fill(stop, 1 if expiry == "partial" else 5)
+    if controller._extra_sync:
+        await controller._extra_sync
+    expected = {"old": (-1, 2), "new": (4, -3), "partial": (4, 1)}[expiry]
+    _check_endpoints(rolling, state_saver, *expected)
+    rolling = restart_group(rolling)
+    fresh, session, restarted, _ = rolling
+    assert await restarted.sync() is (
+        SyncOutcome.OK if expiry == "new" else SyncOutcome.FAILED
+    )
+    _check_endpoints(rolling, state_saver, *expected)
+    assert len(_spreads(session)) == 1
+    if expiry == "partial":
+        assert fresh.book.targets.for_signal("alpha").target_quantity == 5
+        assert fresh.book.positions.for_signal("alpha").filled_quantity == 4
+        assert len(session.submitted) == 14
+    else:
+        assert fresh.book.positions.blocked_direction("alpha") == 1
+        assert not fresh.book.orders.active(signal_key="alpha")
+        (beta,) = fresh.book.orders.active(signal_key="beta", role="STOP_LOSS")
+        assert beta.signed_total_quantity == 2
+        assert beta.trade.contract == (old if expiry == "old" else active)
+
+
+@pytest.mark.parametrize("policy", ["ignore", "warn", "remove", "restore"])
+async def test_group_rejected_stop_does_not_change_other_exits(
+    rolling, policy, monkeypatch
+):
+    await _open_group(rolling)
+    runtime, broker, controller, (old, active, _) = rolling
+    controller.missing_brackets = policy
+    controller.future_roller.roll()
+    place = broker.placeOrder
+
+    def reject_first(contract, order):
+        t = place(contract, order)
+        if t.order.orderId == 14:
+            t.orderStatus.status = ibi.OrderStatus.Cancelled
+            t.log.append(
+                ibi.TradeLogEntry(
+                    time=datetime.now(timezone.utc),
+                    status="Cancelled",
+                    errorCode=201,
+                    message="rejected",
+                )
+            )
+        return t
+
+    monkeypatch.setattr(broker, "placeOrder", reject_first)
+    await broker.fill(_spreads(broker)[0], price=1.5)
+    await controller._extra_sync
+    (beta,) = runtime.book.orders.active(signal_key="beta", role="STOP_LOSS")
+    assert beta.signed_total_quantity == 2 and beta.trade.contract == active
+    alpha = runtime.book.orders.active(signal_key="alpha", role="STOP_LOSS")
+    if policy == "restore":
+        assert len(alpha) == 1 and alpha[0].signed_total_quantity == -5
+        assert alpha[0].trade.order.auxPrice == 91.5
+    else:
+        assert not alpha
+    assert controller._trading_disabled == (policy == "remove")
+    if policy == "remove":
+        assert broker.submitted[-1].order.orderType == "MKT"
+        assert broker.submitted[-1].order.totalQuantity == 5
+    assert len(_spreads(broker)) == 1
+
+
+async def test_group_supersession_waits_for_both_exit_transfers(rolling, monkeypatch):
+    models = await _open_group(rolling)
+    runtime, broker, controller, (old, active, next_) = rolling
+    checks = []
+
+    async def check(owner):
+        checks.append(
+            tuple(
+                owner.book.positions.for_signal(k).contract for k in ("alpha", "beta")
+            )
+        )
+        return True
+
+    monkeypatch.setattr("haymaker.controller.sync_coordinator.sync_brackets", check)
+    controller.future_roller.roll()
+    (combo,) = _spreads(broker)
+    await broker.fill(combo, 1, price=1)
+    for key, quantity, intent, destination in (
+        ("alpha", -5, TargetIntent.REVERSE, next_),
+        ("beta", -2, TargetIntent.OPEN, old),
+    ):
+        models[key].onData(
+            PositionTarget(
+                signal_key=key,
+                contract=destination,
+                target_quantity=quantity,
+                intent=intent,
+                metadata={"atr": 9},
+            )
+        )
+        assert runtime.book.protection.for_signal(key).protection_inputs == {"atr": 5}
+    assert len(broker.submitted) == 13 and not checks
+    await broker.fill(combo, 2, price=1.75)
+    await controller._extra_sync
+    assert checks == [(active, active)]
+    close = broker.submitted[-1]
+    assert close.contract == active and close.order.orderType == "MKT"
+    assert close.order.totalQuantity == 5
+    assert len(broker.submitted) == 18
+    assert runtime.book.targets.for_signal("alpha").contract == next_
+    assert runtime.book.targets.for_signal("beta").contract == active
+    for key in ("alpha", "beta"):
+        assert runtime.book.targets.for_signal(key).protection_inputs == {"atr": 9}
+        assert runtime.book.protection.for_signal(key).protection_inputs == {"atr": 5}
+    await broker.fill(close)
+    assert broker.submitted[-1].contract == next_
+
+
+async def test_group_late_callback_and_fees_belong_to_previous_generation(
+    rolling, state_saver
+):
+    from unittest.mock import Mock
+    from haymaker.blotter import Blotter
+    from haymaker.components import FutureRollPolicy, RollDecision
+
+    await _open_group(rolling)
+    runtime, broker, controller, (old, active, next_) = rolling
+    runtime.book.blotter = Blotter(save_immediately=False, saver=Mock())
+    roller = controller.future_roller
+    roller.roll()
+    (first,) = _spreads(broker)
+    item = await broker.fill(first, price=1.5)
+    await controller._extra_sync
+
+    class NextExpiry(FutureRollPolicy):
+        def plan(self, holding, selector, *, now):
+            return RollDecision(destination=next_, occurrence="second")
+
+    for key in ("alpha", "beta"):
+        roller.register_policy(NextExpiry(), signal_key=key)
+    roller.roll()
+    _, second = _spreads(broker)
+    state = runtime.book.rolls.for_signal("alpha")
+    assert state.roll_order_id == second.order.orderId
+    assert state.reference_price is None
+    broker.execDetailsEvent.emit(first, item)
+    roller.executor.onRollFilledEvent(first, state.series_key)
+    await broker.commission(first, item)
+    await broker.commission(first, item)
+    assert runtime.book.rolls.for_signal("alpha") == state
+    _check_endpoints(rolling, state_saver, 4, 2)
+    item = await broker.fill(second, price=-0.5)
+    await broker.commission(second, item)
+    await controller._extra_sync
+    assert runtime.book.positions.by_contract() == {old: 4, active: -1, next_: 3}
+    assert len(_spreads(broker)) == 2
+    for key in ("alpha", "beta"):
+        assert runtime.book.protection.for_signal(key).price_adjustment == 1
+    assert (
+        len(runtime.book.rolls.for_series(state.series_key).completed_occurrences) == 2
+    )
+    assert [
+        (row["order_id"], row["amount"], row["commission"])
+        for row in runtime.book.blotter.blotter
+    ] == [(first.order.orderId, 3, 1.25), (second.order.orderId, 3, 1.25)]
+
+
+async def test_same_source_distinct_destinations_roll_separately(rolling):
+    from haymaker.components import FutureRollPolicy, RollDecision
+
+    await _open_group(rolling)
+    runtime, broker, controller, (old, active, next_) = rolling
+
+    class Later(FutureRollPolicy):
+        def plan(self, holding, selector, *, now):
+            return RollDecision(destination=next_, occurrence="later")
+
+    roller = controller.future_roller
+    roller.register_policy(Later(), signal_key="beta")
+    roller.roll()
+    (first,) = _spreads(broker)
+    await broker.fill(first, price=1)
+    await controller._extra_sync
+    _, second = _spreads(broker)
+    await broker.fill(second, price=2)
+    await controller._extra_sync
+    assert {
+        (t.order.action, t.order.totalQuantity, t.contract.comboLegs[1].conId)
+        for t in (first, second)
+    } == {("BUY", 5, active.conId), ("SELL", 2, next_.conId)}
+    assert runtime.book.positions.by_contract() == {old: 4, active: 4, next_: -2}
+    assert runtime.book.positions.for_signal("stay").contract == old
+
+
+async def test_group_unregistered_checkpoint_stops_restart(
+    rolling, monkeypatch, restart_group
+):
+    await _open_group(rolling)
+    runtime, broker, controller, _ = rolling
+    monkeypatch.setattr(
+        controller.future_roller.executor, "_submit_roll", lambda state: None
+    )
+    controller.future_roller.roll()
+    assert not _spreads(broker)
+    assert (
+        runtime.book.rolls.for_signal("alpha").stage is FutureRollStage.SUBMITTING_ROLL
+    )
+    fresh, session, restarted, _ = restart_group(rolling)
+    assert await restarted.sync() is SyncOutcome.FAILED
+    assert fresh.book.rolls.for_signal("alpha").stage is FutureRollStage.BLOCKED
+    assert not _spreads(session)
+
+
+async def test_group_waits_for_both_closes_then_skips_flat_signals(rolling):
+    runtime, broker, controller, (old, _, _) = rolling
+    models = _group_models(runtime)
+    controller.verify_broker_account(())
+    for key, quantity in (("alpha", 2), ("beta", -2)):
+        models[key].onData(
+            PositionTarget(
+                signal_key=key,
+                contract=old,
+                target_quantity=quantity,
+                intent=TargetIntent.OPEN,
+                metadata={"atr": 5},
+            )
+        )
+        await broker.fill(broker.submitted[-1])
+    closes = []
+    for key in ("alpha", "beta"):
+        models[key].onData(
+            PositionTarget(
+                signal_key=key,
+                contract=old,
+                target_quantity=0,
+                intent=TargetIntent.CLOSE,
+            )
+        )
+        closes.append(broker.submitted[-1])
+    controller.future_roller.roll()
+    await broker.fill(closes[0])
+    assert (
+        runtime.book.rolls.for_signal("alpha").stage
+        is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+    )
+    assert not _spreads(broker)
+    await broker.fill(closes[1])
+    await controller._extra_sync
+    assert not runtime.book.rolls.all(active_only=True)
+    assert not runtime.book.positions.by_contract()
+    assert not _spreads(broker)

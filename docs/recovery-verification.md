@@ -58,7 +58,15 @@ matching execution. This index belongs on the offline copy.
   races, fees and historical differences that leave a matching broker net.
 - `test_bounded_recovery.py` checks cancellation, reconnect and a fresh
   restore between full Flex resolution and final marker confirmation.
-- The signal, contract and roll end-to-end tests, bracket recovery and
+- `test_roll_end_to_end.py` compares the independent broker ledger with
+  current and restored Book quantities on both expiries. It covers shared
+  orders, zero-net quotes, partial fills, missing legs, late fees, old and
+  destination exit races, rejected replacements and restart between transfers.
+- `test_future_roller.py` checks the saved cursor and exposure while late
+  explicit legs replace the BAG fallback. `test_book_recovery_boundaries.py`
+  interrupts registration and execution writes and verifies marker replay.
+  A saved submission intent without a verified order requires review.
+- The signal and contract end-to-end tests, bracket recovery and
   conversion tests check holdings and protection across restarts.
 
 These checks use synthetic data. Follow the [cutover and rollback

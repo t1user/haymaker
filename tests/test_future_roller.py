@@ -3,6 +3,7 @@
 from __future__ import annotations
 from runtime_helpers import replace_signal_state
 from runtime_helpers import signal_execution_state
+from test_book import shared_bag
 
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
@@ -1381,3 +1382,67 @@ def test_restart_submission_boundary(
         assert resumed.recover()
         assert not state_saver.read({"state_key": "pending_write_targets"})
     assert not restarted.trades
+
+
+def test_late_explicit_leg_pauses_second_transfer(
+    book, shared_bag, order_saver, state_saver, monkeypatch
+):
+    state, info = shared_bag
+    old, active = state.old_contract, state.new_contract
+    controller = make_controller(
+        book, old, active, future(3, "NG3"), mode=ExecutionMode.SIGNAL
+    )
+    roller = FutureRoller(controller)
+    executor = roller.register_executor(
+        SignalFutureRollExecutor(name=state.executor_name)
+    )
+    book.save_order(info)
+    combo = info.trade
+    aggregate = execution_fill(combo, 1, "combo")._replace(
+        commissionReport=ibi.CommissionReport()
+    )
+    book.apply_fill(combo, aggregate)
+    with monkeypatch.context() as patch:
+        advance = executor.advance
+        patch.setattr(
+            executor,
+            "advance",
+            lambda current: advance(current) if not current.participant_index else None,
+        )
+        roller.recover()
+    progress = book.rolls.for_series(state.series_key)
+    assert progress.participant_index == 1 and progress.reference_price == 1.25
+    assert book.positions.for_signal("long").contract == active
+    first = execution_fill(combo, 1, "old")._replace(contract=old)
+    first.execution.side = "SLD"
+    first.execution.price = 100
+    book.apply_fill(combo, first)
+    assert book.positions.by_contract() == {}
+    roller.recover()
+    assert controller.sync_requested
+    assert book.positions.for_signal("short").contract == old
+    fresh = restore_unfinished(book, order_saver, state_saver)
+    controller.book = fresh
+    restarted = FutureRoller(controller)
+    restarted.register_executor(SignalFutureRollExecutor(name=state.executor_name))
+    second = execution_fill(combo, 1, "new")._replace(contract=active)
+    second.execution.price = 101.25
+    fresh.apply_fill(combo, second)
+    assert not fresh.apply_fill(combo, second)
+    assert restarted.recover()
+    assert not restarted.recover()
+    assert fresh.positions.by_contract() == {active: 1}
+    assert fresh.positions.for_signal("short").contract == active
+    assert not controller.trades
+
+
+def test_destination_cache_mismatch_defers_roll(book):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller.trader.positions[active.conId] = 1
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.roll()
+    assert controller.sync_requested and not controller.broker_ready
+    assert not book.rolls.all() and not controller.trades
