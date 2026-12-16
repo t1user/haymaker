@@ -803,8 +803,20 @@ comparison on both expiries and stay in place.
 A nonempty group with zero net uses one observed spread price. If all signals
 closed while waiting, the group finishes without a quote or order. A traded
 group uses the same quantity-weighted execution price for every holding.
-Partial fills delay all transfers. The executor saves the working exits
-and waits for confirmed cancellation before moving the logical holding.
+Partial fills delay all transfers. Before requesting cancellations, the
+executor confirms a checkpoint with the entire group's working exits.
+It waits for every cancellation and compares both expiries with fresh broker
+positions. Only then can it confirm the separate BAG submission checkpoint.
+Only the live continuation that requested this checkpoint can send the BAG.
+An interruption before registration requires broker review.
+
+Holdings lack their cancelled brackets until replacement. An old exit fill
+stops the roll. Check both expiries, outstanding orders, executions and saved
+terms before intervening. A confirmed zero-fill BAG rejection triggers
+automatic restoration on the original expiry after a fresh position check.
+The roll remains blocked for review even after confirmed restoration.
+A cancellation alone, missing evidence or a partial execution cannot
+authorize restoration.
 It copies the stop first if present. A lone take-profit gets its own fresh
 OCA group. An established holding without exits rolls without submitting
 either leg. Controller then applies the configured missing-bracket policy.
@@ -854,8 +866,7 @@ Finish any signal rolls before upgrading. An unfinished record without
 per-signal bracket evidence requires offline review. Completed schedule
 markers remain valid. A pending cancellation still counts as outstanding.
 
-Before cancelling old exits, the executor saves their order terms and the
-spread price. Recovery waits for cancellation confirmation and checks any
+For a zero-net group, obtain the spread quote before cancellation. Recovery waits for cancellation confirmation and checks any
 registered replacement before submitting another order. An absent exit alone
 cannot confirm cancellation. Completion releases these temporary inputs and
 retains the schedule markers. Book saves contract target transfers with

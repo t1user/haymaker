@@ -1239,9 +1239,10 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
             ),
             old_movement=-int(physical),
             new_movement=int(physical),
-            stage=FutureRollStage.CANCELLING_PROTECTION,
+            stage=FutureRollStage.ROLL_FILLED,
             reference_price=spread,
         )
+        roll = with_empty_brackets(roll)
         book.update_roll(roll)
         book.transfer_signal_position(roll)
         book = Book(
@@ -1266,6 +1267,18 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
     book.save_order(order_info(close, role="CLOSE"))
     book.apply_fill(close, fill(close, exec_id="closing"))
     assert book.protection.for_signal("alpha").price_adjustment is None
+
+
+def with_empty_brackets(state):
+    from haymaker.book.rolls import RollBrackets
+
+    return replace(
+        state,
+        brackets={
+            p.signal_key: RollBrackets(p, state.generation, {}, ())
+            for p in state.participants
+        },
+    )
 
 
 @pytest.fixture
@@ -1294,6 +1307,7 @@ def shared_bag(book, monkeypatch):
             stage=FutureRollStage.SUBMITTING_ROLL,
         )
     )
+    state = book.update_roll(with_empty_brackets(state))
     combo = trade(quantity=1)
     combo.contract = FutureRollExecutor.make_combo(old, new)
     params = dict(

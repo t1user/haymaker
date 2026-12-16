@@ -751,8 +751,8 @@ class Book:
         participant = roll.current_participant
         if (
             roll.mode is not ExecutionMode.SIGNAL
-            or roll.stage is not FutureRollStage.CANCELLING_PROTECTION
-            or any(item.pending for item in roll.brackets.values())
+            or roll.stage is not FutureRollStage.ROLL_FILLED
+            or not roll._cancelled()
             or self.rolls.for_series(roll.series_key) != roll
             or not participant
             or not participant.signal_key
@@ -866,6 +866,19 @@ class Book:
             state = state._released()
         self.rolls._put(state)
         return state
+
+    @_operation
+    def checkpoint_roll_brackets(
+        self, state: RollState, confirmed: Callable[[], None]
+    ) -> None:
+        """Confirm the frozen group before changing its broker protection."""
+        if state.stage not in {
+            FutureRollStage.CANCELLING_PROTECTION,
+            FutureRollStage.RESTORING,
+        }:
+            raise ValueError("Invalid signal bracket checkpoint")
+        self.update_roll(state)
+        self._writer.after_confirmation(confirmed)
 
     @_operation
     def checkpoint_roll_submission(

@@ -135,6 +135,7 @@ class FutureRollStage(StrEnum):
     ROLL_FILLED = "ROLL_FILLED"
     LOADING_REFERENCE_PRICE = "LOADING_REFERENCE_PRICE"
     CANCELLING_PROTECTION = "CANCELLING_PROTECTION"
+    RESTORING = "RESTORING"
     INSTALLING_STOP = "INSTALLING_STOP"
     INSTALLING_TAKE_PROFIT = "INSTALLING_TAKE_PROFIT"
     COMPLETE = "COMPLETE"
@@ -437,6 +438,11 @@ class RollState:
     def net_quantity(self) -> float:
         """Return the signed spread size of this generation's logical holdings."""
         return sum((p.filled_quantity for p in self.participants), 0.0)
+
+    def _cancelled(self) -> bool:
+        return set(self.brackets) == {
+            p.signal_key for p in self.participants if p.filled_quantity
+        } and not any(item.pending for item in self.brackets.values())
 
     def _balanced(self) -> bool:
         quantity = self.net_quantity

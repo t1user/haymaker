@@ -152,7 +152,10 @@ class PositionBroker(ibi.IB):
     ) -> ibi.Fill:
         """Execute shares and OCA, optionally withholding all events while offline."""
         quantity = trade.remaining() if quantity is None else quantity
-        if not trade.isActive() or not 0 < quantity <= trade.remaining():
+        if (
+            not trade.isActive()
+            and trade.orderStatus.status != ibi.OrderStatus.PendingCancel
+        ) or not 0 < quantity <= trade.remaining():
             raise ValueError("Fill must belong to an active order's remainder")
         self._execution_number += 1
         now = datetime.now(timezone.utc)

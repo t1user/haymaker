@@ -230,7 +230,12 @@ a shared Portfolio or make execution models own contract allocation policy.
   block replaced positions. Submit one BAG for the signed sum of eligible
   quantities. A zero net needs one quote unless every signal is flat.
   Compare both endpoints including unrelated and opted-out holders.
-- Freeze identities and sizes on submission. Keep one BAG ID, spread and
+- Freeze identities and sizes before cancelling any exit. Confirm the whole
+  group checkpoint, then cancel and verify every old exit before the BAG.
+  Compare fresh quantities on both expiries. Restore the original terms only
+  after a verified zero-fill BAG rejection and fresh comparison. Block for
+  review after restoration.
+- Keep one BAG ID, spread and
   pair of signed movements on RollState across every transfer. Explicit
   legs supersede the BAG fallback. Pause transfers until balanced and
   preserve movements on BLOCKED. Use the cursor only to transfer each

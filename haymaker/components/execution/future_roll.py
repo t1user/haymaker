@@ -504,6 +504,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         super().__init__(name=name)
         self._reference_price_tasks: set[str] = set()
         self._submitting: dict[str, RollState] = {}
+        self._saving: set[str] = set()
+        self._waits: dict[str, tuple[FutureRollStage, asyncio.TimerHandle]] = {}
 
     def holdings(self) -> tuple[RollHolding, ...]:
         """Return non-flat, roll-enabled signal execution futures holdings."""
@@ -559,6 +561,11 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
         if state.terminal or self.book.rolls.for_series(state.series_key) is not state:
             return
+        if state.generation in self._saving:
+            return
+        if state.stage is FutureRollStage.RESTORING:
+            self._confirm_brackets(state)
+            return
         if state.stage is FutureRollStage.SUBMITTING_ROLL:
             if self._submitting.get(state.series_key) is state:
                 return
@@ -566,11 +573,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._block(state, reason)
             raise RuntimeError(reason)
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
-            self._recover_roll_order(state)
+            self._observe_bag(state)
             return
         if state.stage in {
             FutureRollStage.ROLL_FILLED,
-            FutureRollStage.CANCELLING_PROTECTION,
             FutureRollStage.INSTALLING_STOP,
             FutureRollStage.INSTALLING_TAKE_PROFIT,
         } and not self._ready_to_transfer(state):
@@ -608,7 +614,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         state = refreshed
         if state.net_quantity:
-            self._checkpoint_submission(state)
+            self._freeze(state)
         elif any(p.filled_quantity for p in state.participants):
             self._request_reference_price(state)
         else:
@@ -653,36 +659,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
     def _submit_confirmed(self, state: RollState, generation: int) -> None:
         """Only this live continuation can prove the BAG is still unsent."""
-        self.book.check_writable()
-        controller = self.controller
-        if (
-            generation != controller.broker_generation
-            or controller.sync_interrupted() is not None
-            or controller.reset
-            or controller.zero
-            or controller.nuke
-            or self.book.safety.for_contract(state.old_contract)
-            or self.book.safety.for_contract(state.new_contract)
-            or any(
-                self.book.safety.for_signal(p.signal_key or "")
-                for p in state.participants
-            )
-        ):
-            self.book.update_roll(
-                replace(
-                    state,
-                    stage=FutureRollStage.PLANNED,
-                    updated_at=datetime.now(timezone.utc),
-                )
-            )
+        if generation != self.controller.broker_generation:
             return
-        refreshed = self._refresh_pending(state)
-        if refreshed is None:
-            return
-        if refreshed is not state:
-            self.advance(refreshed)
-            return
-        self._submit_roll(state)
+        if self._unchanged(state) and state._cancelled():
+            self._submit_roll(state)
+            current = self.book.rolls.for_series(state.series_key)
+            if current and current.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
+                self._observe_bag(current)
 
     def _refresh_pending(self, state: RollState) -> RollState | None:
         """Refresh all baselines together before submission or price observation."""
@@ -832,127 +815,478 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             if not isfinite(price):
                 self._block(state, "No combo price for logical roll adjustment")
                 return
-            moved = self.book.update_roll(
-                replace(
-                    state,
-                    stage=FutureRollStage.ROLL_FILLED,
-                    reference_price=price,
-                    updated_at=datetime.now(timezone.utc),
-                )
-            )
-            self._after_roll_fill(moved)
+            self._freeze(replace(state, reference_price=price))
         finally:
             self.controller.ib.cancelMktData(combo)
             self._reference_price_tasks.discard(series_key)
 
-    def _after_roll_fill(self, state: RollState) -> None:
-        current = self.book.rolls.for_series(state.series_key)
-        if current is None or current.stage is not FutureRollStage.ROLL_FILLED:
+    def _wait(self, state: RollState) -> None:
+        key = state.generation
+        previous = self._waits.get(key)
+        if previous:
+            if previous[0] == state.stage:
+                return
+            previous[1].cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             return
-        state = current
-        participant = state.current_participant
-        if participant is None or participant.signal_key is None:
-            self._block(state, "Filled signal roll has no signal participant")
-            return
-        if not participant.filled_quantity:
-            self._finish_participant(state)
-            return
-        position = self.book.positions.for_signal(participant.signal_key)
-        protections = self.book.orders.unsettled_exits(participant.signal_key)
-        if (
-            position is None
-            or position.contract != state.old_contract
-            or position.position_id != participant.position_id
-            or position.execution_model_name != participant.execution_model_name
-            or position.filled_quantity != participant.filled_quantity
-            or not compatible_exits(position, protections)
+        generation = self.controller.broker_generation
+
+        def expired() -> None:
+            self._waits.pop(key, None)
+            current = self.book.rolls.for_series(state.series_key)
+            if (
+                current
+                and generation == self.controller.broker_generation
+                and current.generation == key
+                and current.stage == state.stage
+            ):
+                if current.stage is FutureRollStage.RESTORING:
+                    self._block(current, "Unconfirmed bracket restoration")
+                else:
+                    log.warning(
+                        "Roll waiting for %s, check unprotected holdings %s",
+                        current.stage,
+                        current.participants,
+                    )
+                    self.controller.request_reconciliation()
+
+        self._waits[key] = (
+            state.stage,
+            loop.call_later(self.controller.broker_request_timeout, expired),
+        )
+
+    def _stop_wait(self, state: RollState) -> None:
+        wait = self._waits.pop(state.generation, None)
+        if wait:
+            wait[1].cancel()
+
+    def _block(self, state: RollState, reason: str) -> None:
+        self._stop_wait(state)
+        log.critical(
+            "Check holdings %s and roll orders %s",
+            state.participants,
+            {k: b.order_ids() for k, b in state.brackets.items()},
+        )
+        super()._block(state, reason)
+
+    def _complete(self, state: RollState) -> None:
+        self._stop_wait(state)
+        super()._complete(state)
+
+    def _safe(self, state: RollState) -> bool:
+        self.book.check_writable()
+        c = self.controller
+        return not (
+            c.sync_interrupted() is not None
+            or c.reset
+            or c.zero
+            or c.nuke
+            or self.book.safety.review_reason
             or any(
-                info.fills
-                or info.trade.orderStatus.status
-                not in {ibi.OrderStatus.Submitted, ibi.OrderStatus.PreSubmitted}
-                for info in protections
+                self.book.safety.for_contract(endpoint)
+                for endpoint in (state.old_contract, state.new_contract)
             )
-        ):
-            self._block(state, "Ambiguous old roll protection or changed holding")
-            return
-        cancelling = self.book.update_roll(
-            replace(
-                state,
-                stage=FutureRollStage.CANCELLING_PROTECTION,
-                brackets={
-                    **state.brackets,
-                    participant.signal_key: RollBrackets(
-                        participant,
-                        state.generation,
-                        {
-                            info.role: ProtectionTerms.capture(info)
-                            for info in protections
-                        },
-                        tuple(info.orderId for info in protections),
-                    ),
-                },
-                updated_at=datetime.now(timezone.utc),
+            or any(
+                self.book.safety.for_signal(p.signal_key or "")
+                for p in state.participants
             )
         )
-        self._continue_cancellation(cancelling)
 
-    def _cancel_protection(self, info: OrderInfo, state: RollState) -> None:
-        """Bind recovery callback and request cancellation of old protection."""
+    def _held(
+        self, state: RollState, member: RollParticipant, contract: ibi.Contract
+    ) -> bool:
+        key = member.signal_key or ""
+        position = self.book.positions.for_signal(key)
+        return bool(
+            position
+            and position.contract == contract
+            and position.position_id == member.position_id
+            and position.execution_model_name == member.execution_model_name
+            and position.filled_quantity == member.filled_quantity
+            and not self.book.orders.outstanding_adjustments(signal_key=key)
+        )
+
+    def _freeze(self, state: RollState) -> None:
+        if not self._safe(state):
+            return
+        for endpoint in (state.old_contract, state.new_contract):
+            details = self.controller.contract_registry.get_details(endpoint)
+            if (
+                not details
+                or not details.is_open()
+                or (
+                    endpoint == state.new_contract
+                    and finite_number(details.minTick, "tick") <= 0
+                )
+            ):
+                self._block(state, "Roll market or destination tick unavailable")
+                return
+        groups = {}
+        for member in state.participants:
+            if not member.filled_quantity:
+                continue
+            key = member.signal_key or ""
+            position = self.book.positions.for_signal(key)
+            exits = self.book.orders.unsettled_exits(key)
+            if (
+                not position
+                or not self._held(state, member, state.old_contract)
+                or not compatible_exits(position, exits)
+                or any(
+                    info.fills
+                    or info.trade.orderStatus.status
+                    not in {"Submitted", "PreSubmitted"}
+                    for info in exits
+                )
+            ):
+                self._block(state, "Ambiguous old roll protection or changed holding")
+                return
+            groups[key] = RollBrackets(
+                member,
+                state.generation,
+                {info.role: ProtectionTerms.capture(info) for info in exits},
+                tuple(info.orderId for info in exits),
+            )
+        self._checkpoint_brackets(
+            replace(
+                state, brackets=groups, stage=FutureRollStage.CANCELLING_PROTECTION
+            ),
+            self._continue_cancellation,
+        )
+
+    def _checkpoint_brackets(
+        self, state: RollState, action: Callable[[RollState], None]
+    ) -> None:
+        generation = self.controller.broker_generation
+        self._saving.add(state.generation)
+
+        def confirmed() -> None:
+            self._saving.discard(state.generation)
+            if (
+                generation == self.controller.broker_generation
+                and self.book.rolls.for_series(state.series_key) is state
+                and self._safe(state)
+            ):
+                action(state)
+
+        try:
+            self.book.checkpoint_roll_brackets(state, confirmed)
+        except Exception:
+            self._saving.discard(state.generation)
+            raise
+
+    @staticmethod
+    def _same_terms(order: ibi.Order, expected: ibi.Order) -> bool:
+        return all(
+            getattr(order, name) == getattr(expected, name)
+            for name in (
+                "action",
+                "orderType",
+                "totalQuantity",
+                "ocaGroup",
+                "ocaType",
+                "lmtPrice",
+                "auxPrice",
+                "trailingPercent",
+                "trailStopPrice",
+                "triggerPrice",
+                "adjustedOrderType",
+                "adjustedStopPrice",
+                "adjustedStopLimitPrice",
+                "adjustedTrailingAmount",
+                "lmtPriceOffset",
+            )
+        )
+
+    def _unchanged(self, state: RollState) -> bool:
+        if not self._safe(state):
+            return False
+        for p in state.participants:
+            key = p.signal_key or ""
+            if not p.filled_quantity:
+                flat = self.book.positions.for_signal(key)
+                if flat and flat.filled_quantity:
+                    self._block(state, "Flat roll participant reopened")
+                    return False
+                continue
+            group = state.brackets.get(key)
+            if (
+                not group
+                or not self._held(state, p, state.old_contract)
+                or any(
+                    info.orderId not in group.pending
+                    for info in self.book.orders.unsettled_exits(key)
+                )
+            ):
+                self._block(state, "Frozen roll holding or protection changed")
+                return False
+            for term in group.terms.values():
+                info = self.book.orders.by_id(term.order.orderId)
+                if (
+                    not info
+                    or not state._matches_old_exit(info)
+                    or not self._same_terms(info.trade.order, term.order)
+                    or (
+                        info.orderId not in group.pending
+                        and info.trade.orderStatus.status
+                        not in {"Cancelled", "ApiCancelled"}
+                    )
+                ):
+                    self._block(state, "Old protection cancellation is unconfirmed")
+                    return False
+        return True
+
+    def _resume(self, state: RollState) -> None:
+        current = self.book.rolls.for_series(state.series_key)
+        if current and current.generation == state.generation:
+            if current.stage is FutureRollStage.BLOCKED:
+                self._stop_wait(current)
+                self.controller.request_reconciliation()
+            elif current.stage == state.stage:
+                self.advance(current)
+
+    def _listen(self, info: OrderInfo, state: RollState) -> None:
+        generation = self.controller.broker_generation
+
+        def resume(trade: ibi.Trade, *args: object) -> None:
+            if (
+                generation == self.controller.broker_generation
+                and trade.order.orderId == info.orderId
+            ):
+                self._defer(self._resume, state)
 
         self.book.bind_order_events(
             info.trade,
-            (id(self), "cancel"),
-            cancelledEvent=partial(self.onProtectionCancelledEvent, state=state),
+            id(self),
+            statusEvent=resume,
+            fillEvent=resume,
+            filledEvent=resume,
+            cancelledEvent=resume,
         )
 
-        if info.trade.orderStatus.status != ibi.OrderStatus.PendingCancel:
-            self.controller.cancel(info.trade)
-
-    def onProtectionCancelledEvent(self, trade: ibi.Trade, state: RollState) -> None:
-        """Continue the same participant after confirmed cancellation."""
-
-        if trade.order.orderId in state._current_exits.pending:
-            self._defer(self._continue_cancellation, state)
-
-    def _cancelling_participant(self, expected: RollState) -> RollState | None:
-        current = self.book.rolls.for_series(expected.series_key)
-        if (
-            current is None
-            or current.stage is not FutureRollStage.CANCELLING_PROTECTION
-            or current.generation != expected.generation
-            or current.participant_index != expected.participant_index
-            or not self._ready_to_transfer(current)
-        ):
-            return None
-        return current
-
     def _continue_cancellation(self, state: RollState) -> None:
-        current = self._cancelling_participant(state)
-        if current is None:
+        if not self._unchanged(state):
             return
-        state = current
-        for order_id in state._current_exits.pending:
-            if order_id not in state._current_exits.pending:
-                continue
-            info = self.book.orders.by_id(order_id)
-            if (
-                info is None
-                or (
-                    not info.active
-                    and info.trade.orderStatus.status != ibi.OrderStatus.PendingCancel
-                )
-                or not state._matches_old_exit(info)
+        for group in state.brackets.values():
+            for order_id in group.pending:
+                if (
+                    order_id
+                    not in state.brackets[group.participant.signal_key or ""].pending
+                ):
+                    continue
+                info = self.book.orders.by_id(order_id)
+                if not info or info.trade.orderStatus.status not in {
+                    "PendingCancel",
+                    "Submitted",
+                    "PreSubmitted",
+                }:
+                    self._block(state, "Old protection cancellation is unconfirmed")
+                    return
+                self._listen(info, state)
+                if info.trade.orderStatus.status != "PendingCancel":
+                    self.controller.cancel(info.trade)
+                current = self.book.rolls.for_series(state.series_key)
+                if (
+                    not current
+                    or current.generation != state.generation
+                    or current.stage != state.stage
+                ):
+                    return
+                state = current
+                if not self._unchanged(state):
+                    return
+        if state._cancelled():
+            self._stop_wait(state)
+            self.controller.verify_roll_positions(state, self._after_cancellation)
+        else:
+            self._wait(state)
+
+    def _after_cancellation(self, state: RollState) -> None:
+        if not state._cancelled() or not self._unchanged(state):
+            return
+        if state.net_quantity:
+            self._checkpoint_submission(state)
+        elif state.reference_price is not None:
+            self.advance(
+                self.book.update_roll(replace(state, stage=FutureRollStage.ROLL_FILLED))
+            )
+
+    def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
+        state = self.book.rolls.for_series(series_key)
+        if state and state.roll_order_id == trade.order.orderId:
+            self._defer(self._resume, state)
+
+    def _observe_bag(self, state: RollState) -> None:
+        info = self._roll_info(state)
+        if info and info.terminal and info.rejected:
+            if self._zero_rejection(info) and not (
+                state.old_movement or state.new_movement
             ):
-                self._block(state, "Old protection cancellation is unconfirmed")
+                self.controller.verify_roll_positions(state, self._restore)
+            else:
+                self._block(state, "Rejected BAG has conflicting execution evidence")
+            return
+        if info and info.active:
+            self._bind_roll(info.trade, state.series_key)
+            self._wait(state)
+        else:
+            self._recover_roll_order(state)
+
+    @staticmethod
+    def _zero_rejection(info: OrderInfo) -> bool:
+        return (
+            info.terminal
+            and info.rejected
+            and not (
+                info.fills
+                or info.trade.fills
+                or info.required_quantity
+                or info.trade.orderStatus.filled
+                or info.execution_gap()
+                or info.review_reason
+                or info.discrepancy
+            )
+        )
+
+    def _zero_rejection_for(self, state: RollState) -> bool:
+        info = self._roll_info(state)
+        return bool(
+            info
+            and self._zero_rejection(info)
+            and not state.old_movement
+            and not state.new_movement
+        )
+
+    def _restore(self, state: RollState) -> None:
+        info = self._roll_info(state)
+        if not info or not self._zero_rejection(info) or not state._cancelled():
+            self._block(state, "Cannot verify rejected BAG")
+            return
+        if self._unchanged(state):
+            pending = replace(
+                state,
+                stage=FutureRollStage.RESTORING,
+                brackets={
+                    k: replace(g, restoring=True) for k, g in state.brackets.items()
+                },
+            )
+            self._checkpoint_brackets(pending, self._send_brackets)
+
+    def _send_brackets(self, state: RollState) -> None:
+        for index, p in enumerate(state.participants):
+            if not p.filled_quantity:
+                continue
+            key = p.signal_key or ""
+            group = state.brackets[key]
+            for role in ("STOP_LOSS", "TAKE_PROFIT"):
+                term = group.terms.get(role)
+                if not term:
+                    continue
+                if (
+                    not self._safe(state)
+                    or not self._held(state, p, state.old_contract)
+                    or not self._zero_rejection_for(state)
+                ):
+                    self._block(state, "Changed holding during restoration")
+                    return
+                order = ibi.Order(
+                    **{
+                        **ibi.util.dataclassNonDefaults(term.order),
+                        "orderId": 0,
+                        "permId": 0,
+                        "clientId": 0,
+                        "orderRef": "",
+                        "parentId": 0,
+                        "parentPermId": 0,
+                        "ocaGroup": group.oca_group,
+                        "transmit": True,
+                    }
+                )
+                trade = self.controller.trade(
+                    state.old_contract,
+                    order,
+                    role=role,
+                    execution_model_name=p.execution_model_name,
+                    signal_key=key,
+                    position_id=p.position_id,
+                    params={
+                        **term.params,
+                        **state._order_params(),
+                        "roll_participant": index,
+                    },
+                )
+                current = self.book.rolls.for_series(state.series_key)
+                if (
+                    not trade
+                    or not current
+                    or current.brackets[key].replacements.get(role)
+                    != trade.order.orderId
+                ):
+                    self._block(current or state, "Unverified restoration submission")
+                    return
+                state = current
+                registered = self.book.orders.by_id(trade.order.orderId)
+                assert registered is not None
+                self._listen(registered, state)
+        self._confirm_brackets(state)
+
+    def _confirm_brackets(self, state: RollState) -> None:
+        if not self._safe(state):
+            return
+        if not self._zero_rejection_for(state):
+            self._block(state, "Conflicting BAG evidence during restoration")
+            return
+        waiting = False
+        for key, group in state.brackets.items():
+            if not self._held(state, group.participant, state.old_contract) or any(
+                t.orderId not in group.replacements.values()
+                for t in self.book.orders.unsettled_exits(key)
+            ):
+                self._block(state, "Position changed during restoration")
                 return
-            self._cancel_protection(info, state)
-            # A synchronous confirmation can clear one or both IDs, or even
-            # finish this participant. Continue only on the same saved cursor.
-            current = self._cancelling_participant(state)
-            if current is None:
-                return
-            state = current
-        if state._current_exits.pending:
+            for role, term in group.terms.items():
+                info = self.book.orders.by_id(group.replacements.get(role, 0))
+                if (
+                    not info
+                    or not state._matches(info, role)
+                    or info.fills
+                    or info.execution_gap()
+                    or info.review_reason
+                    or info.discrepancy
+                    or not self._same_terms(
+                        info.trade.order,
+                        ibi.Order(
+                            **{
+                                **ibi.util.dataclassNonDefaults(term.order),
+                                "ocaGroup": group.oca_group,
+                            }
+                        ),
+                    )
+                    or info.trade.orderStatus.remaining
+                    != abs(group.participant.filled_quantity)
+                ):
+                    self._block(state, "Unverified restoration order")
+                    return
+                if info.trade.orderStatus.status in {"PendingSubmit", "PendingCancel"}:
+                    waiting = True
+                    self._listen(info, state)
+                elif info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}:
+                    self._block(state, "Failed bracket restoration")
+                    return
+        if waiting:
+            self._wait(state)
+        else:
+            self._block(state, "BAG rejected, original brackets restored")
+
+    def _after_roll_fill(self, state: RollState) -> None:
+        if not state._cancelled():
+            self._block(state, "Missing confirmed group cancellations")
+            return
+        member = state.current_participant
+        if not member or not member.filled_quantity:
+            self._finish_participant(state)
             return
         try:
             self.book.transfer_signal_position(state)
@@ -1255,7 +1589,16 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         tick: float,
     ) -> ibi.Order:
         options = ibi.util.dataclassNonDefaults(info.order)
-        for key in ("orderId", "permId", "softDollarTier", "clientId"):
+        for key in (
+            "orderId",
+            "permId",
+            "softDollarTier",
+            "clientId",
+            "orderRef",
+            "transmit",
+            "parentId",
+            "parentPermId",
+        ):
             options.pop(key, None)
         options["ocaGroup"] = oca_group
         if info.order.ocaType:

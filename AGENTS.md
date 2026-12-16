@@ -322,6 +322,10 @@ and distinguish pre-existing failures from regressions.
   participating position, both registered endpoints and the signed net.
   Keep single-owner fields empty. Preserve one actual order, its executions
   and fees through reporting and audit, even after the roll is released.
+- Confirm all signal roll exit terms through the writer before cancellation.
+  Verify every cancellation and fresh positions on both expiries. Serialize
+  these reads with sync. Only a proven zero-fill BAG rejection permits
+  restoration on the old expiry. Keep the rejected roll for review.
 - Before sending a signal roll BAG, confirm its exact `SUBMITTING_ROLL`
   operation through the shared writer. Register the actual ID with the
   order in one mutation. An orphaned intent requires broker review.

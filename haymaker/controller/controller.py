@@ -18,7 +18,7 @@ import ib_insync as ibi
 
 from haymaker import misc
 from haymaker.base import Atom
-from haymaker.book import OrderInfo
+from haymaker.book import OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import OrderIdentityError
@@ -32,7 +32,13 @@ from .future_roller import FutureRoller
 from .reset import EmergencyReset, Reset
 from .sync_brackets import MissingBracketsPolicy
 from ..flex import FlexClient
-from .sync_coordinator import SyncBrokenStateError, SyncCoordinator, SyncRequests
+from .sync_coordinator import (
+    SyncBrokenStateError,
+    SyncCoordinator,
+    SyncRequests,
+    BrokerPositionStatus,
+    verify_broker_position_source,
+)
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +128,12 @@ class Controller(Atom):
     _trading_disabled: bool = False
     _trading_disabled_event: asyncio.Event = field(
         default_factory=asyncio.Event, init=False, repr=False
+    )
+    _position_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False
+    )
+    _roll_checks: dict[str, asyncio.Task[None]] = field(
+        default_factory=dict, init=False, repr=False
     )
     _sync_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
@@ -315,6 +327,9 @@ class Controller(Atom):
     def suspend_broker_work(self) -> None:
         """Defer roll discovery until reconciliation completes again."""
         self.broker_generation += 1
+        for task in self._roll_checks.values():
+            task.cancel()
+        self._roll_checks.clear()
         self._sync_requested = self._roll_after_sync = False
         self._scheduled = False
         self._cancel_deadline()
@@ -627,6 +642,74 @@ class Controller(Atom):
             for order_id in tuple(self._adjustment_callbacks):
                 self._resume_adjustment(order_id)
         return outcome
+
+    def verify_roll_positions(
+        self, state: RollState, confirmed: Callable[[RollState], None]
+    ) -> None:
+        """Compare both physical expiries without entering full reconciliation."""
+        key = state.series_key
+        if key in self._roll_checks:
+            return
+        generation = self.broker_generation
+
+        async def compare() -> None:
+            try:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self.broker_request_timeout
+                while (
+                    generation == self.broker_generation
+                    and self.sync_interrupted() is None
+                ):
+                    async with self._position_lock:
+                        before = self.book.mutation_number
+                        snapshot = await verify_broker_position_source(
+                            self.ib, max(0, deadline - loop.time())
+                        )
+                    if (
+                        generation != self.broker_generation
+                        or self.sync_interrupted() is not None
+                    ):
+                        return
+                    current = self.book.rolls.for_series(key)
+                    if (
+                        not current
+                        or current.generation != state.generation
+                        or current.stage != state.stage
+                    ):
+                        return
+                    if snapshot.status is BrokerPositionStatus.REQUEST_UNAVAILABLE:
+                        self._request_sync_restart()
+                        return
+                    if (
+                        before == self.book.mutation_number
+                        and snapshot.status is BrokerPositionStatus.MATCH
+                    ):
+                        self.verify_broker_account(snapshot.positions)
+                        if all(
+                            sum(
+                                pos.position
+                                for pos in snapshot.positions
+                                if pos.contract.conId == c.conId
+                            )
+                            == self.book.positions.filled_quantity(c)
+                            for c in (state.old_contract, state.new_contract)
+                        ):
+                            self._roll_checks.pop(key, None)
+                            confirmed(current)
+                            return
+                    if loop.time() >= deadline:
+                        self.request_reconciliation()
+                        return
+                    await asyncio.sleep(min(0.05, deadline - loop.time()))
+            except Exception as exc:
+                self.disable_trading(f"Roll verification failed for {key}: {exc}")
+            finally:
+                if self._roll_checks.get(key) is asyncio.current_task():
+                    del self._roll_checks[key]
+
+        self._roll_checks[key] = asyncio.create_task(
+            compare(), name="roll-position-check"
+        )
 
     def sync_interrupted(self) -> SyncOutcome | None:
         """Return the reason a pass cannot use its broker snapshot."""

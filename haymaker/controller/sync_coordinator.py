@@ -160,10 +160,11 @@ class SyncCoordinator:
             )
         }
         before = book.mutation_number
-        position_snapshot = await verify_broker_position_source(
-            self.controller.ib,
-            self.controller.broker_request_timeout,
-        )
+        async with self.controller._position_lock:
+            position_snapshot = await verify_broker_position_source(
+                self.controller.ib,
+                self.controller.broker_request_timeout,
+            )
         if position_snapshot.status is BrokerPositionStatus.REQUEST_UNAVAILABLE:
             self.request_restart = True
             return False

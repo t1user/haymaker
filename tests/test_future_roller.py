@@ -127,6 +127,7 @@ class FakeController:
         self.cancelled: list[ibi.Trade] = []
         self.broker_ready = True
         self.broker_generation = 0
+        self.broker_request_timeout = 10
         self.reset = self.nuke = self.zero = False
         self.sync_requested = False
 
@@ -136,6 +137,9 @@ class FakeController:
     def suspend_broker_work(self) -> None:
         self.broker_generation += 1
         self.broker_ready = False
+
+    def verify_roll_positions(self, state, confirmed):
+        confirmed(state)
 
     def execution_changed(self) -> None:
         pass
@@ -762,8 +766,6 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
     next_ = future(3, "NGV26")
     old_stop = persist_bracket_position(book, old)
     persist_bracket_position(book, old, signal_key="beta", quantity=-1, with_stop=False)
-    position = book.positions._for_signal("alpha")
-    book._update_signal_state(replace_signal_state(position, contract=active))
     created_at = datetime.now(timezone.utc)
     book.update_roll(
         RollState(
@@ -789,6 +791,17 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
             stage=FutureRollStage.CANCELLING_PROTECTION,
             generation="generation",
             brackets={
+                "beta": RollBrackets(
+                    RollParticipant(
+                        execution_model_name="beta-brackets",
+                        signal_key="beta",
+                        position_id="beta-position",
+                        filled_quantity=-1,
+                    ),
+                    "generation",
+                    {},
+                    (),
+                ),
                 "alpha": RollBrackets(
                     RollParticipant(
                         execution_model_name="alpha-brackets",
@@ -803,7 +816,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
                         )
                     },
                     (old_stop.order.orderId,),
-                )
+                ),
             },
             reference_price=1.25,
             created_at=created_at,
@@ -1127,9 +1140,8 @@ def test_roll_missing_cancellation_blocks_until_reset(
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.roll()
     monkeypatch.setattr(controller, "cancel", lambda trade: None)
-    apply_fill(book, controller.trades[-1], 1, "bag")
+    roller.roll()
     assert book.positions.for_signal("alpha").contract == old
     del order_saver.store["orders"][stop.order.orderId]
     controller.book = restore_unfinished(book, order_saver, state_saver)
@@ -1138,8 +1150,8 @@ def test_roll_missing_cancellation_blocks_until_reset(
     resumed.recover()
     blocked = restore_unfinished(controller.book, order_saver, state_saver)
     assert blocked.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
-    assert blocked.positions.by_contract() == {active: 1}
-    assert len(controller.trades) == 1
+    assert blocked.positions.by_contract() == {old: 1}
+    assert not controller.trades
     blocked.clear_state()
     reset = restore_unfinished(blocked, order_saver, state_saver)
     assert not reset.rolls.all(active_only=True)
@@ -1377,7 +1389,12 @@ def test_restart_submission_boundary(
         if interrupt == "unsent":
             patch.setattr(executor, "_submit_roll", lambda *args: None)
         if interrupt == "accepted":
-            patch.setattr(book, "save_order", lambda info: None)
+            save = book.save_order
+            patch.setattr(
+                book,
+                "save_order",
+                lambda info: None if info.role == "ROLL" else save(info),
+            )
         if interrupt == "prepared":
             patch.setattr(state_saver, "replace_book", interrupt_registration)
         roller.roll()
