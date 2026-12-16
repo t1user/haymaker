@@ -850,6 +850,10 @@ the group's starting quantity, subsequent position fills and signed movement
 on each expiry. Explicit legs replace the aggregate BAG movement. A missing
 leg prevents completion. A blocked roll still counts toward exposure.
 
+Finish any signal rolls before upgrading. An unfinished record without
+per-signal bracket evidence requires offline review. Completed schedule
+markers remain valid. A pending cancellation still counts as outstanding.
+
 Before cancelling old exits, the executor saves their order terms and the
 spread price. Recovery waits for cancellation confirmation and checks any
 registered replacement before submitting another order. An absent exit alone

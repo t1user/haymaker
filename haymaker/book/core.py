@@ -644,20 +644,11 @@ class Book:
             ):
                 return "manual"
         for roll in self.rolls.all(active_only=True):
-            if info.orderId in roll.old_protection_order_ids:
-                return "roll"
             if (
                 info.orderId == roll.roll_order_id
-                and roll.stage == FutureRollStage.ROLL_ORDER_ACTIVE
-            ):
-                return "roll"
-            if (
-                info.orderId
-                in (
-                    roll.replacement_stop_order_id,
-                    roll.replacement_take_profit_order_id,
-                )
-                and not roll.replacement_filled
+                and (roll.stage is FutureRollStage.ROLL_ORDER_ACTIVE or info.rejected)
+            ) or any(
+                info.orderId in item.order_ids() for item in roll.brackets.values()
             ):
                 return "roll"
         if (
@@ -761,7 +752,7 @@ class Book:
         if (
             roll.mode is not ExecutionMode.SIGNAL
             or roll.stage is not FutureRollStage.CANCELLING_PROTECTION
-            or roll.old_protection_order_ids
+            or any(item.pending for item in roll.brackets.values())
             or self.rolls.for_series(roll.series_key) != roll
             or not participant
             or not participant.signal_key

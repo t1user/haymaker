@@ -1435,3 +1435,31 @@ async def test_group_waits_for_both_closes_then_skips_flat_signals(rolling):
     assert not runtime.book.rolls.all(active_only=True)
     assert not runtime.book.positions.by_contract()
     assert not _spreads(broker)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_roll_pending_cancellations(rolling, reverse):
+    from haymaker.book import RollState
+
+    await _open_group(rolling)
+    runtime, broker, controller, _ = rolling
+    broker.delay_cancellations = True
+    controller.future_roller.roll()
+    await broker.fill(_spreads(broker)[0], price=1)
+    first, second = broker.cancellations[:: -1 if reverse else 1]
+    broker.confirm_cancel(first)
+    await settle_events()
+    controller.future_roller.recover()
+    state = runtime.book.rolls.for_signal("alpha")
+    assert state.brackets["alpha"].pending == (second.order.orderId,)
+    assert len(broker.cancellations) == 2
+    assert second in broker.openTrades()
+    saved = state.encode()
+    assert RollState.decode(saved).encode() == saved
+    del saved["brackets"]
+    with pytest.raises(ValueError, match="participant brackets missing"):
+        RollState.decode(saved)
+    broker.delay_cancellations = False
+    broker.confirm_cancel(second)
+    await settle_events()
+    assert runtime.book.rolls.for_signal("alpha") is None

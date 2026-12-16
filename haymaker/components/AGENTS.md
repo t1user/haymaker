@@ -235,6 +235,8 @@ a shared Portfolio or make execution models own contract allocation policy.
   legs supersede the BAG fallback. Pause transfers until balanced and
   preserve movements on BLOCKED. Use the cursor only to transfer each
   holding and its own full-size exits. Never re-net a partial group.
+- Keep original terms, outstanding IDs, fresh OCA group and replacement IDs
+  per signal in RollState. Bind PendingCancel without resending.
 - Save old exit terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
   Release temporary state with final target transfers and retain schedule markers.

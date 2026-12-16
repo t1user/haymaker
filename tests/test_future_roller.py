@@ -14,7 +14,7 @@ import ib_insync as ibi
 import pytest
 
 from haymaker.enums import ExecutionMode
-from haymaker.book.rolls import ProtectionTerms
+from haymaker.book.rolls import ProtectionTerms, RollBrackets
 from haymaker.book import (
     Book,
     FutureRollStage,
@@ -787,10 +787,22 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
                 ),
             ),
             stage=FutureRollStage.CANCELLING_PROTECTION,
-            old_protection_order_ids=(old_stop.order.orderId,),
-            protection_terms={
-                "STOP_LOSS": ProtectionTerms.capture(
-                    book.orders.by_id(old_stop.order.orderId)
+            generation="generation",
+            brackets={
+                "alpha": RollBrackets(
+                    RollParticipant(
+                        execution_model_name="alpha-brackets",
+                        signal_key="alpha",
+                        filled_quantity=1,
+                        position_id="alpha-position",
+                    ),
+                    "generation",
+                    {
+                        "STOP_LOSS": ProtectionTerms.capture(
+                            book.orders.by_id(old_stop.order.orderId)
+                        )
+                    },
+                    (old_stop.order.orderId,),
                 )
             },
             reference_price=1.25,
@@ -1049,7 +1061,7 @@ def test_restart_roll_without_terminal_history(
     fresh = restore_unfinished(book, order_saver, state_saver)
     assert fresh.orders.by_id(combo.order.orderId) is None
     if pause != "_after_roll_fill":
-        assert fresh.orders.by_id(stop.order.orderId) is None
+        assert fresh.orders.by_id(stop.order.orderId) is not None
     controller.book = fresh
     resumed = FutureRoller(controller)
     resumed.register_executor()
@@ -1065,7 +1077,7 @@ def test_restart_roll_without_terminal_history(
     completed = restore_unfinished(fresh, order_saver, state_saver)
     checkpoint = completed.rolls.for_series("ng-series")
     assert checkpoint.stage is FutureRollStage.COMPLETE
-    assert not checkpoint.participants and not checkpoint.protection_terms
+    assert not checkpoint.participants and not checkpoint.brackets
     assert completed.positions.by_contract() == {active: 2}
 
 
@@ -1171,7 +1183,7 @@ def test_replacement_fill_before_roll_advancement(
     assert book.positions.by_contract() == {active: -2}
     apply_fill(book, controller.trades[-1], 2, "replacement-stop")
     controller.book = restore_unfinished(book, order_saver, state_saver)
-    assert not controller.book.orders.query()
+    assert len(controller.book.orders.query()) == 2
     resumed = FutureRoller(controller)
     resumed.register_executor()
     assert resumed.recover()

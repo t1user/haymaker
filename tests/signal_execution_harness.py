@@ -29,6 +29,8 @@ class PositionBroker(ibi.IB):
     def __init__(self) -> None:
         super().__init__()
         self.submitted: list[ibi.Trade] = []
+        self.delay_cancellations = False
+        self.cancellations: list[ibi.Trade] = []
         self.references: list[str] = []
         self.quantities: dict[ibi.Contract, float] = {}
         self._execution_number = 0
@@ -68,14 +70,27 @@ class PositionBroker(ibi.IB):
         """Confirm cancellation and notify both broker and Trade listeners."""
         trade = next(t for t in self.submitted if t.order is order)
         if trade.isActive():
-            trade.orderStatus.status = ibi.OrderStatus.Cancelled
+            self.cancellations.append(trade)
+            trade.orderStatus.status = ibi.OrderStatus.PendingCancel
             self.orderStatusEvent.emit(trade)
-            trade.cancelledEvent.emit(trade)
+            if not self.delay_cancellations:
+                self.confirm_cancel(trade)
         return trade
+
+    def confirm_cancel(self, trade: ibi.Trade) -> None:
+        trade.orderStatus.status = ibi.OrderStatus.Cancelled
+        self.orderStatusEvent.emit(trade)
+        trade.statusEvent.emit(trade)
+        trade.cancelledEvent.emit(trade)
 
     def openTrades(self) -> list[ibi.Trade]:
         """Return only currently working broker trades."""
-        return [trade for trade in self.submitted if trade.isActive()]
+        return [
+            trade
+            for trade in self.submitted
+            if trade.isActive()
+            or trade.orderStatus.status == ibi.OrderStatus.PendingCancel
+        ]
 
     def trades(self) -> list[ibi.Trade]:
         """Return broker session history independently of the local Book."""

@@ -11,14 +11,13 @@ from datetime import datetime, timezone
 from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING, Any, ClassVar
-from uuid import uuid4
 
 import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
 from ... import misc
 from ...book.positions import STOP_TYPES, compatible_exits
-from ...book.rolls import ProtectionTerms
+from ...book.rolls import ProtectionTerms, RollBrackets
 from ...async_wrappers import create_background_task
 from ...enums import ExecutionMode
 from ...book import (
@@ -328,9 +327,6 @@ class FutureRollExecutor(ABC):
             ),
             stage=FutureRollStage.COMPLETE,
             roll_order_id=None,
-            old_protection_order_ids=(),
-            replacement_stop_order_id=None,
-            replacement_take_profit_order_id=None,
             failure_reason=None,
             updated_at=datetime.now(timezone.utc),
         )
@@ -883,9 +879,17 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             replace(
                 state,
                 stage=FutureRollStage.CANCELLING_PROTECTION,
-                old_protection_order_ids=tuple(info.orderId for info in protections),
-                protection_terms={
-                    info.role: ProtectionTerms.capture(info) for info in protections
+                brackets={
+                    **state.brackets,
+                    participant.signal_key: RollBrackets(
+                        participant,
+                        state.generation,
+                        {
+                            info.role: ProtectionTerms.capture(info)
+                            for info in protections
+                        },
+                        tuple(info.orderId for info in protections),
+                    ),
                 },
                 updated_at=datetime.now(timezone.utc),
             )
@@ -895,20 +899,19 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _cancel_protection(self, info: OrderInfo, state: RollState) -> None:
         """Bind recovery callback and request cancellation of old protection."""
 
-        if not info.active:
-            return
         self.book.bind_order_events(
             info.trade,
             (id(self), "cancel"),
             cancelledEvent=partial(self.onProtectionCancelledEvent, state=state),
         )
 
-        self.controller.cancel(info.trade)
+        if info.trade.orderStatus.status != ibi.OrderStatus.PendingCancel:
+            self.controller.cancel(info.trade)
 
     def onProtectionCancelledEvent(self, trade: ibi.Trade, state: RollState) -> None:
         """Continue the same participant after confirmed cancellation."""
 
-        if trade.order.orderId in state.old_protection_order_ids:
+        if trade.order.orderId in state._current_exits.pending:
             self._defer(self._continue_cancellation, state)
 
     def _cancelling_participant(self, expected: RollState) -> RollState | None:
@@ -928,11 +931,18 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if current is None:
             return
         state = current
-        for order_id in state.old_protection_order_ids:
-            if order_id not in state.old_protection_order_ids:
+        for order_id in state._current_exits.pending:
+            if order_id not in state._current_exits.pending:
                 continue
             info = self.book.orders.by_id(order_id)
-            if info is None or not info.active or not state._matches_old_exit(info):
+            if (
+                info is None
+                or (
+                    not info.active
+                    and info.trade.orderStatus.status != ibi.OrderStatus.PendingCancel
+                )
+                or not state._matches_old_exit(info)
+            ):
                 self._block(state, "Old protection cancellation is unconfirmed")
                 return
             self._cancel_protection(info, state)
@@ -942,20 +952,23 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             if current is None:
                 return
             state = current
-        if state.old_protection_order_ids:
+        if state._current_exits.pending:
             return
         try:
             self.book.transfer_signal_position(state)
         except ValueError as exc:
             self._block(state, str(exc))
             return
-        if StandardOrderRole.STOP_LOSS in state.protection_terms:
+        state = self.book.update_roll(
+            state._with_exits(replace(state._current_exits, transferred=True))
+        )
+        if StandardOrderRole.STOP_LOSS in state._current_exits.terms:
             self._install_stop(state)
         else:
             self._install_take_profit(state, None)
 
     def _install_stop(self, state: RollState) -> None:
-        stop_info = state.protection_terms.get(StandardOrderRole.STOP_LOSS)
+        stop_info = state._current_exits.terms.get(StandardOrderRole.STOP_LOSS)
         participant = state.current_participant
         if stop_info is None or participant is None or state.reference_price is None:
             self._block(state, "Critical stop evidence is unavailable")
@@ -967,7 +980,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             or position.contract != state.new_contract
             or position.filled_quantity != participant.filled_quantity
             or position.execution_model_name != participant.execution_model_name
-            or state.old_protection_order_ids
+            or state._current_exits.pending
             or self.book.orders.active(
                 signal_key=participant.signal_key, role=StandardOrderRole.STOP_LOSS
             )
@@ -985,7 +998,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 updated_at=datetime.now(timezone.utc),
             )
         )
-        oca_group = str(uuid4())
+        oca_group = state._current_exits.oca_group
         order = self._replacement_order(
             stop_info,
             state.reference_price,
@@ -1011,7 +1024,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         installed = self.book.rolls.for_series(state.series_key)
         if (
             installed is None
-            or installed.replacement_stop_order_id != trade.order.orderId
+            or installed._current_exits.replacements.get("STOP_LOSS")
+            != trade.order.orderId
         ):
             self._block(pending, "Replacement stop registration is inconsistent")
             return
@@ -1021,9 +1035,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         self, state: RollState, role: StandardOrderRole
     ) -> OrderInfo | None:
         order_id = (
-            state.replacement_stop_order_id
+            state._current_exits.replacements.get("STOP_LOSS")
             if role is StandardOrderRole.STOP_LOSS
-            else state.replacement_take_profit_order_id
+            else state._current_exits.replacements.get("TAKE_PROFIT")
         )
         if order_id is None:
             return None
@@ -1052,9 +1066,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             or state.stage != expected.stage
             or state.generation != expected.generation
             or state.participant_index != expected.participant_index
-            or state.replacement_stop_order_id != expected.replacement_stop_order_id
-            or state.replacement_take_profit_order_id
-            != expected.replacement_take_profit_order_id
+            or state._current_exits.replacements.get("STOP_LOSS")
+            != expected._current_exits.replacements.get("STOP_LOSS")
+            or state._current_exits.replacements.get("TAKE_PROFIT")
+            != expected._current_exits.replacements.get("TAKE_PROFIT")
             or not self._ready_to_transfer(state)
         ):
             return
@@ -1063,7 +1078,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._block(state, "Missing replacement participant")
             return
         position = self.book.positions.for_signal(participant.signal_key)
-        if state.replacement_filled:
+        if state._current_exits.filled:
             if (
                 position
                 and not position.filled_quantity
@@ -1113,7 +1128,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
             return
         survivors = [] if rejected else [info]
-        if role == StandardOrderRole.TAKE_PROFIT and state.replacement_stop_order_id:
+        if (
+            role == StandardOrderRole.TAKE_PROFIT
+            and state._current_exits.replacements.get("STOP_LOSS")
+        ):
             stop = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
             if not stop:
                 self._block(state, "Replacement stop disappeared before take-profit")
@@ -1131,7 +1149,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _install_take_profit(
         self, state: RollState, stop_info: OrderInfo | None
     ) -> None:
-        take_profit = state.protection_terms.get(StandardOrderRole.TAKE_PROFIT)
+        take_profit = state._current_exits.terms.get(StandardOrderRole.TAKE_PROFIT)
         if take_profit is None:
             self._finish_participant(state)
             return
@@ -1171,7 +1189,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         order = self._replacement_order(
             take_profit,
             state.reference_price,
-            stop_info.trade.order.ocaGroup if stop_info else str(uuid4()),
+            state._current_exits.oca_group,
             details.minTick,
         )
         if stop_info:
@@ -1195,7 +1213,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         installed = self.book.rolls.for_series(state.series_key)
         if (
             not installed
-            or installed.replacement_take_profit_order_id != trade.order.orderId
+            or installed._current_exits.replacements.get("TAKE_PROFIT")
+            != trade.order.orderId
         ):
             self._block(pending, "Replacement take-profit registration is inconsistent")
             return
@@ -1222,11 +1241,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 state,
                 participant_index=index,
                 stage=FutureRollStage.ROLL_FILLED,
-                protection_terms={},
-                replacement_filled=False,
-                old_protection_order_ids=(),
-                replacement_stop_order_id=None,
-                replacement_take_profit_order_id=None,
                 failure_reason=None,
                 updated_at=datetime.now(timezone.utc),
             )

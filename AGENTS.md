@@ -364,6 +364,8 @@ and distinguish pre-existing failures from regressions.
   order evidence. Keep unfinished signal roll movements in RollState, including
   blocked rolls. Match the BAG to the frozen group independently of the
   participant cursor. Use that cursor for replacement exits only. Reject
+  Retain captured exits and replacement IDs by frozen signal and generation
+  until release. A pending cancellation and an absent order prove nothing.
   unfinished records with the former per-participant movements.
   Confirm cancellations before releasing old protection and persist contract
   target transfers with roll completion. See the components guide for sequencing.
