@@ -837,20 +837,6 @@ class Book:
         )
         return quantity + working
 
-    def aggregate_with_working(
-        self, contract: ibi.Contract, execution_model_name: str | None = None
-    ) -> float:
-        """Return aggregate logical quantity including matching working orders."""
-
-        return self.positions.filled_quantity(contract) + sum(
-            info.signed_working_quantity
-            for info in self.orders.active(
-                contract=contract,
-                execution_model_name=execution_model_name,
-            )
-            if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT", "ROLL"}
-        )
-
     def create_signal_position(
         self,
         signal_key: str,
