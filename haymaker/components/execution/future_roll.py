@@ -9,8 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
-from itertools import combinations
-from math import isclose, isnan
+from math import isfinite
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
@@ -199,28 +198,21 @@ class FutureRollExecutor(ABC):
             ],
         )
 
-    def _submit_roll(self, state: RollState, participant: RollParticipant) -> None:
+    def _submit_roll(self, state: RollState) -> None:
         combo = self.make_combo(state.old_contract, state.new_contract)
-        identity = participant.signal_key or str(state.old_contract.conId)
-        params = {
-            **state._order_params(),
-            "old_contract": state.old_contract,
-            "new_contract": state.new_contract,
-        }
+        quantity = state.net_quantity
+        owner = state._bag_owner()
         trade = self.controller.trade(
             combo,
-            ibi.MarketOrder(
-                "BUY" if participant.filled_quantity > 0 else "SELL",
-                abs(participant.filled_quantity),
-            ),
+            ibi.MarketOrder("BUY" if quantity > 0 else "SELL", abs(quantity)),
             role=StandardOrderRole.ROLL,
             execution_model_name=self.name,
-            signal_key=participant.signal_key,
-            position_id=participant.position_id,
-            params=params,
+            signal_key=owner.signal_key if owner else None,
+            position_id=owner.position_id if owner else None,
+            params=state._bag_params(),
         )
         if trade is None:
-            self._block(state, f"Roll submission failed for {identity!r}")
+            self._block(state, f"Roll submission failed for {state.series_key!r}")
             return
         self._bind_roll(trade, state.series_key)
         if self._fully_filled(trade):
@@ -470,13 +462,13 @@ class ContractFutureRollExecutor(FutureRollExecutor):
                 updated_at=datetime.now(timezone.utc),
             )
         )
-        self._submit_roll(planned, participant)
+        self._submit_roll(planned)
 
     def _after_roll_fill(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
         if current is None or current.stage is not FutureRollStage.ROLL_FILLED:
             return
-        if not all(p._balanced() for p in current.participants):
+        if not current._balanced():
             self._block(current, "Contract roll lacks balanced normalized executions")
             return
         if self.book.positions.filled_quantity(current.old_contract):
@@ -495,8 +487,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         name: Stable recovery identity. The class name is used when omitted.
 
     Logical signals may offset inside the broker's net position. The executor
-    submits only the deterministic broker-net BAG work, applies a market spread
-    price to offset signals, and preserves each signal and ``position_id``.
+    submits one BAG for the signed net of the eligible holdings. All participants
+    use its weighted price. A nonempty zero-net group uses one observed price.
+    Each signal retains its own quantity and ``position_id``.
     Confirm cancellation before moving each holding. Copy only its working
     exits, with the stop first when both exist. Controller applies policy
     for missing protection after the entire roll completes. A proven rejection
@@ -540,16 +533,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         new_contract: ibi.Future,
         holdings: Sequence[RollHolding],
     ) -> RollState:
-        """Create a signal queue with only the broker-net subset traded."""
-
-        physical_signals = self._physical_signals(holdings)
+        """Record eligible logical holdings in their transfer order."""
         participants = tuple(
             RollParticipant(
                 signal_key=holding.signal_key,
                 execution_model_name=holding.execution_model_name,
                 filled_quantity=holding.filled_quantity,
                 position_id=holding.position_id,
-                requires_trade=holding.signal_key in physical_signals,
             )
             for holding in holdings
         )
@@ -562,36 +552,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             participants=participants,
         )
 
-    @staticmethod
-    def _physical_signals(
-        holdings: Sequence[RollHolding], *, total: float | None = None
-    ) -> set[str | None]:
-        """Choose the smallest deterministic signal subset equal to broker net."""
-
-        net = sum(holding.filled_quantity for holding in holdings)
-        if total is None:
-            total = net
-        if not total:
-            return set()
-        if isclose(net, total, rel_tol=0.0, abs_tol=1e-12) and all(
-            (holding.filled_quantity > 0) == (total > 0) for holding in holdings
-        ):
-            return {holding.signal_key for holding in holdings}
-        for size in range(1, len(holdings) + 1):
-            for selected in combinations(holdings, size):
-                if isclose(
-                    sum(holding.filled_quantity for holding in selected),
-                    total,
-                    rel_tol=0.0,
-                    abs_tol=1e-12,
-                ):
-                    return {holding.signal_key for holding in selected}
-        raise ValueError("Logical signals cannot be attributed to broker net")
-
     def advance(self, state: RollState) -> None:
-        """Advance the current signal through trade and protection stages."""
+        """Execute one spread and transfer the frozen participants in order."""
 
-        if state.terminal:
+        if state.terminal or self.book.rolls.for_series(state.series_key) is not state:
             return
         if state.stage is FutureRollStage.SUBMITTING_ROLL:
             if self._submitting.get(state.series_key) is state:
@@ -601,6 +565,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             raise RuntimeError(reason)
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._recover_roll_order(state)
+            return
+        if state.stage in {
+            FutureRollStage.ROLL_FILLED,
+            FutureRollStage.CANCELLING_PROTECTION,
+            FutureRollStage.INSTALLING_STOP,
+            FutureRollStage.INSTALLING_TAKE_PROFIT,
+        } and not self._ready_to_transfer(state):
             return
         if state.stage is FutureRollStage.ROLL_FILLED:
             self._after_roll_fill(state)
@@ -634,15 +605,23 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if refreshed is None:
             return
         state = refreshed
-        participant = state.current_participant
-        if participant is None:
-            self._complete(state)
-        elif not participant.filled_quantity:
-            self._finish_participant(state)
-        elif participant.requires_trade:
+        if state.net_quantity:
             self._checkpoint_submission(state)
-        else:
+        elif any(p.filled_quantity for p in state.participants):
             self._request_reference_price(state)
+        else:
+            self._complete(state)
+
+    def _ready_to_transfer(self, state: RollState) -> bool:
+        """Pause the cursor if explicit legs supersede a complete aggregate."""
+        info = self._roll_info(state)
+        if info and (info.execution_gap() or info.discrepancy or info.review_reason):
+            self.controller.request_position_sync()
+            return False
+        if not state._balanced() or state.reference_price is None:
+            self._block(state, "Signal roll lacks complete normalized Fill evidence")
+            return False
+        return True
 
     def _checkpoint_submission(self, state: RollState) -> None:
         pending = replace(
@@ -701,19 +680,11 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if refreshed is not state:
             self.advance(refreshed)
             return
-        participant = state.current_participant
-        assert participant is not None
-        self._submit_roll(state, participant)
+        self._submit_roll(state)
 
     def _refresh_pending(self, state: RollState) -> RollState | None:
-        """Reconcile all unprocessed positions before planning any broker work.
-
-        Completed non-trading participants may offset remaining physical work.
-        Preserve that offset when rebuilding the subset, not just the current
-        participant's filled_quantity. Zero non-trading entries retain notification
-        attribution for positions closed while waiting.
-        """
-        remaining = state.participants[state.participant_index :]
+        """Refresh all baselines together before submission or price observation."""
+        remaining = state.participants
         active_work = tuple(
             info
             for participant in remaining
@@ -762,42 +733,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 ):
                     self._verify_waiting_stop(position)
             pending.append(
-                replace(
-                    participant,
-                    filled_quantity=position.filled_quantity,
-                    requires_trade=False,
-                )
+                replace(participant, filled_quantity=position.filled_quantity)
             )
-        completed = tuple(state.participants[: state.participant_index])
-        holdings = tuple(
-            RollHolding(
-                contract=state.old_contract,
-                filled_quantity=p.filled_quantity,
-                execution_model_name=p.execution_model_name,
-                signal_key=p.signal_key,
-                position_id=p.position_id,
-            )
-            for p in pending
-            if p.filled_quantity
-        )
-        net = sum(p.filled_quantity for p in pending) + sum(
-            p.filled_quantity for p in completed if not p.requires_trade
-        )
-        try:
-            physical = self._physical_signals(holdings, total=net)
-        except ValueError:
-            self._block(
-                state,
-                "Changed signal quantities cannot preserve completed roll offsets",
-            )
-            return None
-        participants = completed + tuple(
-            replace(p, requires_trade=p.signal_key in physical) for p in pending
-        )
-        if participants == state.participants and state.stage in {
-            FutureRollStage.PLANNED,
-            FutureRollStage.SUBMITTING_ROLL,
-        }:
+        participants = tuple(pending)
+        if (
+            participants == state.participants
+            and state.stage is not FutureRollStage.WAITING_FOR_ACTIVE_WORK
+        ):
             return state
         return self.book.update_roll(
             replace(
@@ -849,13 +791,16 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
         self._reference_price_tasks.add(state.series_key)
         create_background_task(
-            self._load_reference_price(state.series_key),
+            self._load_reference_price(state, self.controller.broker_generation),
             name=f"future-roll-price-{state.series_key}",
         )
 
-    async def _load_reference_price(self, series_key: str) -> None:
-        state = self.book.rolls.for_series(series_key)
-        if state is None or state.stage is not FutureRollStage.LOADING_REFERENCE_PRICE:
+    async def _load_reference_price(self, state: RollState, generation: int) -> None:
+        series_key = state.series_key
+        if (
+            self.book.rolls.for_series(series_key) is not state
+            or generation != self.controller.broker_generation
+        ):
             self._reference_price_tasks.discard(series_key)
             return
         combo = self.make_combo(state.old_contract, state.new_contract)
@@ -864,12 +809,25 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             price = float("nan")
             for _ in range(500):
                 price = ticker.marketPrice()
-                if not isnan(price):
+                if isfinite(price):
                     break
                 await asyncio.sleep(0.01)
-            if self.book.rolls.for_series(series_key) is not state:
+            if (
+                self.book.rolls.for_series(series_key) is not state
+                or generation != self.controller.broker_generation
+                or self.controller.sync_interrupted() is not None
+                or self.controller.reset
+                or self.controller.zero
+                or self.controller.nuke
+            ):
                 return
-            if isnan(price):
+            refreshed = self._refresh_pending(state)
+            if refreshed is None:
+                return
+            if refreshed is not state:
+                self._defer(self.advance, refreshed)
+                return
+            if not isfinite(price):
                 self._block(state, "No combo price for logical roll adjustment")
                 return
             moved = self.book.update_roll(
@@ -894,8 +852,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if participant is None or participant.signal_key is None:
             self._block(state, "Filled signal roll has no signal participant")
             return
-        if state.reference_price is None or not participant._balanced():
-            self._block(state, "Signal roll lacks complete normalized Fill evidence")
+        if not participant.filled_quantity:
+            self._finish_participant(state)
             return
         position = self.book.positions.for_signal(participant.signal_key)
         protections = self.book.orders.unsettled_exits(participant.signal_key)
@@ -928,7 +886,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         )
         self._continue_cancellation(cancelling)
 
-    def _cancel_protection(self, info: OrderInfo, series_key: str) -> None:
+    def _cancel_protection(self, info: OrderInfo, state: RollState) -> None:
         """Bind recovery callback and request cancellation of old protection."""
 
         if not info.active:
@@ -936,18 +894,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         self.book.bind_order_events(
             info.trade,
             (id(self), "cancel"),
-            cancelledEvent=partial(
-                self.onProtectionCancelledEvent, series_key=series_key
-            ),
+            cancelledEvent=partial(self.onProtectionCancelledEvent, state=state),
         )
 
         self.controller.cancel(info.trade)
 
-    def onProtectionCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Continue once an old protective order is terminal."""
+    def onProtectionCancelledEvent(self, trade: ibi.Trade, state: RollState) -> None:
+        """Continue the same participant after confirmed cancellation."""
 
-        state = self.book.rolls.for_series(series_key)
-        if state is not None:
+        if trade.order.orderId in state.old_protection_order_ids:
             self._defer(self._continue_cancellation, state)
 
     def _continue_cancellation(self, state: RollState) -> None:
@@ -955,6 +910,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if (
             current is None
             or current.stage is not FutureRollStage.CANCELLING_PROTECTION
+            or current.generation != state.generation
+            or current.participant_index != state.participant_index
+            or not self._ready_to_transfer(current)
         ):
             return
         state = current
@@ -964,7 +922,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 if info is None or not info.active or not state._matches_old_exit(info):
                     self._block(state, "Old protection cancellation is unconfirmed")
                     return
-                self._cancel_protection(info, state.series_key)
+                self._cancel_protection(info, state)
                 # A synchronous cancellation can already have advanced the roll.
                 current = self.book.rolls.for_series(state.series_key)
                 if current is not state:
@@ -1086,6 +1044,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             or state.replacement_stop_order_id != expected.replacement_stop_order_id
             or state.replacement_take_profit_order_id
             != expected.replacement_take_profit_order_id
+            or not self._ready_to_transfer(state)
         ):
             return
         participant = state.current_participant
@@ -1241,10 +1200,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         ):
             return
         state = current
-        if not all(
-            p._balanced() for p in state.participants[: state.participant_index + 1]
-        ):
-            self._block(state, "Incomplete roll leg evidence")
+        if not self._ready_to_transfer(state):
             return
         index = state.participant_index + 1
         if index >= len(state.participants):
@@ -1254,14 +1210,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             replace(
                 state,
                 participant_index=index,
-                stage=FutureRollStage.PLANNED,
+                stage=FutureRollStage.ROLL_FILLED,
                 protection_terms={},
                 replacement_filled=False,
-                roll_order_id=None,
                 old_protection_order_ids=(),
                 replacement_stop_order_id=None,
                 replacement_take_profit_order_id=None,
-                reference_price=None,
                 failure_reason=None,
                 updated_at=datetime.now(timezone.utc),
             )

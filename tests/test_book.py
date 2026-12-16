@@ -1200,6 +1200,16 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
     book.save_order(order_info(entry))
     book.apply_fill(entry, fill(entry))
     assert book.protection.for_signal("alpha").price_adjustment == 0
+    if not physical:
+        book._update_signal_state(
+            signal_execution_state(
+                signal_key="offset",
+                execution_model_name="hedge",
+                position_id="offset-id",
+                contract=contract(1),
+                filled_quantity=-1,
+            )
+        )
     for old, new, spread, expected in [(1, 2, 1.25, 1.25), (2, 3, -2, -0.75)]:
         roll = RollState(
             series_key="es",
@@ -1213,11 +1223,22 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
                     execution_model_name="brackets",
                     position_id="position-1",
                     filled_quantity=1,
-                    requires_trade=physical,
-                    old_movement=-int(physical),
-                    new_movement=int(physical),
                 ),
+            )
+            + (
+                ()
+                if physical
+                else (
+                    RollParticipant(
+                        signal_key="offset",
+                        execution_model_name="hedge",
+                        position_id="offset-id",
+                        filled_quantity=-1,
+                    ),
+                )
             ),
+            old_movement=-int(physical),
+            new_movement=int(physical),
             stage=FutureRollStage.CANCELLING_PROTECTION,
             reference_price=spread,
         )
@@ -1237,6 +1258,9 @@ def test_roll_price_basis_survives_transfer_retry_and_second_roll(
         )
         assert protection.price_adjustment == expected
         assert book.positions.for_signal("alpha").contract == contract(new)
+        if not physical:
+            recovered = book.update_roll(replace(recovered, participant_index=1))
+            book.transfer_signal_position(recovered)
         book.update_roll(replace(recovered, stage=FutureRollStage.COMPLETE))
     close = trade(order_id=2, side="SELL", quantity=1, con_id=3)
     book.save_order(order_info(close, role="CLOSE"))
@@ -1417,3 +1441,31 @@ def test_shared_order_after_release_accepts_late_fee(
     assert book.positions.by_contract() == before
     assert book.rolls.for_series("es").stage is FutureRollStage.COMPLETE
     assert book.orders.by_id(1).fees_complete()
+
+
+@pytest.mark.parametrize("stage", [FutureRollStage.PLANNED, FutureRollStage.BLOCKED])
+def test_unfinished_roll_needs_group_movements(shared_bag, stage):
+    state, _ = shared_bag
+    data = replace(state, stage=stage).encode()
+    assert data["old_movement"] == data["new_movement"] == 0
+    data.pop("old_movement")
+    with pytest.raises(ValueError, match="unfinished"):
+        RollState.decode(data)
+    data["old_movement"] = 0
+    data["participants"][0]["requires_trade"] = True
+    with pytest.raises(ValueError, match="unfinished"):
+        RollState.decode(data)
+    done = replace(state._released(), completed_occurrences=("expiry",))
+    assert "old_movement" not in done.encode()
+    assert RollState.decode(done.encode()) == done
+
+
+@pytest.mark.parametrize("change", [{"action": "SELL"}, {"totalQuantity": 2}])
+def test_shared_roll_rebind_cannot_resize(book, shared_bag, change):
+    state, info = shared_bag
+    book.save_order(info)
+    rebound = replace(info.trade, order=replace(info.trade.order, **change))
+    with pytest.raises(ValueError, match="roll order"):
+        book.rebind_trade(rebound)
+    assert book.orders.by_id(1).trade is info.trade
+    assert book.rolls.for_series("es").net_quantity == 1

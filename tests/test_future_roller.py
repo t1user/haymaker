@@ -215,7 +215,7 @@ def make_controller(
     return FakeController(
         book,
         FakeRegistry(old, active, next_),
-        {old.conId: book.positions.filled_quantity(old)},
+        {c.conId: book.positions.filled_quantity(c) for c in (old, active, next_)},
         mode,
     )
 
@@ -412,7 +412,7 @@ def test_contract_roll_moves_fill_evidence_and_target_contract(book):
 
 
 def test_pending_bracket_allocation_is_rebuilt_for_all_signals(book):
-    """A changed offsetting source changes which sources need physical trades."""
+    """Refresh all holdings before choosing the signed order quantity."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, signal_key="alpha", quantity=2)
     persist_bracket_position(book, old, signal_key="beta", quantity=-1)
@@ -427,17 +427,15 @@ def test_pending_bracket_allocation_is_rebuilt_for_all_signals(book):
         )
     )
     refreshed = executor._refresh_pending(state)
-    assert [
-        (p.signal_key, p.filled_quantity, p.requires_trade)
-        for p in refreshed.participants
-    ] == [
-        ("alpha", 2, True),
-        ("beta", 0, False),
+    assert refreshed.net_quantity == 2
+    assert [(p.signal_key, p.filled_quantity) for p in refreshed.participants] == [
+        ("alpha", 2),
+        ("beta", 0),
     ]
     assert RollState.decode(refreshed.encode()) == refreshed
 
 
-def test_completed_nonphysical_signal_offset_survives_pending_refresh(book):
+def test_offsetting_group_cannot_renet_after_first_transfer(book):
     """Do not turn the second half of a net-zero logical roll into a real BAG."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, active, signal_key="alpha", quantity=1)
@@ -451,30 +449,28 @@ def test_completed_nonphysical_signal_offset_survives_pending_refresh(book):
         old_contract=old,
         new_contract=active,
         participant_index=1,
+        reference_price=1.25,
+        stage=FutureRollStage.ROLL_FILLED,
         participants=(
             RollParticipant(
                 signal_key="alpha",
                 position_id="alpha-position",
                 execution_model_name="alpha-brackets",
                 filled_quantity=1,
-                requires_trade=False,
             ),
             RollParticipant(
                 signal_key="beta",
                 position_id="beta-position",
                 execution_model_name="beta-brackets",
                 filled_quantity=-1,
-                requires_trade=False,
             ),
         ),
     )
     book.update_roll(state)
-    refreshed = executor._refresh_pending(state)
-    assert not refreshed.current_participant.requires_trade
     book._update_signal_state(
         replace_signal_state(book.positions._for_signal("beta"), filled_quantity=-2)
     )
-    assert executor._refresh_pending(refreshed) is None
+    executor.recover(state)
     assert book.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
     assert not controller.trades
 
@@ -703,7 +699,6 @@ def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book
                     signal_key=signal_key,
                     filled_quantity=quantity,
                     position_id=f"{signal_key}-position",
-                    requires_trade=signal_key == "long-a",
                 )
                 for signal_key, quantity in (
                     ("long-a", 1),
@@ -711,28 +706,14 @@ def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book
                     ("short", -1),
                 )
             ),
-            stage=FutureRollStage.ROLL_ORDER_ACTIVE,
+            stage=FutureRollStage.ROLL_FILLED,
+            old_movement=-1,
+            new_movement=1,
+            reference_price=1.25,
             created_at=created_at,
             updated_at=created_at,
         )
     )
-    controller = make_controller(book, old, active, future(3, "NGV26"))
-    roll_trade = controller.trade(
-        FutureRollExecutor.make_combo(old, active),
-        ibi.MarketOrder("BUY", 1),
-        role=StandardOrderRole.ROLL,
-        execution_model_name=state.executor_name,
-        signal_key="long-a",
-        position_id="long-a-position",
-        params={
-            **state._order_params(),
-            "old_contract": old,
-            "new_contract": active,
-        },
-    )
-
-    apply_fill(book, roll_trade, 1, "offset-roll-fill")
-
     assert book.positions.filled_quantity(old) == 0
     assert book.positions.filled_quantity(active) == 1
     assert book.positions.by_contract() == {active: 1}
@@ -773,6 +754,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
     old_stop = persist_bracket_position(book, old)
+    persist_bracket_position(book, old, signal_key="beta", quantity=-1, with_stop=False)
     position = book.positions._for_signal("alpha")
     book._update_signal_state(replace_signal_state(position, contract=active))
     created_at = datetime.now(timezone.utc)
@@ -789,7 +771,12 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
                     signal_key="alpha",
                     filled_quantity=1,
                     position_id="alpha-position",
-                    requires_trade=False,
+                ),
+                RollParticipant(
+                    execution_model_name="beta-brackets",
+                    signal_key="beta",
+                    position_id="beta-position",
+                    filled_quantity=-1,
                 ),
             ),
             stage=FutureRollStage.CANCELLING_PROTECTION,
@@ -906,32 +893,6 @@ def test_established_signal_roll_without_exits(book):
     assert state.stage is FutureRollStage.COMPLETE
     assert book.positions.for_signal("alpha").contract == active
     assert len(controller.trades) == 1
-
-
-def test_signal_roll_selects_smallest_subset_equal_to_broker_net():
-    old = future(1, "NGQ26")
-    holdings = (
-        RollHolding(
-            contract=old,
-            filled_quantity=1,
-            execution_model_name="brackets",
-            signal_key="long-a",
-        ),
-        RollHolding(
-            contract=old,
-            filled_quantity=1,
-            execution_model_name="brackets",
-            signal_key="long-b",
-        ),
-        RollHolding(
-            contract=old,
-            filled_quantity=-1,
-            execution_model_name="brackets",
-            signal_key="short",
-        ),
-    )
-
-    assert SignalFutureRollExecutor._physical_signals(holdings) == {"long-a"}
 
 
 def test_executor_registration_reuses_one_mode_and_rejects_conflicts(book):
@@ -1244,17 +1205,20 @@ def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_sa
     assert len(controller.trades) == 1
 
 
-@pytest.mark.parametrize("short", [-2, -3])
+@pytest.mark.parametrize(
+    "quantities", [(3, -2), (-2, 3), (-3, 2), (2, -3), (3, -3), (2, 3)]
+)
 async def test_signed_roll_movements_with_unrelated_holder(
-    book, order_saver, state_saver, short
+    book, order_saver, state_saver, quantities, monkeypatch
 ):
     from runtime_helpers import read_positions
     from helpers import wait_for_condition
 
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
-    book.publish_identity(mode=ExecutionMode.SIGNAL)
-    persist_bracket_position(book, old, signal_key="alpha", quantity=3)
-    persist_bracket_position(book, old, signal_key="beta", quantity=short)
+    book.publish_identity(mode=ExecutionMode.SIGNAL, account="paper")
+    monkeypatch.setattr(book.contract_registry, "series_key", lambda c: "ng-series")
+    for key, quantity in zip(("alpha", "beta"), quantities):
+        persist_bracket_position(book, old, signal_key=key, quantity=quantity)
     persist_bracket_position(book, active, signal_key="other", quantity=4)
     persist_bracket_position(book, old, signal_key="stay", quantity=6)
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
@@ -1267,42 +1231,47 @@ async def test_signed_roll_movements_with_unrelated_holder(
         expected = {active: 4 + moved, old: 6 + remaining}
         assert book.positions.by_contract() == expected
         assert read_positions(state_saver) == {c.conId: q for c, q in expected.items()}
-        restored = Book(
-            order_saver=order_saver,
-            state_saver=state_saver,
-            save_async=False,
-            restore=True,
-        )
+        restored = restore_unfinished(book, order_saver, state_saver)
         assert restored.positions.by_contract() == expected
 
-    controller.ib.reqMktData = lambda *args: SimpleNamespace(marketPrice=lambda: 1.25)
+    quotes = []
+
+    def quote(combo, *args):
+        quotes.append(combo)
+        return SimpleNamespace(marketPrice=lambda: 1.25)
+
+    controller.ib.reqMktData = quote
     controller.ib.cancelMktData = lambda combo: None
-    check(3 + short, 0)
+    net = sum(quantities)
+    check(net, 0)
     roller.roll()
-    if short == -2:
-        for index, (remaining, moved) in enumerate(
-            ((0, 1), (-1, 2), (-2, 3), (-1, 2), (0, 1))
-        ):
-            assert await wait_for_condition(
-                lambda: any(
-                    isinstance(t.contract, ibi.Bag) and not t.isDone()
-                    for t in controller.trades
-                )
-            )
-            combo = next(
-                t
-                for t in controller.trades
-                if isinstance(t.contract, ibi.Bag) and not t.isDone()
-            )
-            apply_fill(book, combo, 1, f"leg-{index}")
-            check(remaining, moved)
-    else:
-        check(0, 0)
-        assert not any(isinstance(t.contract, ibi.Bag) for t in controller.trades)
+    if net:
+        (combo,) = controller.trades
+        assert isinstance(combo.contract, ibi.Bag)
+        assert combo.order.action == ("BUY" if net > 0 else "SELL")
+        assert combo.order.totalQuantity == abs(net)
+        info = book.orders.by_id(combo.order.orderId)
+        assert info.signal_key is info.position_id is info.contract_spec_key is None
+        assert [m["filled_quantity"] for m in info.params["roll_signals"]] == list(
+            quantities
+        )
+        for i in range(1, abs(net) + 1):
+            apply_fill(book, combo, 1, f"leg-{i}")
+            moved = i if net > 0 else -i
+            check(net - moved, moved)
     assert await wait_for_condition(
         lambda: book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
     )
-    check(0, 3 + short)
+    check(0, net)
+    assert len(quotes) == int(net == 0)
+    assert sum(isinstance(t.contract, ibi.Bag) for t in controller.trades) == int(
+        bool(net)
+    )
+    for key, quantity in zip(("alpha", "beta"), quantities):
+        held = book.positions.for_signal(key)
+        assert (held.contract, held.filled_quantity) == (active, quantity)
+        (stop,) = book.orders.active(signal_key=key)
+        assert stop.signed_total_quantity == -quantity
 
 
 @pytest.mark.parametrize("side,spread", [("SELL", 1.25), ("BUY", -1.25)])
@@ -1333,31 +1302,6 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     assert new.trailStopPrice == spread and new.adjustedTrailingAmount == 1.5
     assert new.lmtPrice == ibi.util.UNSET_DOUBLE and new.lmtPriceOffset == 0.25
     assert original.triggerPrice == 5 and original.trailStopPrice == 0
-
-
-@pytest.mark.parametrize("direction", [-1, 1])
-def test_same_sign_allocation_skips_search_only_for_matching_net(
-    monkeypatch, direction
-):
-    from haymaker.components.execution import future_roll
-
-    holdings = [
-        RollHolding(
-            contract=future(1, "NG1"),
-            filled_quantity=direction,
-            execution_model_name="model",
-            signal_key=str(i),
-        )
-        for i in range(10)
-    ]
-    select = SignalFutureRollExecutor._physical_signals
-    assert select(holdings, total=direction) == {"0"}
-
-    def forbidden(*args):
-        pytest.fail("one-sided net requires no subset search")
-
-    monkeypatch.setattr(future_roll, "combinations", forbidden)
-    assert select(holdings) == {str(i) for i in range(10)}
 
 
 def test_restart_registered_profit_without_stop(

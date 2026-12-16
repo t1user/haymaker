@@ -324,7 +324,8 @@ and distinguish pre-existing failures from regressions.
 - Both execution modes store signed `Position` values on their execution owners.
   Query `book.positions.filled_quantity(contract)` or `by_contract()` for physical
   net exposure. Only unfinished signal rolls substitute participant baselines
-  and signed endpoint movements. Preserve unrelated holders. Never rebuild
+  and one pair of signed endpoint movements per group. Preserve unrelated
+  holders. Never rebuild
   holdings from order history or persist a second aggregate.
   Bind contract targets and orders to explicit registry membership. Use both
   endpoints for BAGs. After composition publish the registered mode through
@@ -332,7 +333,9 @@ and distinguish pre-existing failures from regressions.
   Reject identity conflicts before strategy execution.
   Save initial protection inputs and stop registration with the corresponding
   order evidence. Keep unfinished signal roll movements in RollState, including
-  blocked rolls. Use the current participant and generation for order attribution.
+  blocked rolls. Match the BAG to the frozen group independently of the
+  participant cursor. Use that cursor for replacement exits only. Reject
+  unfinished records with the former per-participant movements.
   Confirm cancellations before releasing old protection and persist contract
   target transfers with roll completion. See the components guide for sequencing.
   Move a satisfied signal target, its holding and cumulative protection

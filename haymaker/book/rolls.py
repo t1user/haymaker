@@ -151,11 +151,6 @@ class RollParticipant:
             non-trading signal records a position that closed while waiting.
         signal_key: Signal execution identity in signal execution mode.
         position_id: Optional signal execution position identity.
-        requires_trade: Whether this participant supplies the physical BAG
-            order. Offset logical signals may require only price adjustment and
-            protection replacement.
-        old_movement: Signed execution quantity on the original Contract.
-        new_movement: Signed execution quantity on the destination Contract.
 
     A signal identifies a signal execution position; absence denotes contract mode.
     """
@@ -164,9 +159,6 @@ class RollParticipant:
     filled_quantity: float
     signal_key: str | None = None
     position_id: str | None = None
-    requires_trade: bool = True
-    old_movement: float = 0
-    new_movement: float = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -183,18 +175,8 @@ class RollParticipant:
             "filled_quantity",
             finite_number(self.filled_quantity, "filled_quantity"),
         )
-        if not self.filled_quantity and (
-            self.signal_key is None or self.requires_trade
-        ):
-            raise ValueError(
-                "Zero roll filled_quantity is only valid for a skipped signal"
-            )
-        if not isinstance(self.requires_trade, bool):
-            raise TypeError("requires_trade must be a bool")
-
-    def _balanced(self) -> bool:
-        expected = self.filled_quantity if self.requires_trade else 0
-        return self.old_movement == -expected and self.new_movement == expected
+        if not self.filled_quantity and self.signal_key is None:
+            raise ValueError("Only signals closed while waiting may have zero quantity")
 
     def encode(self) -> dict[str, Any]:
         """Serialize one roll participant without losing position attribution."""
@@ -203,14 +185,15 @@ class RollParticipant:
             "filled_quantity": self.filled_quantity,
             "signal_key": self.signal_key,
             "position_id": self.position_id,
-            "requires_trade": self.requires_trade,
-            "old_movement": self.old_movement,
-            "new_movement": self.new_movement,
         }
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> RollParticipant:
         """Restore and validate a persisted participant."""
+        if any(
+            key in data for key in ("requires_trade", "old_movement", "new_movement")
+        ):
+            raise ValueError("Settle unfinished participant-based rolls before upgrade")
         if "target_key" in data:
             raise ValueError("Old keyed roll schema requires standalone conversion")
         return cls(
@@ -218,9 +201,6 @@ class RollParticipant:
             filled_quantity=float(data["filled_quantity"]),
             signal_key=data.get("signal_key"),
             position_id=data.get("position_id"),
-            requires_trade=bool(data.get("requires_trade", True)),
-            old_movement=finite_number(data["old_movement"], "old_movement"),
-            new_movement=finite_number(data["new_movement"], "new_movement"),
         )
 
 
@@ -255,6 +235,8 @@ class RollState:
         old_contract: Concrete held Future being left.
         new_contract: Concrete policy-selected Future being entered.
         participants: Frozen logical holdings included in this operation.
+        old_movement: Signed group execution quantity on the original expiry.
+        new_movement: Signed group execution quantity on the destination expiry.
         generation: Unique identity shared with orders submitted for this roll.
         protection_terms: Working exits captured before cancellation. An empty
             mapping means there are no exits to copy after movement.
@@ -286,6 +268,8 @@ class RollState:
     old_contract: ibi.Future
     new_contract: ibi.Future
     participants: Sequence[RollParticipant]
+    old_movement: float = 0
+    new_movement: float = 0
     generation: str = field(default_factory=lambda: uuid4().hex)
     protection_terms: Mapping[str, ProtectionTerms] = field(default_factory=dict)
     target_transfers: Sequence[ContractTarget] = ()
@@ -341,6 +325,10 @@ class RollState:
             for p in participants
         ):
             raise ValueError("Roll participant attribution does not match mode")
+        if self.mode is ExecutionMode.SIGNAL and len(
+            {p.signal_key for p in participants}
+        ) != len(participants):
+            raise ValueError("Duplicate signal in roll")
         transfers = tuple(self.target_transfers)
         if not all(isinstance(target, ContractTarget) for target in transfers):
             raise TypeError("target_transfers must contain ContractTarget values")
@@ -370,6 +358,8 @@ class RollState:
                 not isinstance(value, int) or isinstance(value, bool) or value <= 0
             ):
                 raise ValueError(f"{name} must be None or a positive integer")
+        for name in ("old_movement", "new_movement"):
+            object.__setattr__(self, name, finite_number(getattr(self, name), name))
         if self.reference_price is not None:
             object.__setattr__(
                 self,
@@ -384,6 +374,19 @@ class RollState:
             )
         aware_datetime(self.created_at, "created_at")
         aware_datetime(self.updated_at, "updated_at")
+
+    @property
+    def net_quantity(self) -> float:
+        """Return the signed spread size of this generation's logical holdings."""
+        return sum((p.filled_quantity for p in self.participants), 0.0)
+
+    def _balanced(self) -> bool:
+        quantity = self.net_quantity
+        return self.old_movement == -quantity and self.new_movement == quantity
+
+    def _bag_owner(self) -> RollParticipant | None:
+        held = [p for p in self.participants if p.filled_quantity]
+        return held[0] if len(held) == 1 else None
 
     @property
     def current_participant(self) -> RollParticipant | None:
@@ -405,6 +408,8 @@ class RollState:
             self,
             participants=(),
             participant_index=0,
+            old_movement=0,
+            new_movement=0,
             target_transfers=(),
             protection_terms={},
             replacement_filled=False,
@@ -432,22 +437,31 @@ class RollState:
             "old_contract": self.old_contract,
             "new_contract": self.new_contract,
         }
-        members = [
-            dict(
-                signal_key=p.signal_key,
-                position_id=p.position_id,
-                execution_model_name=p.execution_model_name,
-                filled_quantity=p.filled_quantity,
-            )
-            for p in self.participants
-            if p.signal_key and p.filled_quantity
-        ]
-        if len(members) > 1:
+        owner = self._bag_owner()
+        if owner is None:
             del params["roll_participant"]
-            params["roll_signals"] = members
+            params["roll_signals"] = [
+                p.encode() for p in self.participants if p.filled_quantity
+            ]
+        else:
+            params["roll_participant"] = self.participants.index(owner)
         return params
 
     def _matches(self, info: OrderInfo, role: str) -> bool:
+        if role == "ROLL":
+            owner = self._bag_owner()
+            return (
+                info.role == role
+                and self.roll_order_id in (None, info.orderId)
+                and isinstance(info.trade.contract, ibi.Bag)
+                and info.execution_model_name == self.executor_name
+                and info.signal_key == (owner.signal_key if owner else None)
+                and info.position_id == (owner.position_id if owner else None)
+                and info.signed_total_quantity == self.net_quantity
+                and all(info.params.get(k) == v for k, v in self._bag_params().items())
+                and ("roll_signals" in info.params) == (owner is None)
+                and ("roll_participant" in info.params) == (owner is not None)
+            )
         participant = self.current_participant
         if (
             not participant
@@ -460,13 +474,6 @@ class RollState:
             or info.position_id != participant.position_id
         ):
             return False
-        if role == "ROLL":
-            return (
-                info.execution_model_name == self.executor_name
-                and info.params.get("old_contract") == self.old_contract
-                and info.params.get("new_contract") == self.new_contract
-                and isinstance(info.trade.contract, ibi.Bag)
-            )
         return (
             info.execution_model_name == participant.execution_model_name
             and info.trade.contract == self.new_contract
@@ -546,59 +553,43 @@ class RollState:
         raise ValueError("Ambiguous roll replacement")
 
     def _with_bag(self, info: OrderInfo) -> RollState:
-        """Replace one participant's contribution, including late explicit legs."""
-        index = info.params.get("roll_participant")
-        if (
-            info.params.get("roll_generation") != self.generation
-            or not isinstance(index, int)
-            or not 0 <= index <= self.participant_index
-        ):
+        """Replace both endpoint movements without changing the exit cursor."""
+        if info.params.get("roll_generation") != self.generation:
             return self
-        if index < self.participant_index:
-            # Earlier participants can still receive explicit legs after the
-            # aggregate BAG. Keep the current cursor and spread untouched.
-            prior = replace(self, participant_index=index)
-            if not prior._matches(info, "ROLL"):
-                raise ValueError("Inconsistent prior roll order")
-        elif not self._matches(info, "ROLL") or self.roll_order_id not in (
-            None,
-            info.orderId,
-        ):
-            raise ValueError("Inconsistent current roll order")
-        participant = self.participants[index]
-        if (
-            not participant.requires_trade
-            or participant.filled_quantity != info.signed_total_quantity
-        ):
-            raise ValueError("Invalid roll participant size or direction")
-        old_leg, new_leg = roll_movements(info)
-        participants = list(self.participants)
-        participants[index] = replace(
-            participant, old_movement=old_leg, new_movement=new_leg
-        )
-        if index != self.participant_index:
-            return replace(self, participants=participants)
+        if not self._matches(info, "ROLL"):
+            raise ValueError("Inconsistent group roll order")
+        old, new = roll_movements(info)
         stage = self.stage
-        price = self.reference_price
-        if stage in {
-            FutureRollStage.PLANNED,
-            FutureRollStage.SUBMITTING_ROLL,
-            FutureRollStage.ROLL_ORDER_ACTIVE,
-            FutureRollStage.ROLL_FILLED,
-        }:
+        if stage in {FutureRollStage.PLANNED, FutureRollStage.SUBMITTING_ROLL}:
             stage = FutureRollStage.ROLL_ORDER_ACTIVE
-            if participants[index]._balanced() and not (
-                info.execution_gap() or info.discrepancy or info.review_reason
-            ):
-                _, price = execution_totals(info.report_trade())
-                stage = FutureRollStage.ROLL_FILLED
-        return replace(
+        state = replace(
             self,
-            participants=participants,
-            roll_order_id=info.orderId,
             stage=stage,
-            reference_price=price,
+            roll_order_id=info.orderId,
+            old_movement=old,
+            new_movement=new,
         )
+        if stage is FutureRollStage.BLOCKED:
+            return state
+        if (
+            not state._balanced()
+            or info.execution_gap()
+            or info.discrepancy
+            or info.review_reason
+        ):
+            return state
+        _, price = execution_totals(info.report_trade())
+        if state.reference_price is not None and price != state.reference_price:
+            return replace(
+                state,
+                stage=FutureRollStage.BLOCKED,
+                failure_reason="Conflicting roll execution price",
+            )
+        if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
+            return replace(
+                state, stage=FutureRollStage.ROLL_FILLED, reference_price=price
+            )
+        return state
 
     def encode(self) -> dict[str, Any]:
         """Serialize the complete roll checkpoint and nested recovery records."""
@@ -615,6 +606,14 @@ class RollState:
             "old_contract": tree(self.old_contract),
             "new_contract": tree(self.new_contract),
             "participants": [participant.encode() for participant in self.participants],
+            **(
+                {}
+                if self.stage is FutureRollStage.COMPLETE
+                else {
+                    "old_movement": self.old_movement,
+                    "new_movement": self.new_movement,
+                }
+            ),
             "target_transfers": [t.encode() for t in self.target_transfers],
             "participant_index": self.participant_index,
             "occurrence_keys": list(self.occurrence_keys),
@@ -633,8 +632,16 @@ class RollState:
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> RollState:
-        """Restore a current roll checkpoint, including its pending transfers."""
+        """Restore group movements, refusing ambiguous unfinished older records."""
+        stage = FutureRollStage(str(data["stage"]))
+        if (
+            stage is not FutureRollStage.COMPLETE
+            and not {"old_movement", "new_movement"} <= data.keys()
+        ):
+            raise ValueError("Settle unfinished participant-based rolls before upgrade")
         return cls(
+            old_movement=data.get("old_movement", 0),
+            new_movement=data.get("new_movement", 0),
             series_key=str(data["series_key"]),
             generation=non_empty_string(data["generation"], "generation"),
             protection_terms={
@@ -655,7 +662,7 @@ class RollState:
             participant_index=int(data.get("participant_index", 0)),
             occurrence_keys=tuple(data.get("occurrence_keys", ())),
             completed_occurrences=tuple(data.get("completed_occurrences", ())),
-            stage=FutureRollStage(str(data["stage"])),
+            stage=stage,
             roll_order_id=data.get("roll_order_id"),
             old_protection_order_ids=tuple(data.get("old_protection_order_ids", ())),
             replacement_filled=data["replacement_filled"],

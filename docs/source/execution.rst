@@ -794,9 +794,16 @@ limit), but does not wait for standing protective stop/take-profit orders.
 
 :class:`~haymaker.components.SignalFutureRollExecutor` preserves
 ``signal_key`` and ``position_id`` while processing logical positions serially.
-Because IB exposes only the account net, offsetting logical signals are assigned
-deterministically to physical BAG work or to an observed spread-price
-adjustment. After the spread fills, the executor saves the working exits
+The executor sums the signed quantities of signals due for the same pair of
+expiries. It buys one spread order for a positive sum and sells for a negative
+sum. For example, +3 and −2 require a BUY of 1. The two signals keep their
+full sizes and separate exits. Opted-out holdings count toward the broker
+comparison on both expiries and stay in place.
+
+A nonempty group with zero net uses one observed spread price. If all signals
+closed while waiting, the group finishes without a quote or order. A traded
+group uses the same quantity-weighted execution price for every holding.
+Partial fills delay all transfers. The executor saves the working exits
 and waits for confirmed cancellation before moving the logical holding.
 It copies the stop first if present. A lone take-profit gets its own fresh
 OCA group. An established holding without exits rolls without submitting
@@ -820,15 +827,15 @@ when IB supplies it. Book keeps the original entry price and a cumulative
 signed adjustment. To recover entry-relative terms, calculate the original
 leg first, then translate its absolute prices by that adjustment.
 
-Before submitting work, bracket rolling waits for OPEN/CLOSE orders of all
-unprocessed signals, then refreshes their quantities and net allocation from
+Before submitting work, bracket rolling waits for OPEN, CLOSE and emergency
+orders of all participants, then refreshes their quantities together from
 Book. If an OPEN finishes while the roll waits, the model installs its
 initial stop on the held Contract. The roll verifies that stop before
 submitting the spread, including after offline recovery.
 Positions that closed while waiting are skipped; changed position identity
-blocks before submission. Completed logical offsets are preserved; if changed
-remaining quantities cannot represent that offset safely, the roll blocks for
-review instead of submitting an inconsistent BAG.
+blocks before submission. Once submitted, the group stays fixed through
+restarts and target changes. A cancelled partial requires review. Check
+actual executions on both expiries before resolving it offline.
 
 Book records the roll generation on each spread and replacement. A single
 signal keeps its signal key and position ID. A shared spread records each
@@ -890,6 +897,17 @@ the working remainder and the accepted target before resuming.
 .. autoclass:: haymaker.components.RollParticipant
 
 .. autoclass:: haymaker.book.rolls.ProtectionTerms
+
+Custom executors keep logical quantities on ``RollParticipant`` and signed
+``old_movement`` and ``new_movement`` on ``RollState``. The participant
+cursor tracks exit transfers. The group retains its order ID and price.
+
+Settle earlier rolls and drain Book writes before upgrading. Startup
+rejects unfinished records with participant-level movements, including
+blocked rolls. Released schedule markers remain compatible. Before rollback,
+settle new rolls and shared orders including outstanding fees, drain writes
+and verify broker positions on both expiries. Recover interrupted work with
+the version that created it. Preserve all roll and order evidence.
 
 .. autoclass:: haymaker.components.RollState
 

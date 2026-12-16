@@ -354,6 +354,7 @@ class OrderInfo:
     clientId: int = field(init=False)
     permId: int = field(init=False)
     orderRef: str = field(init=False)
+    _roll_size: tuple[str, float] | None = field(default=None, init=False, repr=False)
     _persistence_priority: int = field(default=0, repr=False)
     _captured_status: ibi.OrderStatus | None = field(
         default=None, init=False, repr=False
@@ -373,6 +374,8 @@ class OrderInfo:
             self.observed_quantity(self.trade),
         )
         self.role = non_empty_string(self.role, "role")
+        if self.role == "ROLL":
+            self._roll_size = order.action, order.totalQuantity
         aware_datetime(self.submitted_at, "submitted_at")
         self.execution_model_name = non_empty_string(
             self.execution_model_name, "execution_model_name"
@@ -425,7 +428,16 @@ class OrderInfo:
     def observe_trade(self, trade: ibi.Trade) -> float:
         """Supply the resident size for a sparse completed order before rebinding."""
         if trade.isDone() and trade.order.totalQuantity == 0:
-            trade.order.totalQuantity = self.trade.order.totalQuantity
+            trade.order.totalQuantity = (
+                self._roll_size[1]
+                if self._roll_size
+                else self.trade.order.totalQuantity
+            )
+        if (
+            self._roll_size
+            and (trade.order.action, trade.order.totalQuantity) != self._roll_size
+        ):
+            raise OrderIdentityError("Changed roll order size or side")
         observed = self.observed_quantity(trade)
         if self.required_quantity > trade.order.totalQuantity:
             raise ValueError("Order size below verified filled quantity")

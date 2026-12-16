@@ -246,6 +246,7 @@ def read_positions(saver) -> dict[int, float] | None:
                     else owner["pending_contract"]["Future"]["conId"]
                 )
                 totals[logical] -= part["filled_quantity"]
-            totals[old] += part["filled_quantity"] + part["old_movement"]
-            totals[new] += part["new_movement"]
+            totals[old] += part["filled_quantity"]
+        totals[old] += doc["old_movement"]
+        totals[new] += doc["new_movement"]
     return {key: value for key, value in totals.items() if value}

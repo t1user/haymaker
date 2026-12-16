@@ -638,10 +638,9 @@ class PositionStore:
                     and current.position_id in (None, participant.position_id)
                 ):
                     totals[current.contract] -= participant.filled_quantity
-                totals[roll.old_contract] += (
-                    participant.filled_quantity + participant.old_movement
-                )
-                totals[roll.new_contract] += participant.new_movement
+                totals[roll.old_contract] += participant.filled_quantity
+            totals[roll.old_contract] += roll.old_movement
+            totals[roll.new_contract] += roll.new_movement
         return {contract: quantity for contract, quantity in totals.items() if quantity}
 
     def blocked_direction(self, signal_key: str) -> Literal[-1, 1] | None:

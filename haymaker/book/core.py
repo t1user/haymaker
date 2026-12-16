@@ -766,7 +766,7 @@ class Book:
             or not participant
             or not participant.signal_key
             or not participant.position_id
-            or not participant._balanced()
+            or not roll._balanced()
             or roll.reference_price is None
         ):
             raise ValueError("Invalid signal roll transfer")

@@ -190,7 +190,7 @@ class FutureRoller:
                 continue
             planned = by_contract[endpoints]
             old_holdings = [holding for holding, _ in planned]
-            if not self._broker_quantity_matches(old_contract):
+            if not all(self._broker_quantity_matches(c) for c in endpoints):
                 log.info(
                     "Roll deferred pending position reconciliation for %s",
                     old_contract.localSymbol,

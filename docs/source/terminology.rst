@@ -41,7 +41,10 @@ mechanisms; ``BracketExecutionModel`` and ``SerialTargetExecutionModel`` retain
 those mechanism-specific names. Models declare ``ExecutionMode.SIGNAL`` or
 ``ExecutionMode.CONTRACT``; Controller enforces this choice at model registration.
 Futures rolling uses the same mode; the corresponding roll executors are
-``SignalFutureRollExecutor`` and ``ContractFutureRollExecutor``.
+``SignalFutureRollExecutor`` and ``ContractFutureRollExecutor``. A signal
+roll groups eligible holdings moving between the same two expiries. Their
+signed sum determines the spread order. Physical exposure also includes
+unrelated holdings on each expiry.
 
 A **contract specification**, ``contract_spec``, is the user's instrument
 declaration, potentially unqualified. Constructing an Atom with ``contract=...``

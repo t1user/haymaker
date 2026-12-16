@@ -225,16 +225,16 @@ a shared Portfolio or make execution models own contract allocation policy.
   may send the BAG after acknowledgement. Recheck connection generation,
   reset, safety and holdings. Losing the continuation before registration
   requires review. Never retry by matching spread size or broker net.
-- Signal rolls preserve signal/position_id and move broker-net exposure.
-  Refresh all unprocessed position quantities/identities after OPEN/CLOSE work
-  and accounting settle. During WAITING_FOR_ACTIVE_WORK, install the initial
-  stop for a completed entry on the old Contract and verify it before moving
-  the holding. Skip flattened signals without losing completed logical
-  offsets. Block replaced positions or impossible net allocations before trading.
-- Register each BAG and replacement with its roll generation and participant
-  in one Book operation. Keep signed movements per participant. Explicit legs
-  supersede the BAG fallback. Require balanced movements before advancement.
-  Preserve movements on BLOCKED and exclude completed rolls from accounting.
+- Wait for all participating adjustments. Verify the initial stop on the
+  old Contract after a waiting OPEN. Refresh all holdings together and
+  block replaced positions. Submit one BAG for the signed sum of eligible
+  quantities. A zero net needs one quote unless every signal is flat.
+  Compare both endpoints including unrelated and opted-out holders.
+- Freeze identities and sizes on submission. Keep one BAG ID, spread and
+  pair of signed movements on RollState across every transfer. Explicit
+  legs supersede the BAG fallback. Pause transfers until balanced and
+  preserve movements on BLOCKED. Use the cursor only to transfer each
+  holding and its own full-size exits. Never re-net a partial group.
 - Save old exit terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
   Release temporary state with final target transfers and retain schedule markers.
