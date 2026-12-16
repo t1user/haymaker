@@ -167,7 +167,7 @@ class SyncCoordinator:
         if position_snapshot.status is BrokerPositionStatus.REQUEST_UNAVAILABLE:
             self.request_restart = True
             return False
-        if self.controller.sync_interrupted() is not None:
+        if self.controller.comparison_interrupted() is not None:
             return False
         changed = before != book.mutation_number
         self.controller.verify_broker_account(position_snapshot.positions)
@@ -205,7 +205,7 @@ class SyncCoordinator:
             ) from exc
         if reason := book.safety.review_reason:
             raise SyncBrokenStateError(reason)
-        if self.controller.sync_interrupted() is not None:
+        if self.controller.comparison_interrupted() is not None:
             return False
         if order_sync.unresolved or order_sync.terminal_gaps:
             for gap in order_sync.terminal_gaps:
@@ -317,7 +317,9 @@ class SyncCoordinator:
         except BracketSyncError as exc:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
         self.needs_snapshot = not settled or before != book.mutation_number
-        return not self.needs_snapshot and self.controller.sync_interrupted() is None
+        return (
+            not self.needs_snapshot and self.controller.comparison_interrupted() is None
+        )
 
     async def _request_completed(self) -> bool:
         """Keep the response for a fresh pass if a callback changed Book."""
@@ -328,13 +330,15 @@ class SyncCoordinator:
                 self.controller.broker_request_timeout,
             )
         except Exception:
-            if self.controller.sync_interrupted() is not None:
+            if self.controller.comparison_interrupted() is not None:
                 return False
             log.warning("Completed-order history unavailable")
             self.request_restart = True
             return False
         self.needs_snapshot = before != self.controller.book.mutation_number
-        return not self.needs_snapshot and self.controller.sync_interrupted() is None
+        return (
+            not self.needs_snapshot and self.controller.comparison_interrupted() is None
+        )
 
     async def _recover_flex(self) -> None:
         controller = self.controller
@@ -430,7 +434,7 @@ class SyncCoordinator:
             log.warning("Execution history unavailable")
             self.request_restart = True
             return
-        if self.controller.sync_interrupted() is None:
+        if self.controller.comparison_interrupted() is None:
             self.controller.verify_broker_account(positions, fills)
             self.refreshed = True
 

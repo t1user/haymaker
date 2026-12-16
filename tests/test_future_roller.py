@@ -137,6 +137,12 @@ class FakeController:
         self.broker_generation += 1
         self.broker_ready = False
 
+    def execution_changed(self) -> None:
+        pass
+
+    def request_reconciliation(self) -> None:
+        self.sync_requested = True
+
     def request_position_sync(self) -> None:
         self.sync_requested = True
 

@@ -375,6 +375,7 @@ class FutureRoller:
                 self.controller.request_position_sync()
             else:
                 loop.call_soon(self.roll)
+                self.controller.execution_changed()
 
     def __repr__(self) -> str:
         return (

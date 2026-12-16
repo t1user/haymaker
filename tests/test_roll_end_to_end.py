@@ -1284,8 +1284,7 @@ async def test_group_supersession_waits_for_both_exit_transfers(rolling, monkeyp
         assert runtime.book.protection.for_signal(key).protection_inputs == {"atr": 5}
     assert len(broker.submitted) == 13 and not checks
     await broker.fill(combo, 2, price=1.75)
-    await controller._extra_sync
-    assert checks == [(active, active)]
+    assert not checks and controller.execution_in_progress
     close = broker.submitted[-1]
     assert close.contract == active and close.order.orderType == "MKT"
     assert close.order.totalQuantity == 5
@@ -1297,6 +1296,10 @@ async def test_group_supersession_waits_for_both_exit_transfers(rolling, monkeyp
         assert runtime.book.protection.for_signal(key).protection_inputs == {"atr": 5}
     await broker.fill(close)
     assert broker.submitted[-1].contract == next_
+
+    await broker.fill(broker.submitted[-1])
+    await controller._extra_sync
+    assert checks == [(next_, active)]
 
 
 async def test_group_late_callback_and_fees_belong_to_previous_generation(

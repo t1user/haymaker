@@ -1335,6 +1335,11 @@ recover broker state. Known executions, including offline partial fills, are
 accounted before comparison. Decisions are deferred for Contracts with active
 OPEN, CLOSE, TARGET_ADJUSTMENT, or attributed roll orders. A pending roll plan
 alone does not excuse a mismatch. Standing protective orders do not defer it.
+Periodic checks and daily roll discovery wait for outstanding adjustments,
+deferred callbacks and roll execution. The first deferred request starts a
+``controller.broker_request_timeout`` timer. Expiry requests reconciliation
+without deciding whether an order succeeded. Explicit recovery remains available.
+
 Startup, reconnect, periodic checks and scheduled roll discovery use the same
 serialized reconciliation. The periodic interval defaults to 900 seconds.
 Controller combines extra checks after connectivity recovery or a suspected

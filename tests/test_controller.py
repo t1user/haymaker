@@ -3088,7 +3088,7 @@ async def test_reconciliation_requested_during_discovery(
     set_broker_state(controller, monkeypatch)
     calls = []
 
-    async def sync():
+    async def sync(**kwargs):
         calls.append("sync")
         return SyncOutcome.OK
 
@@ -3155,3 +3155,32 @@ async def test_adjustment_owners_after_terminal_eviction(controller_runtime, sus
         controller.suspend_broker_work()
     await asyncio.sleep(0)
     assert callbacks == ([] if suspend else ["model", "roll"])
+
+
+async def test_scheduled_sync_deadline_and_overlap(controller_runtime, monkeypatch):
+    _, controller, _ = controller_runtime
+    set_broker_state(controller, monkeypatch)
+    calls = []
+
+    async def sync(**kwargs):
+        calls.append(kwargs)
+        return SyncOutcome.OK
+
+    monkeypatch.setattr(controller, "sync", sync)
+    controller._adjustment_callbacks.update({1: {}, 2: {}})
+    controller.schedule_sync()
+    deadline = controller._deadline
+    controller.schedule_sync()
+    assert deadline is controller._deadline
+    deadline._run()
+    await controller._extra_sync
+    assert calls == [{}]
+    controller.schedule_sync()
+    controller._resume_adjustment(1)
+    await asyncio.sleep(0)
+    assert len(calls) == 1
+    controller._resume_adjustment(2)
+    await asyncio.sleep(0)
+    await controller._extra_sync
+    assert len(calls) == 2
+    assert controller._deadline is None

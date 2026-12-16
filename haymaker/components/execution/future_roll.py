@@ -273,7 +273,11 @@ class FutureRollExecutor(ABC):
             callback(*args)
             return
 
+        generation = self.controller.broker_generation
+
         def advance() -> None:
+            if generation != self.controller.broker_generation:
+                return
             try:
                 callback(*args)
             except Exception as exc:
@@ -306,6 +310,8 @@ class FutureRollExecutor(ABC):
             updated_at=datetime.now(timezone.utc),
         )
         self.book.update_roll(blocked)
+        if self.controller.broker_ready:
+            self.controller.request_reconciliation()
         log.critical(
             "Futures roll blocked for series %s: %s",
             state.series_key,
@@ -616,7 +622,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         """Pause the cursor if explicit legs supersede a complete aggregate."""
         info = self._roll_info(state)
         if info and (info.execution_gap() or info.discrepancy or info.review_reason):
-            self.controller.request_position_sync()
+            self.controller.request_reconciliation()
             return False
         if not state._balanced() or state.reference_price is None:
             self._block(state, "Signal roll lacks complete normalized Fill evidence")

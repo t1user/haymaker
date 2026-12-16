@@ -214,6 +214,9 @@ and distinguish pre-existing failures from regressions.
   not gateway process management. Route restart requests through it. An outage
   alone is not unsafe trading state; disable trading for failed recovery or
   confirmed unreconciled order/position safety problems.
+- Defer scheduled comparisons during adjustments and active roll execution.
+  Coalesce ticks until settlement or one broker request timeout. Keep explicit
+  recovery immediate. Recheck under the sync lock and after broker reads.
 - Timers for Controller sync and daily rolling are process-owned. Reconnects
   must not duplicate them. Component timeout lifetimes are described in the
   components guide.

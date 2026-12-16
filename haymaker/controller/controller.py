@@ -47,6 +47,7 @@ class SyncOutcome(Enum):
     OK = auto()
     FAILED = auto()
     ABORTED = auto()
+    DEFERRED = auto()
 
     def __bool__(self) -> bool:
         return self is SyncOutcome.OK
@@ -103,6 +104,9 @@ class Controller(Atom):
         default_factory=list, init=False, repr=False
     )
     _extra_sync: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _scheduled: bool = field(default=False, init=False)
+    _deadline: asyncio.TimerHandle | None = field(default=None, init=False)
+    _scheduled_generation: int | None = field(default=None, init=False)
     _sync_requested: bool = field(default=False, init=False)
     _roll_after_sync: bool = field(default=False, init=False)
     _sync_timer: ev.Timer | None = field(default=None, repr=False)
@@ -312,6 +316,8 @@ class Controller(Atom):
         """Defer roll discovery until reconciliation completes again."""
         self.broker_generation += 1
         self._sync_requested = self._roll_after_sync = False
+        self._scheduled = False
+        self._cancel_deadline()
         self._adjustment_callbacks.clear()
         self.book.release_signal()
         self._broker_ready = False
@@ -445,7 +451,7 @@ class Controller(Atom):
     def _ensure_runtime_timers_started(self) -> None:
         if self.sync_frequency and self._sync_timer is None:
             self._sync_timer = ev.Timer(self.sync_frequency)
-            self._sync_timer.connect(self.sync, error=self._log_event_error)
+            self._sync_timer.connect(self.schedule_sync, error=self._log_event_error)
         if self.health_check_frequency and self._health_check_timer is None:
             self._health_check_timer = ev.Timer(self.health_check_frequency)
             self._health_check_timer.connect(
@@ -457,17 +463,57 @@ class Controller(Atom):
     def roll_futures(self, *args: object) -> None:
         """Run one scheduled futures-roll discovery pass."""
 
-        if self.broker_ready:
+        if self._broker_ready or self._sync_lock.locked():
             self.request_position_sync()
+
+    @property
+    def execution_in_progress(self) -> bool:
+        """Return whether scheduled comparisons should wait for execution."""
+        return bool(
+            self._adjustment_callbacks
+            or self.book.orders.outstanding_adjustments()
+            or any(
+                not roll.terminal
+                and roll.stage.value not in {"PLANNED", "WAITING_FOR_ACTIVE_WORK"}
+                for roll in self.book.rolls.all(active_only=True)
+            )
+        )
+
+    def _cancel_deadline(self) -> None:
+        if self._deadline:
+            self._deadline.cancel()
+            self._deadline = None
+
+    def schedule_sync(self, *args: object) -> None:
+        """Combine timer ticks until the current execution settles."""
+        if self.sync_interrupted() is not None or self.reset or self.zero or self.nuke:
+            return
+        self._scheduled = True
+        self.execution_changed()
+
+    def execution_changed(self) -> None:
+        """Release one pending comparison when the last operation finishes."""
+        if not self._scheduled:
+            return
+        if self.execution_in_progress:
+            if self._deadline is None:
+                self._deadline = asyncio.get_running_loop().call_later(
+                    self.broker_request_timeout, self.request_reconciliation
+                )
+            return
+        self._start_sync()
 
     def request_position_sync(self) -> None:
         """Require reconciliation before scheduled roll discovery."""
         self._roll_after_sync = True
-        self.request_reconciliation()
+        self.schedule_sync()
 
     def request_reconciliation(self) -> None:
-        """Coalesce checks after a successful broker probe or suspected execution gap."""
+        """Request immediate recovery even during execution."""
         self._sync_requested = True
+        self._start_sync()
+
+    def _start_sync(self) -> None:
         if self._extra_sync is None or self._extra_sync.done():
             self._extra_sync = asyncio.create_task(
                 self._run_extra_sync(), name="controller-extra-sync"
@@ -475,20 +521,39 @@ class Controller(Atom):
 
     async def _run_extra_sync(self) -> None:
         try:
-            while self._sync_requested and not (self.reset or self.zero or self.nuke):
-                self._sync_requested = False
-                generation = self.broker_generation
-                if await self.sync() is not SyncOutcome.OK:
+            while (self._sync_requested or self._scheduled) and not (
+                self.reset or self.zero or self.nuke
+            ):
+                forced = self._sync_requested
+                if not forced and self.execution_in_progress:
+                    self.execution_changed()
                     return
+                discover = self._roll_after_sync
+                self._sync_requested = self._scheduled = self._roll_after_sync = False
+                generation = self.broker_generation
+                if forced:
+                    self._cancel_deadline()
+                result = (
+                    await self.sync()
+                    if forced
+                    else await self.sync(scheduled=generation)
+                )
                 if generation != self.broker_generation:
                     continue
-                if self._roll_after_sync:
-                    self._roll_after_sync = False
-                    self.future_roller.roll()
+                if result is SyncOutcome.DEFERRED:
+                    self._scheduled = True
+                    self._roll_after_sync |= discover
+                    continue
+                self._cancel_deadline()
+                if result is not SyncOutcome.OK:
+                    return
+                if discover:
+                    if self.execution_in_progress:
+                        self.request_position_sync()
+                    else:
+                        self.future_roller.roll()
         except Exception as exc:
             self.disable_trading(f"Reconciliation failed: {exc}")
-        finally:
-            self._sync_requested = self._roll_after_sync = False
 
     def schedule_future_roll(self) -> None:
         """Install the single app-lifetime daily UTC roll callback."""
@@ -505,15 +570,15 @@ class Controller(Atom):
         )
         self._future_roll_timer += self.roll_futures
 
-    async def sync(self, *args: object) -> SyncOutcome:
+    async def sync(self, *args: object, scheduled: int | None = None) -> SyncOutcome:
         """Run reconciliation unless supervisor marks the connection unavailable."""
 
         abort_event = self._sync_abort_event
         if abort_event is None:
-            return await self._sync()
+            return await self._sync(scheduled)
         if abort_event.is_set():
             return SyncOutcome.ABORTED
-        sync_task = asyncio.create_task(self._sync(), name="controller-sync")
+        sync_task = asyncio.create_task(self._sync(scheduled), name="controller-sync")
         abort_task = asyncio.create_task(
             abort_event.wait(), name="controller-sync-abort"
         )
@@ -540,14 +605,25 @@ class Controller(Atom):
                 return interrupted
         return outcome
 
-    async def _sync(self) -> SyncOutcome:
+    async def _sync(self, scheduled: int | None = None) -> SyncOutcome:
         # One broker position request and one safety decision at a time. A
         # later timer/reconnect must not resume recovery after a terminal fault.
         async with self._sync_lock:
             if self._trading_disabled:
                 return SyncOutcome.FAILED
-            outcome = await self._sync_attempts()
-        if outcome is SyncOutcome.OK:
+            if scheduled is not None and (
+                scheduled != self.broker_generation or self.execution_in_progress
+            ):
+                return SyncOutcome.DEFERRED
+            ready = self._broker_ready
+            self._scheduled_generation = scheduled
+            try:
+                outcome = await self._sync_attempts()
+            finally:
+                self._scheduled_generation = None
+            if outcome is SyncOutcome.DEFERRED and scheduled == self.broker_generation:
+                self._broker_ready = ready
+        if outcome in (SyncOutcome.OK, SyncOutcome.DEFERRED):
             for order_id in tuple(self._adjustment_callbacks):
                 self._resume_adjustment(order_id)
         return outcome
@@ -562,6 +638,15 @@ class Controller(Atom):
             return SyncOutcome.FAILED
         return None
 
+    def comparison_interrupted(self) -> SyncOutcome | None:
+        """Discard a scheduled observation if execution started during a read."""
+        if self._scheduled_generation is not None and (
+            self._scheduled_generation != self.broker_generation
+            or self.execution_in_progress
+        ):
+            return SyncOutcome.DEFERRED
+        return self.sync_interrupted()
+
     async def _sync_attempts(self) -> SyncOutcome:
         """Retry transient broker state and latch terminal reconciliation faults."""
         self._broker_ready = False
@@ -572,7 +657,7 @@ class Controller(Atom):
         while remaining > 0:
             attempt += 1
             log.debug("Sync attempt %s/%s", attempt, attempt + remaining - 1)
-            interrupted = self.sync_interrupted()
+            interrupted = self.comparison_interrupted()
             if interrupted is not None:
                 return interrupted
             remaining -= 1
@@ -581,7 +666,7 @@ class Controller(Atom):
             )
             try:
                 complete = await coordinator.run()
-                interrupted = self.sync_interrupted()
+                interrupted = self.comparison_interrupted()
                 if interrupted is not None:
                     return interrupted
                 if complete:
@@ -851,6 +936,7 @@ class Controller(Atom):
                 trade.order.orderId,
             )
             return
+        self.execution_changed()
         # Synchronous retirement can detach the cancelledEvent listener.
         if trade.orderStatus.status in {"Cancelled", "ApiCancelled"}:
             self._resume_adjustment(trade.order.orderId)
@@ -987,9 +1073,12 @@ class Controller(Atom):
         if order_id not in self._adjustment_callbacks:
             return
 
+        generation = self.broker_generation
+
         def resume() -> None:
             if (
-                self._trading_disabled
+                generation != self.broker_generation
+                or self._trading_disabled
                 or self._sync_lock.locked()
                 or self.reset
                 or self.zero
@@ -1017,6 +1106,7 @@ class Controller(Atom):
             resume()
         else:
             loop.call_soon(resume)
+            loop.call_soon(self.execution_changed)
 
     def _schedule_manual_check(self, info: OrderInfo) -> None:
         close = self.book.safety.for_contract(info.trade.contract)
