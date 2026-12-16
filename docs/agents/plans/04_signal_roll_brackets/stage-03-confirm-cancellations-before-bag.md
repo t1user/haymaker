@@ -131,3 +131,9 @@ record the sequence of writer confirmations, broker calls and callbacks.
   policy. Check each original role combination, both directions, TRAIL,
   unchanged prices and targets, and no new spread. Repeat with a conflicting
   fill, a changed position, a failed restoration and an uncertain submission.
+
+## Implementation notes
+
+The signal executor checks the broker generation after each cancel
+and after BAG submission. A synchronous disconnect can invalidate the
+rest of a batch before the next event-loop turn.

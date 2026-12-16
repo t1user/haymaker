@@ -69,3 +69,9 @@ Exercise the real Controller and Book in `tests/test_book.py`,
 - Restore a saved rejection and one registered bracket on the old expiry.
   Verify that the original cancelled ID and the new working ID stay
   distinct and that neither can satisfy a destination order check.
+
+## Implementation notes
+
+RollState.brackets holds each participant's RollBrackets. Recovery
+requires the saved OCA identity and phase flags. Generating new values
+on decode could misidentify an accepted order after a restart.

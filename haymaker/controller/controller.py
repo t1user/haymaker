@@ -18,7 +18,7 @@ import ib_insync as ibi
 
 from haymaker import misc
 from haymaker.base import Atom
-from haymaker.book import OrderInfo, RollState
+from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import OrderIdentityError
@@ -490,8 +490,17 @@ class Controller(Atom):
             self._adjustment_callbacks
             or self.book.orders.outstanding_adjustments()
             or any(
+                info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+                and info.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
+                for info in self.book.orders.query()
+            )
+            or any(
                 not roll.terminal
-                and roll.stage.value not in {"PLANNED", "WAITING_FOR_ACTIVE_WORK"}
+                and roll.stage
+                not in {
+                    FutureRollStage.PLANNED,
+                    FutureRollStage.WAITING_FOR_ACTIVE_WORK,
+                }
                 for roll in self.book.rolls.all(active_only=True)
             )
         )

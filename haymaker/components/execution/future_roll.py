@@ -589,12 +589,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._observe_bag(state)
             return
-        if state.stage is FutureRollStage.ROLL_FILLED and not self._ready_to_transfer(
-            state
-        ):
-            return
         if state.stage is FutureRollStage.ROLL_FILLED:
-            self._after_roll_fill(state)
+            if self._ready_to_transfer(state):
+                self._after_roll_fill(state)
             return
         if state.stage is FutureRollStage.LOADING_REFERENCE_PRICE:
             self._request_reference_price(state)
@@ -635,6 +632,13 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if not state._balanced() or state.reference_price is None:
             self._block(state, "Signal roll lacks complete normalized Fill evidence")
             return False
+        if (
+            state.roll_order_id
+            and self.book.orders.by_id(state.roll_order_id)
+            and not info
+        ):
+            self._block(state, "Conflicting registered roll identity")
+            return False
         return True
 
     def _checkpoint_submission(self, state: RollState) -> None:
@@ -668,7 +672,16 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if generation != self.controller.broker_generation:
             return
         if self._unchanged(state) and state._cancelled():
+            if any(
+                self.controller.trader.position_for_contract(c)
+                != self.book.positions.filled_quantity(c)
+                for c in (state.old_contract, state.new_contract)
+            ):
+                self._block(state, "Broker position changed during BAG checkpoint")
+                return
             self._submit_roll(state)
+            if generation != self.controller.broker_generation:
+                return
             current = self.book.rolls.for_series(state.series_key)
             if current and current.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
                 self._observe_bag(current)
@@ -909,9 +922,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
         )
 
-    def _held(
-        self, state: RollState, member: RollParticipant, contract: ibi.Contract
-    ) -> bool:
+    def _held(self, member: RollParticipant, contract: ibi.Contract) -> bool:
         key = member.signal_key or ""
         position = self.book.positions.for_signal(key)
         return bool(
@@ -947,7 +958,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             exits = self.book.orders.unsettled_exits(key)
             if (
                 not position
-                or not self._held(state, member, state.old_contract)
+                or not self._held(member, state.old_contract)
                 or not compatible_exits(position, exits)
                 or any(
                     info.fills
@@ -1034,7 +1045,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             group = state.brackets.get(key)
             if (
                 not group
-                or not self._held(state, p, state.old_contract)
+                or not self._held(p, state.old_contract)
                 or any(
                     info.orderId not in group.pending
                     for info in self.book.orders.unsettled_exits(key)
@@ -1090,6 +1101,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _continue_cancellation(self, state: RollState) -> None:
         if not self._unchanged(state):
             return
+        generation = self.controller.broker_generation
         for group in state.brackets.values():
             for order_id in group.pending:
                 if (
@@ -1110,7 +1122,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     self.controller.cancel(info.trade)
                 current = self.book.rolls.for_series(state.series_key)
                 if (
-                    not current
+                    generation != self.controller.broker_generation
+                    or not current
                     or current.generation != state.generation
                     or current.stage != state.stage
                 ):
@@ -1158,7 +1171,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     @staticmethod
     def _zero_rejection(info: OrderInfo) -> bool:
         return (
-            info.terminal
+            info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
             and info.rejected
             and not (
                 info.fills
@@ -1181,8 +1194,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         )
 
     def _restore(self, state: RollState) -> None:
-        info = self._roll_info(state)
-        if not info or not self._zero_rejection(info) or not state._cancelled():
+        if not self._zero_rejection_for(state) or not state._cancelled():
             self._block(state, "Cannot verify rejected BAG")
             return
         if self._unchanged(state):
@@ -1253,6 +1265,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         """Only the live checkpoint continuation may submit this batch."""
         restoring = state.stage is FutureRollStage.RESTORING
         contract = state.old_contract if restoring else state.new_contract
+        generation = self.controller.broker_generation
         for index, p in enumerate(state.participants):
             if not p.filled_quantity:
                 continue
@@ -1265,7 +1278,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 if not self._safe(state):
                     return
                 if (
-                    not self._held(state, p, contract)
+                    not self._held(p, contract)
                     or (restoring and not self._zero_rejection_for(state))
                     or any(
                         t.orderId not in state.brackets[key].replacements.values()
@@ -1292,7 +1305,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 )
                 current = self.book.rolls.for_series(state.series_key)
                 if (
-                    not current
+                    generation != self.controller.broker_generation
+                    or not current
                     or current.generation != state.generation
                     or current.stage != state.stage
                 ):
@@ -1308,7 +1322,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 registered = self.book.orders.by_id(trade.order.orderId)
                 assert registered is not None
                 self._listen(registered, state)
-                if registered.fills or not self._held(state, p, contract):
+                if registered.fills or not self._held(p, contract):
                     self._confirm_brackets(state)
                     return
         self._confirm_brackets(state)
@@ -1353,7 +1367,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 state, partial(self._confirm_brackets, verified=True)
             )
         elif restoring:
-            self._block(state, "BAG rejected, original brackets restored")
+            reason = (
+                "BAG rejected, restored exit filled, remaining brackets verified"
+                if any(g.filled for g in state.brackets.values())
+                else "BAG rejected, original brackets restored"
+            )
+            self._block(state, reason)
         else:
             self._complete(state)
 
@@ -1397,7 +1416,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     f"Partial or conflicting exit for {key}, check excess working quantities {remaining}",
                 )
                 return None
-        elif not self._held(state, group.participant, contract):
+        elif not self._held(group.participant, contract):
             self._block(state, f"Holding changed for {key}")
             return None
         ready = True

@@ -1309,6 +1309,10 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     original = ibi.Order(
         orderId=10,
         permId=11,
+        parentId=9,
+        parentPermId=10,
+        transmit=False,
+        orderRef="source",
         action=side,
         totalQuantity=2,
         orderType=kind,
@@ -1324,7 +1328,8 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     )
     new = SignalFutureRollExecutor._replacement_order(terms, spread, "new", 0.25)
     assert new.action == side and new.totalQuantity == 2
-    assert new.orderId == new.permId == 0
+    assert new.orderId == new.permId == new.parentId == new.parentPermId == 0
+    assert new.transmit and not new.orderRef
     assert new.orderType == ("TRAIL" if kind == "FIX PEGGED" else kind)
     assert new.auxPrice == (2.5 + spread if kind.startswith("STP") else 2.5)
     assert new.triggerPrice == 5 + spread and new.adjustedStopPrice == 4 + spread

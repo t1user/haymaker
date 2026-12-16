@@ -906,6 +906,24 @@ because its ID is missing. A partial replacement fill during transfer or an
 old exit filling during cancellation blocks the roll. Compare both expiries,
 the working remainder and the accepted target before resuming.
 
+For an interrupted roll, check the following before authorizing any repair.
+
+* Match each captured order ID to its signal, position, expiry and role.
+  Check cancellation status and executions for both siblings. An empty
+  open-order list cannot establish cancellation.
+* Verify the BAG identity and all fills, including explicit legs. Compare
+  the two physical quantities with Book, including opted-out positions.
+  Record any unprotected holding and check working quantities against its
+  actual size. Never assume that OCA reduced a sibling after a partial fill.
+* For a batch interrupted after its checkpoint, check every submitted
+  reference and registered ID. A missing registration requires review.
+  Confirm the correct expiry, price, quantity and OCA membership. A
+  restored old-expiry order never counts as a destination replacement.
+
+The synthetic broker tests exercise callback ordering, interrupted writes
+and recovery. They cannot establish how a live exchange will handle a late
+OCA member or how quickly IB will acknowledge a cancellation.
+
 .. autoclass:: haymaker.components.FutureRollExecutor
    :members: holdings, create_state, advance, recover
 
@@ -920,6 +938,8 @@ the working remainder and the accepted target before resuming.
 .. autoclass:: haymaker.components.RollParticipant
 
 .. autoclass:: haymaker.book.rolls.ProtectionTerms
+
+.. autoclass:: haymaker.book.rolls.RollBrackets
 
 Custom executors keep logical quantities on ``RollParticipant`` and signed
 ``old_movement`` and ``new_movement`` on ``RollState``. The participant

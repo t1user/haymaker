@@ -248,6 +248,7 @@ class RollBrackets:
             or not set(self.replacements) <= self.terms.keys()
             or len(ids) != len(self.terms) + len(self.replacements)
             or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(self.pending)) != len(self.pending)
             or not set(self.pending) <= {t.order.orderId for t in self.terms.values()}
             or any(
                 type(v) is not bool
@@ -280,6 +281,23 @@ class RollBrackets:
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> RollBrackets:
+        if (
+            not {
+                "generation",
+                "oca_group",
+                "transferred",
+                "restoring",
+                "filled",
+                "replacements",
+                "pending",
+                "participant",
+                "terms",
+            }
+            <= data.keys()
+        ):
+            raise ValueError(
+                "Review unfinished signal roll: incomplete bracket checkpoint"
+            )
         return cls(
             **{
                 **data,
@@ -690,6 +708,10 @@ class RollState:
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> RollState:
         """Restore group movements, refusing ambiguous unfinished older records."""
+        if data["stage"] in {"INSTALLING_STOP", "INSTALLING_TAKE_PROFIT"}:
+            raise ValueError(
+                "Review unfinished signal roll before upgrade: unknown bracket submission phase"
+            )
         stage = FutureRollStage(str(data["stage"]))
         if (
             stage is not FutureRollStage.COMPLETE
@@ -706,6 +728,23 @@ class RollState:
             )
         records = [RollBrackets.decode(item) for item in data.get("brackets", ())]
         brackets = {item.participant.signal_key or "": item for item in records}
+        if (
+            data["mode"] == ExecutionMode.SIGNAL
+            and stage
+            in {
+                FutureRollStage.CANCELLING_PROTECTION,
+                FutureRollStage.SUBMITTING_ROLL,
+                FutureRollStage.ROLL_ORDER_ACTIVE,
+                FutureRollStage.ROLL_FILLED,
+                FutureRollStage.CONFIRMING,
+                FutureRollStage.RESTORING,
+            }
+            and set(brackets)
+            != {p["signal_key"] for p in data["participants"] if p["filled_quantity"]}
+        ):
+            raise ValueError(
+                "Review unfinished signal roll: incomplete participant brackets"
+            )
         if len(brackets) != len(records):
             raise ValueError("Duplicate signal roll bracket checkpoint")
         return cls(

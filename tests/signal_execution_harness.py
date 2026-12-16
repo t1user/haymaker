@@ -29,6 +29,8 @@ class PositionBroker(ibi.IB):
     def __init__(self) -> None:
         super().__init__()
         self.submitted: list[ibi.Trade] = []
+        self.delay_submissions = False
+        self.acknowledgements: list[ibi.Trade] = []
         self.delay_cancellations = False
         self.cancellations: list[ibi.Trade] = []
         self.references: list[str] = []
@@ -56,13 +58,36 @@ class PositionBroker(ibi.IB):
             orderStatus=ibi.OrderStatus(
                 orderId=order.orderId,
                 permId=order.permId,
-                status=ibi.OrderStatus.Submitted,
+                status=(
+                    ibi.OrderStatus.PendingSubmit
+                    if self.delay_submissions
+                    else ibi.OrderStatus.Submitted
+                ),
                 remaining=order.totalQuantity,
             ),
         )
         self.submitted.append(trade)
+        if not self.delay_submissions:
+            self.acknowledgements.append(trade)
         self.newOrderEvent.emit(trade)
         return trade
+
+    def acknowledge(self, trade: ibi.Trade, status: str = "Submitted") -> None:
+        self.acknowledgements.append(trade)
+        trade.orderStatus.status = status
+        self.orderStatusEvent.emit(trade)
+        trade.statusEvent.emit(trade)
+
+    def reject(self, trade: ibi.Trade) -> None:
+        trade.log.append(
+            ibi.TradeLogEntry(
+                time=datetime.now(timezone.utc),
+                status="Cancelled",
+                errorCode=201,
+                message="rejected",
+            )
+        )
+        self.confirm_cancel(trade)
 
     def cancelOrder(
         self, order: ibi.Order, manualCancelOrderTime: str = ""

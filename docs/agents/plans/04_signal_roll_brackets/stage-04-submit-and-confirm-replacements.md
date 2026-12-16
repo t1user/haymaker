@@ -107,3 +107,9 @@ rebind, repeat callback or restart. Confirm ordinary installation and all
 four missing-bracket policies retain their existing behavior.
 Run the same confirmation tests on restored old brackets after BAG
 rejection. Verify that restoration cannot emit a successful transfer.
+
+## Implementation notes
+
+A disconnect during submission invalidates the remaining sends, even if
+the broker callback returns a registered order. A restored exit that fills
+leaves the roll under review after verification of the remaining exits.

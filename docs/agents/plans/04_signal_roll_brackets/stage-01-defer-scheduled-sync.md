@@ -64,3 +64,10 @@ count sync passes, broker requests and discovery calls.
 - Confirm normal scheduling with standing brackets. Check live fills,
   commissions, status changes, forced recovery, timeout and reconnect while
   scheduled sync is pending. A blocked roll must reach review promptly.
+
+## Implementation notes
+
+Controller uses one pending scheduled request and a separate immediate
+recovery request. PendingSubmit exits still count as installation work.
+The timer tests cover execution starting before lock acquisition and
+during the broker read.

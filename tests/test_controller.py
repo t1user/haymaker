@@ -3184,3 +3184,43 @@ async def test_scheduled_sync_deadline_and_overlap(controller_runtime, monkeypat
     await controller._extra_sync
     assert len(calls) == 2
     assert controller._deadline is None
+
+
+@pytest.mark.parametrize("when", ["lock", "read"])
+async def test_scheduled_pass_rechecks_execution(controller_runtime, monkeypatch, when):
+    runtime, controller, _ = controller_runtime
+    set_broker_state(controller, monkeypatch)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def positions():
+        started.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(runtime.ib, "reqPositionsAsync", positions)
+    recover = Mock()
+    monkeypatch.setattr(controller.future_roller, "recover", recover)
+    controller.sync_frequency = 900
+    controller._ensure_runtime_timers_started()
+    timer = controller._sync_timer
+    controller._ensure_runtime_timers_started()
+    assert controller._sync_timer is timer
+    if when == "lock":
+        await controller._sync_lock.acquire()
+    timer.emit(1)
+    if when == "read":
+        await asyncio.wait_for(started.wait(), 1)
+    else:
+        await asyncio.sleep(0)
+    controller._adjustment_callbacks[88] = {}
+    if when == "lock":
+        controller._sync_lock.release()
+    release.set()
+    await controller._extra_sync
+    recover.assert_not_called()
+    assert started.is_set() == (when == "read")
+    controller._resume_adjustment(88)
+    await asyncio.sleep(0)
+    await controller._extra_sync
+    recover.assert_called_once()
