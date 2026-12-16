@@ -315,7 +315,11 @@ Bar-object aggregation
 :class:`~haymaker.components.BarAggregator` incrementally feeds completed
 ``BarData`` objects through an eventkit bar filter and emits the resulting
 ``BarDataList``. Use this family when downstream components should continue to
-operate on IB bar objects.
+operate on IB bar objects. When ACTIVE changes, adjustment matches the last
+accepted source close to the new expiry at exactly the same timestamp.
+Grouped bars retain their opening labels. Missing overlap stops adjustment
+before history changes. A timestamp match alone does not establish a traded
+spread.
 
 .. autoclass:: haymaker.components.BarAggregator
 

@@ -246,6 +246,9 @@ a shared Portfolio or make execution models own contract allocation policy.
 
 ## Market data, persistence and timeouts
 
+- BarAggregator matches futures closes at the last accepted source date.
+  Keep group labels and the delivery cursor separate. Detach shared bars
+  before adjustment and resume strictly after the matched cutoff.
 - FuturesPandasAggregator maintains/saves complete futures dataframe history;
   HistoricalDataStreamer reads its saved endpoint to shorten backfills. They
   share runtime-default market stores by bar size, data type and RTH policy.

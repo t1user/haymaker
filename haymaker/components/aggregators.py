@@ -45,7 +45,8 @@ class BarAggregator(Atom):
 
     Note:
         Retained futures history may be back-adjusted without an additional
-        downstream notification.
+        downstream notification. A roll matches closes at the last accepted
+        source timestamp, even when the group still carries its opening date.
     """
 
     _compatible_with = (HistoricalDataStreamer,)
@@ -218,17 +219,7 @@ class BarAggregator(Atom):
         )
 
     def adjust_future(self, bars: ibi.BarDataList) -> None:
-        """
-        Create continuous future price series on future contract
-        change.
-
-        Args:
-        -----
-
-        bars: new price bars not currently included in :meth:`self.filter`
-        for current (post-roll) contract that the old series needs to
-        be adjusted to
-        """
+        """Adjust retained prices at the exact source time of the last close."""
 
         if not self.filter.bars:
             self._future_adjust_flag = False
@@ -237,9 +228,14 @@ class BarAggregator(Atom):
         log.warning(f"{self!s} adjusting future.")
 
         old_bar = self.filter.bars[-1]
+        cutoff = (
+            old_bar.date
+            if isinstance(self.filter, NoFilter)
+            else self.filter._close_date
+        )
         new_bar: ibi.BarData | None = None
         for bar_ in reversed(bars):
-            if bar_.date == old_bar.date:
+            if bar_.date == cutoff:
                 new_bar = bar_
                 break
         if new_bar is None:
@@ -253,11 +249,15 @@ class BarAggregator(Atom):
 
         value = reverse_operator(new_bar.close, old_bar.close)
         log.warning(
-            f"FUTURES ADJUSTMENT | old bar: {old_bar} | new bar: {new_bar} "
+            f"FUTURES ADJUSTMENT | source: {cutoff} | old: {old_bar.close} | new: {new_bar.close} "
             f"| adjustment basis: {value} | operator: {operator}"
         )
 
-        for bar in self.filter.bars:
+        self._last_data_point = cutoff
+        for index, bar in enumerate(self.filter.bars):
+            if isinstance(self.filter, NoFilter):
+                bar = copy.copy(bar)
+                self.filter.bars[index] = bar
             for field in ("open", "high", "low", "close", "average"):
                 setattr(bar, field, operator(getattr(bar, field), value))
 
@@ -296,7 +296,7 @@ class CountBars(ev.Op):
         label: Diagnostic name shown in logs and representations.
     """
 
-    __slots__ = ("_count", "bars", "label")
+    __slots__ = ("_count", "bars", "label", "_close_date")
 
     bars: ibi.BarDataList
 
@@ -307,8 +307,10 @@ class CountBars(ev.Op):
         self._count = count
         self.bars = ibi.BarDataList()
         self.label = label
+        self._close_date: datetime | date | None = None
 
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
+        self._close_date = new_bar.date
         if not self.bars or self.bars[-1].barCount == self._count:
             bar = copy.copy(new_bar)
             bar.average = new_bar.average * new_bar.volume
@@ -348,7 +350,7 @@ class VolumeBars(ev.Op):
     Negative-volume or negative-bar-count source bars are ignored.
     """
 
-    __slots__ = ("_volume", "bars", "label")
+    __slots__ = ("_volume", "bars", "label", "_close_date")
 
     bars: ibi.BarDataList
 
@@ -361,11 +363,13 @@ class VolumeBars(ev.Op):
         self._volume = volume
         self.bars = ibi.BarDataList()
         self.label = label
+        self._close_date: datetime | date | None = None
 
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
         # filter out faulty bars emitted as first daily bars
         if new_bar.volume < 0 or new_bar.barCount < 0:
             return
+        self._close_date = new_bar.date
         if not self.bars or self.bars[-1].volume >= self._volume:
             bar = copy.copy(new_bar)
             bar.average = bar.average * bar.volume
@@ -409,7 +413,7 @@ class TickBars(ev.Op):
         label: Diagnostic name shown in logs and representations.
     """
 
-    __slots__ = ("_count", "bars", "label")
+    __slots__ = ("_count", "bars", "label", "_close_date")
 
     bars: ibi.BarDataList
 
@@ -422,10 +426,12 @@ class TickBars(ev.Op):
         self._count = count
         self.bars = ibi.BarDataList()
         self.label = label
+        self._close_date: datetime | date | None = None
 
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
         if new_bar.volume < 0 or new_bar.barCount < 0:
             return
+        self._close_date = new_bar.date
         if not self.bars or self.bars[-1].barCount >= self._count:
             bar = copy.copy(new_bar)
             bar.average = new_bar.average * new_bar.volume

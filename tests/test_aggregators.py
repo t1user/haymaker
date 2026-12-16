@@ -923,3 +923,58 @@ async def test_BarAggregator_multiple_bars_same_timestamp_batch(
     # Behavior depends on filter implementation (NoFilter passes everything through)
     assert output.onData_counter == 1
     assert len(output.onData_data) == len(duplicate_timestamp_batch)
+
+
+def source_bar(when, price, volume=1):
+    return ibi.BarData(when, price, price, price, price, volume, price, 1)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [NoFilter, lambda: VolumeBars(10), lambda: TickBars(2), lambda: CountBars(2)],
+)
+async def test_adjustment_uses_accepted_close(factory):
+    start = datetime(2026, 12, 14, 16, 31, tzinfo=timezone.utc)
+    cutoff = datetime(2026, 12, 15, 1, 36, 30, tzinfo=timezone.utc)
+    old = ibi.BarDataList([source_bar(start, 25422), source_bar(cutoff, 25211)])
+    new = ibi.BarDataList([source_bar(start, 25639), source_bar(cutoff, 25480)])
+    agg = BarAggregator(factory())
+    await agg._process(old)
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        agg.adjust_future(new[:1])
+    assert agg.filter.bars[0].open == 25422
+    agg.onContractChanged(ibi.Future(conId=1), ibi.Future(conId=2))
+    await agg._process(new)
+    await agg._process(new)
+    assert agg.filter.bars[0].date == start
+    assert agg.filter.bars[0].open == 25691
+    assert agg.filter.bars[-1].close == 25480
+    assert old[0].open == 25422 and old[-1].close == 25211
+
+
+@pytest.mark.parametrize("factory", [VolumeBars, TickBars])
+async def test_rejected_tail_does_not_skip_new_contract(factory):
+    start = datetime.now(timezone.utc)
+    times = [start + timedelta(seconds=30 * i) for i in range(3)]
+    agg = BarAggregator(factory(3), "mul")
+    await agg._process(
+        ibi.BarDataList(
+            [
+                source_bar(times[0], 100),
+                source_bar(times[1], 110),
+                source_bar(times[2], 120, -1),
+            ]
+        )
+    )
+    agg.onContractChanged(ibi.Future(conId=1), ibi.Future(conId=2))
+    new = ibi.BarDataList(
+        [
+            source_bar(times[0], 105),
+            source_bar(times[1], 220),
+            source_bar(times[2], 225),
+        ]
+    )
+    await agg._process(new)
+    await agg._process(new)
+    (bar,) = agg.filter.bars
+    assert (bar.open, bar.close, bar.volume) == (200, 225, 3)
