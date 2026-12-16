@@ -319,7 +319,8 @@ operate on IB bar objects. When ACTIVE changes, adjustment matches the last
 accepted source close to the new expiry at exactly the same timestamp.
 Grouped bars retain their opening labels. Missing overlap stops adjustment
 before history changes. A timestamp match alone does not establish a traded
-spread.
+spread. If a group spans a roll, its completed average weights adjusted old
+prices and unadjusted new prices by their respective volumes.
 
 .. autoclass:: haymaker.components.BarAggregator
 

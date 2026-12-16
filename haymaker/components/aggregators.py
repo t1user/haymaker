@@ -258,8 +258,18 @@ class BarAggregator(Atom):
             if isinstance(self.filter, NoFilter):
                 bar = copy.copy(bar)
                 self.filter.bars[index] = bar
-            for field in ("open", "high", "low", "close", "average"):
+            for field in ("open", "high", "low", "close"):
                 setattr(bar, field, operator(getattr(bar, field), value))
+            # An open group still stores a price-volume sum until completion.
+            weighted = (
+                bar is old_bar
+                and not isinstance(self.filter, NoFilter)
+                and self.filter._unfinished
+                and operator is op.add
+            )
+            bar.average = operator(
+                bar.average, value * bar.volume if weighted else value
+            )
 
         self._future_adjust_flag = False
 
@@ -309,10 +319,15 @@ class CountBars(ev.Op):
         self.label = label
         self._close_date: datetime | date | None = None
 
+    @property
+    def _unfinished(self) -> bool:
+        return bool(self.bars) and self.bars[-1].barCount < self._count
+
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
         self._close_date = new_bar.date
         if not self.bars or self.bars[-1].barCount == self._count:
             bar = copy.copy(new_bar)
+            # Keep price times volume until the threshold is reached.
             bar.average = new_bar.average * new_bar.volume
             bar.barCount = 1
             self.bars.append(bar)
@@ -364,6 +379,10 @@ class VolumeBars(ev.Op):
         self.bars = ibi.BarDataList()
         self.label = label
         self._close_date: datetime | date | None = None
+
+    @property
+    def _unfinished(self) -> bool:
+        return bool(self.bars) and self.bars[-1].volume < self._volume
 
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
         # filter out faulty bars emitted as first daily bars
@@ -427,6 +446,10 @@ class TickBars(ev.Op):
         self.bars = ibi.BarDataList()
         self.label = label
         self._close_date: datetime | date | None = None
+
+    @property
+    def _unfinished(self) -> bool:
+        return bool(self.bars) and self.bars[-1].barCount < self._count
 
     def on_source(self, new_bar: ibi.BarData, *args) -> None:
         if new_bar.volume < 0 or new_bar.barCount < 0:

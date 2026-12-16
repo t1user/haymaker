@@ -978,3 +978,53 @@ async def test_rejected_tail_does_not_skip_new_contract(factory):
     await agg._process(new)
     (bar,) = agg.filter.bars
     assert (bar.open, bar.close, bar.volume) == (200, 225, 3)
+
+
+@pytest.mark.parametrize(
+    "factory", [lambda: CountBars(3), lambda: VolumeBars(10), lambda: TickBars(3)]
+)
+@pytest.mark.parametrize(
+    "kind,value,first_volume",
+    [("add", 10, 2), ("add", -10, 2), ("mul", 2, 2), ("add", 10, 0)],
+)
+async def test_adjust_unfinished_weighted_average(factory, kind, value, first_volume):
+    agg = BarAggregator(factory(), kind)
+    t = datetime.now(timezone.utc)
+    old = ibi.BarDataList(
+        [
+            source_bar(t, 100, first_volume),
+            source_bar(t + timedelta(seconds=30), 110, 3),
+        ]
+    )
+    await agg._process(old)
+    reference = factory()
+    for bar in old:
+        price = bar.close + value if kind == "add" else bar.close * value
+        reference.on_source(source_bar(bar.date, price, bar.volume))
+    new = source_bar(old[-1].date, price)
+    agg.adjust_future(ibi.BarDataList([new]))
+    assert agg.filter.bars[-1].average == reference.bars[-1].average
+    last = source_bar(t + timedelta(seconds=60), 120, 7 - first_volume)
+    await agg._process(ibi.BarDataList([new, last]))
+    reference.on_source(last)
+    assert agg.filter.bars[-1] == reference.bars[-1]
+    if first_volume == 2 and kind == "add" and value == 10:
+        assert agg.filter.bars[-1].average == 118
+
+
+async def test_completed_and_unfinished_bars_across_two_rolls():
+    agg = BarAggregator(VolumeBars(5))
+    t = datetime.now(timezone.utc)
+    await agg._process(
+        ibi.BarDataList(
+            [source_bar(t, 100, 6), source_bar(t + timedelta(seconds=30), 110, 2)]
+        )
+    )
+    for close in (120, 115):
+        agg.adjust_future(
+            ibi.BarDataList([source_bar(t + timedelta(seconds=30), close)])
+        )
+        assert agg.filter.bars[0].average == close - 10
+        assert agg.filter.bars[1].average == 2 * close
+    agg.filter.on_source(source_bar(t + timedelta(seconds=60), 125, 3))
+    assert agg.filter.bars[1].average == 121
