@@ -1281,3 +1281,31 @@ def test_sparse_history_requires_proof(book, conflict):
         sync.verify_cached_history([] if conflict == "missing" else [response])
     assert info.trade is saved
     assert first.order.clientId == first.order.orderId == 0
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize("aggregate", [True, False])
+def test_spread_price_is_new_minus_old(side, aggregate):
+    from haymaker.book.orders import execution_totals
+
+    current = trade(quantity=1)
+    current.order.action = side
+    current.contract = ibi.Bag(
+        comboLegs=[
+            ibi.ComboLeg(conId=1, ratio=1, action="BUY"),
+            ibi.ComboLeg(conId=2, ratio=1, action="SELL"),
+        ]
+    )
+    new = fill(trade(con_id=1), exec_id="new")
+    old = fill(trade(con_id=2), exec_id="old")
+    new.execution.side, old.execution.side = (
+        ("BOT", "SLD") if side == "BUY" else ("SLD", "BOT")
+    )
+    new.execution.price = 98
+    old.execution.price = 100
+    current.fills = [new, old]
+    if aggregate:
+        combo = fill(current, exec_id="combo")
+        combo.execution.price = -2.25
+        current.fills.append(combo)
+    assert execution_totals(current) == (1, -2.25 if aggregate else -2)

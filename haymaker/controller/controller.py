@@ -21,10 +21,7 @@ from haymaker.base import Atom
 from haymaker.book import OrderInfo
 from haymaker.book.manual import ManualClose
 from haymaker.book.positions import compatible_exits
-from haymaker.book.orders import (
-    OrderIdentityError,
-    commission_fills,
-)
+from haymaker.book.orders import OrderIdentityError
 from haymaker.validators import finite_number
 from haymaker.enums import ExecutionMode
 from haymaker.components.messages import PositionTarget, StandardOrderRole
@@ -1090,19 +1087,15 @@ class Controller(Atom):
             info.fills or info.pending_commissions or info.required_quantity
         )
         if terminal and info.report_ready_at is None:
-            trade = info.report_trade()
-            if (
-                not info.pending_commissions
-                and not info.execution_gap()
-                and commission_fills(trade)
-            ):
-                if info.fees_complete():
-                    # Flex can supply a fee without API reporting fields.
-                    timer = self._commission_waits.pop(key, None)
-                    if timer:
-                        timer.cancel()
-                    self._missing_fees.pop(key, None)
-                    return
+            wait = info.commission_wait()
+            if wait is None:
+                # Flex can supply a fee without API reporting fields.
+                timer = self._commission_waits.pop(key, None)
+                if timer:
+                    timer.cancel()
+                self._missing_fees.pop(key, None)
+                return
+            if wait == "commission":
                 self._missing_fees.setdefault(key, asyncio.get_running_loop().time())
             else:
                 self._missing_fees.pop(key, None)

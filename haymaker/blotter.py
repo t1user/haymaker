@@ -47,10 +47,10 @@ class Blotter:
         if ready is None:
             return
         trade = info.report_trade()
-        comms = commission_reports(trade)
+        quantity, price = execution_totals(trade)
+        comms = commission_reports(trade, quantity=quantity)
         if comms is None:
             return
-        quantity, price = execution_totals(trade)
         # Match the order type restored by the Trade codec.
         trade.order = ibi.Order(**ibi.util.dataclassAsDict(trade.order))
         row = {

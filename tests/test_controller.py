@@ -3102,3 +3102,34 @@ async def test_reconciliation_requested_during_discovery(
     controller.request_position_sync()
     await controller._extra_sync
     assert calls == ["sync", "roll", "sync"]
+
+
+async def test_commission_evaluation_tracks_new_evidence(controller_runtime):
+    runtime, controller, _ = controller_runtime
+    runtime.book.blotter = Mock()
+    trade = controller.trade(
+        contract(),
+        ibi.MarketOrder("BUY", 1),
+        role=StandardOrderRole.OPEN,
+        execution_model_name="brackets",
+        signal_key="alpha",
+        position_id="position",
+    )
+    execution = fill(trade)
+    execution.commissionReport.execId = ""
+    controller.onExecDetailsEvent(trade, execution)
+    trade.orderStatus.status = ibi.OrderStatus.Filled
+    controller.onOrderStatusEvent(trade)
+    info = runtime.book.orders.by_id(trade.order.orderId)
+    assert info._incomplete_reason() == "commission"
+    controller.check_commission_completion(info)
+    assert controller.outstanding_commissions()[0] == 1
+    assert info.report_ready_at is None
+    controller.onCommissionReport(
+        trade, execution, ibi.CommissionReport(execId="exec-1", commission=1)
+    )
+    assert info._incomplete_reason() is None
+    controller.check_commission_completion(info)
+    assert controller.outstanding_commissions()[0] == 0
+    assert info.report_ready_at is not None
+    runtime.book.blotter.log_trade.assert_called_once()
