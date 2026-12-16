@@ -122,7 +122,9 @@ class FakeController:
         self.contract_registry = registry
         self.trader = FakeTrader(positions)
         self.future_roll_policies: dict[str, bool] = {}
-        self.ib = SimpleNamespace()
+        self.ib = SimpleNamespace(
+            openTrades=lambda: [t for t in self.trades if not t.isDone()]
+        )
         self.trades: list[ibi.Trade] = []
         self.cancelled: list[ibi.Trade] = []
         self.broker_ready = True
@@ -130,6 +132,12 @@ class FakeController:
         self.broker_request_timeout = 10
         self.reset = self.nuke = self.zero = False
         self.sync_requested = False
+
+    def restore_book(self, book: Book) -> None:
+        """Rebind open broker Trades as Controller does before roll recovery."""
+        self.book = book
+        for trade in self.ib.openTrades():
+            assert book.rebind_trade(trade, during_sync=True) is None
 
     def sync_interrupted(self):
         return None if self.broker_ready else "suspended"
@@ -1073,7 +1081,7 @@ def test_restart_roll_without_terminal_history(
     assert fresh.orders.by_id(combo.order.orderId) is None
     if pause != "_after_roll_fill":
         assert fresh.orders.by_id(stop.order.orderId) is not None
-    controller.book = fresh
+    controller.restore_book(fresh)
     resumed = FutureRoller(controller)
     resumed.register_executor()
     assert resumed.recover()
@@ -1358,7 +1366,7 @@ def test_restart_registered_profit_without_stop(
     monkeypatch.setattr(executor, "_confirm_brackets", lambda state: None)
     apply_fill(book, controller.trades[-1], 1, "bag")
     assert len(controller.trades) == 3
-    controller.book = restore_unfinished(book, order_saver, state_saver)
+    controller.restore_book(restore_unfinished(book, order_saver, state_saver))
     resumed = FutureRoller(controller)
     resumed.register_executor()
     assert resumed.recover()

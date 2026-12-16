@@ -173,6 +173,7 @@ class PositionBroker(ibi.IB):
         notify_filled: bool = True,
         notify_events: bool = True,
         withhold_execution: bool = False,
+        defer_status: bool = False,
         price: float = 100,
     ) -> ibi.Fill:
         """Execute shares and OCA, optionally withholding all events while offline."""
@@ -206,6 +207,12 @@ class PositionBroker(ibi.IB):
         )
         fill = ibi.Fill(trade.contract, execution, ibi.CommissionReport(), now)
         trade.fills.append(fill)
+        if notify_events and not withhold_execution:
+            # The live wrapper appends the execution before the status update.
+            self.execDetailsEvent.emit(trade, fill)
+            trade.fillEvent.emit(trade, fill)
+            if defer_status:
+                await settle_events()
         trade.orderStatus.filled += quantity
         trade.orderStatus.remaining -= quantity
         complete = trade.remaining() == 0
@@ -218,11 +225,8 @@ class PositionBroker(ibi.IB):
         if withhold_execution:
             trade.fills.pop()
         if notify_events:
-            if not withhold_execution:
-                self.execDetailsEvent.emit(trade, fill)
             self.orderStatusEvent.emit(trade)
-            if not withhold_execution:
-                trade.fillEvent.emit(trade, fill)
+            trade.statusEvent.emit(trade)
         await settle_events()
         if complete:
             if trade.order.ocaGroup:

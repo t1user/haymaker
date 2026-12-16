@@ -801,12 +801,13 @@ full sizes and separate exits. Opted-out holdings count toward the broker
 comparison on both expiries and stay in place.
 
 A nonempty group with zero net uses one observed spread price. If all signals
-closed while waiting, the group finishes without a quote or order. A traded
+closed while waiting, the group needs no quote or BAG. A traded
 group uses the same quantity-weighted execution price for every holding.
 Partial fills delay all transfers. Before requesting cancellations, the
 executor confirms a checkpoint with the entire group's working exits.
-It waits for every cancellation and compares both expiries with fresh broker
-positions. Only then can it confirm the separate BAG submission checkpoint.
+Reconnecting cannot bypass a pending write. The executor waits for every
+cancellation and compares both expiries with fresh broker positions.
+Only then can it confirm the separate BAG submission checkpoint.
 Only the live continuation that requested this checkpoint can send the BAG.
 An interruption before registration requires broker review.
 
@@ -844,12 +845,14 @@ leg first, then translate its absolute prices by that adjustment.
 Before submitting work, bracket rolling waits for OPEN, CLOSE and emergency
 orders of all participants, then refreshes their quantities together from
 Book. If an OPEN finishes while the roll waits, the model installs its
-initial stop on the held Contract. The roll verifies that stop before
-submitting the spread, including after offline recovery.
-Positions that closed while waiting are skipped; changed position identity
-blocks before submission. Once submitted, the group stays fixed through
-restarts and target changes. A cancelled partial requires review. Check
-actual executions on both expiries before resolving it offline.
+initial stop on the held Contract. The roll verifies that stop and waits
+for acknowledgement of any submitted exits before requesting cancellations.
+If a position closed while waiting, the executor still confirms cancellation
+of its outstanding exits. It never copies or restores them.
+A changed position identity blocks submission. Once submitted, the group
+stays fixed through restarts and target changes. A cancelled partial
+requires review. Check actual executions on both expiries before resolving
+it offline.
 
 Book records the roll generation on each spread and replacement. A single
 signal keeps its signal key and position ID. A shared spread records each
@@ -895,8 +898,11 @@ until it completes or is reviewed.
 
 Each signal gets a separate OCA group. Both restoration and transfer wait
 for every working exit to reach PreSubmitted or Submitted with matching
-terms and quantity. After a full fill, any executable sibling must be
-cancelled. A fresh comparison on both expiries precedes release.
+terms and quantity, including time in force and permission to trade outside
+regular hours. An unverified working order on either expiry blocks the roll.
+Once executions close the position, the executor requests cancellation of
+any live sibling even if the Filled status has yet to arrive. It verifies
+both outcomes and compares fresh positions on both expiries before release.
 
 A confirmed rejection of a destination exit without fills leaves that leg missing.
 The executor continues with any other saved leg. Controller applies the
@@ -1381,7 +1387,9 @@ alone does not excuse a mismatch. Standing protective orders do not defer it.
 Periodic checks and daily roll discovery wait for outstanding adjustments,
 deferred callbacks and roll execution. The first deferred request starts a
 ``controller.broker_request_timeout`` timer. Expiry requests reconciliation
-without deciding whether an order succeeded. Explicit recovery remains available.
+without deciding whether an order succeeded. Once execution settles and
+the scheduled comparison starts, Controller cancels the deferral timer.
+Explicit recovery remains available.
 
 Startup, reconnect, periodic checks and scheduled roll discovery use the same
 serialized reconciliation. The periodic interval defaults to 900 seconds.

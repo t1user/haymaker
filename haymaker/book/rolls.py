@@ -256,6 +256,8 @@ class RollBrackets:
             )
             or self.transferred
             and self.restoring
+            or not self.participant.filled_quantity
+            and (self.transferred or self.restoring or self.filled or not self.terms)
             or self.replacements
             and not (self.transferred or self.restoring)
         ):
@@ -457,9 +459,11 @@ class RollState:
         return sum((p.filled_quantity for p in self.participants), 0.0)
 
     def _cancelled(self) -> bool:
-        return set(self.brackets) == {
-            p.signal_key for p in self.participants if p.filled_quantity
-        } and not any(item.pending for item in self.brackets.values())
+        # A participant closed while waiting may still have exits to cancel.
+        return all(
+            not p.filled_quantity or p.signal_key in self.brackets
+            for p in self.participants
+        ) and not any(item.pending for item in self.brackets.values())
 
     def _balanced(self) -> bool:
         quantity = self.net_quantity
@@ -573,9 +577,15 @@ class RollState:
         if not exits or info.role not in exits.terms:
             return False
         member = exits.participant
+        order = exits.terms[info.role].order
         return (
-            exits.terms[info.role].order.orderId == info.orderId
-            and info.signed_total_quantity == -member.filled_quantity
+            order.orderId == info.orderId
+            and order.action == info.trade.order.action
+            and order.totalQuantity == info.trade.order.totalQuantity
+            and (
+                not member.filled_quantity
+                or info.signed_total_quantity == -member.filled_quantity
+            )
             and info.trade.contract == self.old_contract
             and info.execution_model_name == member.execution_model_name
             and info.position_id == member.position_id
@@ -739,8 +749,10 @@ class RollState:
                 FutureRollStage.CONFIRMING,
                 FutureRollStage.RESTORING,
             }
-            and set(brackets)
-            != {p["signal_key"] for p in data["participants"] if p["filled_quantity"]}
+            and any(
+                p["filled_quantity"] and p["signal_key"] not in brackets
+                for p in data["participants"]
+            )
         ):
             raise ValueError(
                 "Review unfinished signal roll: incomplete participant brackets"

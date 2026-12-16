@@ -222,6 +222,7 @@ and distinguish pre-existing failures from regressions.
 - Defer scheduled comparisons during adjustments and active roll execution.
   Coalesce ticks until settlement or one broker request timeout. Keep explicit
   recovery immediate. Recheck under the sync lock and after broker reads.
+  Cancel the deferral deadline under the lock before the scheduled broker read.
 - Timers for Controller sync and daily rolling are process-owned. Reconnects
   must not duplicate them. Component timeout lifetimes are described in the
   components guide.
@@ -328,8 +329,10 @@ and distinguish pre-existing failures from regressions.
   Keep single-owner fields empty. Preserve one actual order, its executions
   and fees through reporting and audit, even after the roll is released.
 - Confirm all signal roll exit terms through the writer before cancellation.
-  Verify every cancellation and fresh positions on both expiries. Serialize
-  these reads with sync. Only a proven zero-fill BAG rejection permits
+  Preserve that requirement across reconnects. Verify every cancellation,
+  including exits of signals that closed while waiting, and compare fresh
+  positions on both expiries. Serialize these reads with sync.
+  Only a proven zero-fill BAG rejection permits
   restoration on the old expiry. Keep the rejected roll for review.
 - Before sending a signal roll BAG, confirm its exact `SUBMITTING_ROLL`
   operation through the shared writer. Register the actual ID with the

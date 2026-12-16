@@ -570,7 +570,8 @@ class Controller(Atom):
                     self._scheduled = True
                     self._roll_after_sync |= discover
                     continue
-                self._cancel_deadline()
+                if not self._scheduled:
+                    self._cancel_deadline()
                 if result is not SyncOutcome.OK:
                     return
                 if discover:
@@ -641,6 +642,9 @@ class Controller(Atom):
                 scheduled != self.broker_generation or self.execution_in_progress
             ):
                 return SyncOutcome.DEFERRED
+            if scheduled is not None:
+                # The deadline bounds deferral, not the broker request itself.
+                self._cancel_deadline()
             ready = self._broker_ready
             self._scheduled_generation = scheduled
             try:

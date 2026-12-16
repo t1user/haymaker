@@ -226,12 +226,17 @@ a shared Portfolio or make execution models own contract allocation policy.
   reset, safety and holdings. Losing the continuation before registration
   requires review. Never retry by matching spread size or broker net.
 - Wait for all participating adjustments. Verify the initial stop on the
-  old Contract after a waiting OPEN. Refresh all holdings together and
+  old Contract after a waiting OPEN. Wait for PendingSubmit exits to receive
+  broker acknowledgement. Refresh all holdings together and
   block replaced positions. Submit one BAG for the signed sum of eligible
   quantities. A zero net needs one quote unless every signal is flat.
   Compare both endpoints including unrelated and opted-out holders.
 - Freeze identities and sizes before cancelling any exit. Confirm the whole
   group checkpoint, then cancel and verify every old exit before the BAG.
+  Keep the writer guard across reconnects. Resume cancellation from current
+  evidence after confirmation. Retain outstanding exits of a participant
+  that closed while waiting only for cancellation. Never restore or copy them.
+  Block on unverified broker orders on either expiry.
   Compare fresh quantities on both expiries. Restore the original terms only
   after a verified zero-fill BAG rejection and fresh comparison. Block for
   review after restoration.
@@ -256,8 +261,9 @@ a shared Portfolio or make execution models own contract allocation policy.
 - For established holdings, confirm old cancellations before transferring
   the logical holding. After the batch checkpoint, send captured exits
   consecutively in one turn, stop first per signal, with default transmit.
-  Require matching terms, OCA group, type, quantity and broker acknowledgement
-  for every survivor. Cancel any live sibling after a full fill. Recheck
+  Verify OCA, type, quantity, time in force, outsideRth, prices and broker
+  acknowledgement for every survivor. Cancel any live sibling on complete
+  execution evidence, then wait for Filled and confirmed cancellation. Recheck
   both expiries with fresh positions before completing the group.
   A lone take-profit gets a fresh OCA group. With neither exit, transfer
   the holding alone. Controller applies policy after group completion.

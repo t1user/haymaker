@@ -3186,6 +3186,33 @@ async def test_scheduled_sync_deadline_and_overlap(controller_runtime, monkeypat
     assert controller._deadline is None
 
 
+async def test_settled_execution_cancels_deadline_before_broker_read(
+    controller_runtime, monkeypatch
+):
+    runtime, controller, _ = controller_runtime
+    set_broker_state(controller, monkeypatch)
+    controller.sync_frequency = 900
+    controller._ensure_runtime_timers_started()
+    reads = []
+
+    async def positions():
+        reads.append(deadline.cancelled())
+        if not deadline.cancelled():
+            deadline._run()
+        return []
+
+    monkeypatch.setattr(runtime.ib, "reqPositionsAsync", positions)
+    controller._adjustment_callbacks.update({1: {}, 2: {}})
+    controller._sync_timer.emit(1)
+    controller._sync_timer.emit(2)
+    deadline = controller._deadline
+    controller._resume_adjustment(1)
+    controller._resume_adjustment(2)
+    await asyncio.sleep(0)
+    await controller._extra_sync
+    assert reads == [True]
+
+
 @pytest.mark.parametrize("when", ["lock", "read"])
 async def test_scheduled_pass_rechecks_execution(controller_runtime, monkeypatch, when):
     runtime, controller, _ = controller_runtime
