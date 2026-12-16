@@ -652,7 +652,6 @@ def test_partial_signal_roll_fill_projects_both_concrete_positions(book, monkeyp
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True})
 
     roller.roll()
     roll_trade = controller.trades[-1]
@@ -743,7 +742,6 @@ def test_signal_roll_reinstalls_stop_before_completion(book):
     roller.register_executor(
         SignalFutureRollExecutor(name="signal-roll"),
     )
-    roller.set_policies({"alpha": True})
 
     roller.roll()
     roll_trade = controller.trades[-1]
@@ -894,7 +892,6 @@ def test_established_signal_roll_without_exits(book):
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True})
 
     roller.roll()
     apply_fill(book, controller.trades[-1], 1, "unprotected-roll")
@@ -1070,7 +1067,6 @@ def test_restart_roll_without_terminal_history(
     )
     roller = FutureRoller(controller)
     executor = roller.register_executor()
-    roller.set_policies({"alpha": True})
     roller.roll()
     combo = controller.trades[-1]
     monkeypatch.setattr(executor, pause, lambda *args: None)
@@ -1106,7 +1102,6 @@ def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True})
     roller.roll()
     combo = controller.trades[-1]
     if bag_first:
@@ -1146,7 +1141,6 @@ def test_roll_missing_cancellation_blocks_until_reset(
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True})
     roller.roll()
     monkeypatch.setattr(controller, "cancel", lambda trade: None)
     apply_fill(book, controller.trades[-1], 1, "bag")
@@ -1173,7 +1167,6 @@ def test_roll_rejects_inconsistent_leg_evidence(book, invalid):
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True})
     roller.roll()
     combo = controller.trades[-1]
     leg = execution_fill(combo, 2, "leg")._replace(contract=old)
@@ -1198,7 +1191,6 @@ def test_replacement_fill_before_roll_advancement(
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     executor = roller.register_executor()
-    roller.set_policies({"alpha": True})
     roller.roll()
     monkeypatch.setattr(executor, "_continue_stop_installation", lambda state: None)
     apply_fill(book, controller.trades[-1], 2, "short-bag")
@@ -1258,15 +1250,15 @@ async def test_signed_roll_movements_with_unrelated_holder(
     persist_bracket_position(book, old, signal_key="alpha", quantity=3)
     persist_bracket_position(book, old, signal_key="beta", quantity=short)
     persist_bracket_position(book, active, signal_key="other", quantity=4)
+    persist_bracket_position(book, old, signal_key="stay", quantity=6)
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    roller.set_policies({"alpha": True, "beta": True, "other": False})
+    controller.future_roll_policies = {"alpha": True, "stay": False, "other": False}
+    assert {h.signal_key for h in roller.executor.holdings()} == {"alpha", "beta"}
 
     def check(remaining, moved):
-        expected = {active: 4 + moved}
-        if remaining:
-            expected[old] = remaining
+        expected = {active: 4 + moved, old: 6 + remaining}
         assert book.positions.by_contract() == expected
         assert read_positions(state_saver) == {c.conId: q for c, q in expected.items()}
         restored = Book(

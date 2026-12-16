@@ -748,3 +748,25 @@ async def test_roll_destination_exit_before_advancement(rolling, monkeypatch, qu
         assert await controller.sync() is SyncOutcome.FAILED
         assert controller._trading_disabled
         assert broker.openTrades() == [stop]
+
+
+async def test_controller_roll_opt_out_preserves_holding(rolling):
+    runtime, broker, controller, (old, _, _) = rolling
+    model = BracketExecutionModel("alpha", stop=FixedStop(2), auto_roll_futures=False)
+    controller.set_future_roll_policies(runtime.future_roll_policies)
+    runtime.future_roll_policies["alpha"] = True
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=2,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    controller.future_roller.roll()
+    assert controller.future_roller.executor.holdings() == ()
+    assert not runtime.book.rolls.all()
+    assert runtime.book.positions.by_contract() == broker.quantities == {old: 2}
+    assert len(broker.submitted) == 2

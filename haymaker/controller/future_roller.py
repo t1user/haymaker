@@ -6,7 +6,7 @@ import logging
 import asyncio
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -52,7 +52,6 @@ class FutureRoller:
     def __init__(self, controller: Controller) -> None:
         self.controller = controller
         self.book = controller.book
-        self.future_roll_policies: dict[str, bool] = {}
         self.executor: FutureRollExecutor | None = None
         self.completedEvent = ev.Event("futureRollCompleted")
         self._policies: dict[tuple[str, str], FutureRollPolicy] = {}
@@ -121,11 +120,6 @@ class FutureRoller:
         selected.completedEvent += self.onRollCompletedEvent
         self.executor = selected
         return selected
-
-    def set_policies(self, policies: Mapping[str, bool]) -> None:
-        """Replace signal execution automatic-roll declarations."""
-
-        self.future_roll_policies = dict(policies)
 
     def recover(self) -> bool:
         """Resume every non-complete persisted roll.
@@ -385,5 +379,5 @@ class FutureRoller:
     def __repr__(self) -> str:
         return (
             f"FutureRoller(executor={self.executor!r}, "
-            f"future_roll_policies={self.future_roll_policies!r})"
+            f"future_roll_policies={self.controller.future_roll_policies!r})"
         )

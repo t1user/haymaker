@@ -215,7 +215,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   Stable RollDecision occurrence labels prevent repeated fixed-schedule rolls.
   Custom schedulers may call `controller.future_roller.roll()`.
 - Bracket models default to `auto_roll_futures=True`; False is the per-signal
-  opt-out. SignalModels do not declare this policy.
+  opt-out. Runtime publishes the declarations to Controller after composition.
+  Filter holdings using `Controller.future_roll_policies` before applying any
+  trigger or destination policy. SignalModels do not declare this policy.
 - Contract rolls wait for endpoint adjustments and save repeat-safe target
   transfers: old target zero, destination target plus old target. Newer explicit
   targets take precedence; serial convergence resumes after completion.

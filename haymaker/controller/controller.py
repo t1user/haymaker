@@ -349,10 +349,9 @@ class Controller(Atom):
         )
 
     def set_future_roll_policies(self, policies: Mapping[str, bool]) -> None:
-        """Install the signal execution policies collected during composition."""
+        """Publish a private copy of the signal roll declarations for all executors."""
 
         self.future_roll_policies = dict(policies)
-        self.future_roller.set_policies(self.future_roll_policies)
 
     def register_protection_recovery(
         self,
