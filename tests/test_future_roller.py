@@ -171,8 +171,18 @@ class FakeController:
         )
         return trade
 
-    def after_adjustment(self, order_id, owner, callback):
-        callback()
+    def bind_adjustment(self, trade, owner, callback):
+        def completed(trade):
+            info = self.book.orders.by_id(trade.order.orderId)
+            if info is None or not info.unsettled:
+                callback()
+
+        if trade.isDone():
+            completed(trade)
+        else:
+            self.book.bind_order_events(
+                trade, owner, filledEvent=completed, cancelledEvent=completed
+            )
 
     def cancel(self, trade: ibi.Trade) -> ibi.Trade:
         """Make cancellation immediate while preserving normal callbacks."""

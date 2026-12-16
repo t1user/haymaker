@@ -3133,3 +3133,25 @@ async def test_commission_evaluation_tracks_new_evidence(controller_runtime):
     assert controller.outstanding_commissions()[0] == 0
     assert info.report_ready_at is not None
     runtime.book.blotter.log_trade.assert_called_once()
+
+
+@pytest.mark.parametrize("suspend", [False, True])
+async def test_adjustment_owners_after_terminal_eviction(controller_runtime, suspend):
+    runtime, controller, _ = controller_runtime
+    trade = controller.trade(
+        contract(),
+        ibi.MarketOrder("BUY", 1),
+        role=StandardOrderRole.TARGET_ADJUSTMENT,
+        execution_model_name="serial",
+    )
+    callbacks = []
+    trade.orderStatus.status = ibi.OrderStatus.Cancelled
+    controller.onOrderStatusEvent(trade)
+    assert runtime.book.orders.by_id(trade.order.orderId) is None
+    for owner in ("model", "roll", "roll"):
+        controller.bind_adjustment(trade, owner, partial(callbacks.append, owner))
+    assert not callbacks
+    if suspend:
+        controller.suspend_broker_work()
+    await asyncio.sleep(0)
+    assert callbacks == ([] if suspend else ["model", "roll"])

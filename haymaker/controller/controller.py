@@ -960,7 +960,8 @@ class Controller(Atom):
     ) -> None:
         """Resume an adjustment owner after both termination and accounting.
 
-        Keep the callback across a Trade rebind or eviction during sync.
+        Each model and waiting roll has its own owner key. Defer even when
+        binding after completion. Keep callbacks across rebind and eviction.
         Workload startup rebinds outstanding orders after a disconnect.
         """
         order_id = trade.order.orderId
@@ -970,16 +971,12 @@ class Controller(Atom):
         def completed(_trade: ibi.Trade) -> None:
             self._resume_adjustment(order_id)
 
-        self.book.bind_order_events(
-            trade, owner, filledEvent=completed, cancelledEvent=completed
-        )
-
-    def after_adjustment(
-        self, order_id: int, owner: object, callback: Callable[[], None]
-    ) -> None:
-        """Defer a terminal Trade listener until its executions are accounted."""
-        self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
-        self._resume_adjustment(order_id)
+        if trade.isDone():
+            self._resume_adjustment(order_id)
+        else:
+            self.book.bind_order_events(
+                trade, owner, filledEvent=completed, cancelledEvent=completed
+            )
 
     def _resume_adjustment(self, order_id: int) -> None:
         if order_id not in self._adjustment_callbacks:

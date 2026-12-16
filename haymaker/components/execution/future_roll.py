@@ -157,56 +157,22 @@ class FutureRollExecutor(ABC):
         self.advance(state)
 
     def _bind_adjustment(self, trade: ibi.Trade, state: RollState) -> None:
-        """Share the Controller accounting check across both roll modes."""
-        if trade.isDone():
-            self._after_adjustment(trade, state.series_key, state)
-            return
-        self.book.bind_order_events(
-            trade,
-            id(self),
-            filledEvent=partial(
-                self.onAdjustmentFilledEvent,
-                series_key=state.series_key,
-                expected=state,
-            ),
-            cancelledEvent=partial(
-                self.onAdjustmentCancelledEvent,
-                series_key=state.series_key,
-                expected=state,
-            ),
-        )
-
-    def onAdjustmentFilledEvent(
-        self, trade: ibi.Trade, series_key: str, *, expected: RollState | None = None
-    ) -> None:
-        """Resume a waiting roll when the completed adjustment is accounted."""
-        self._after_adjustment(trade, series_key, expected)
-
-    def onAdjustmentCancelledEvent(
-        self, trade: ibi.Trade, series_key: str, *, expected: RollState | None = None
-    ) -> None:
-        """Include executions received during cancellation before advancing."""
-        self._after_adjustment(trade, series_key, expected)
-
-    def _after_adjustment(
-        self, trade: ibi.Trade, series_key: str, expected: RollState | None
-    ) -> None:
-        """Recheck the same waiting participant after adjustment accounting."""
-        state = expected or self.book.rolls.for_series(series_key)
-        if state is None:
-            return
+        """Wake only the original waiting participant after accounting."""
+        series = state.series_key
+        generation = state.generation
+        index = state.participant_index
 
         def resume() -> None:
-            current = self.book.rolls.for_series(state.series_key)
+            current = self.book.rolls.for_series(series)
             if (
                 current is not None
                 and current.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
-                and current.generation == state.generation
-                and current.participant_index == state.participant_index
+                and current.generation == generation
+                and current.participant_index == index
             ):
                 self.recover(current)
 
-        self.controller.after_adjustment(trade.order.orderId, id(self), resume)
+        self.controller.bind_adjustment(trade, (id(self), series), resume)
 
     @staticmethod
     def make_combo(old: ibi.Future, new: ibi.Future) -> ibi.Bag:
