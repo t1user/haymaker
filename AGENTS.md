@@ -29,7 +29,8 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
 - Operational logs use the word `error` only for genuine failures needing
   attention. Routine recovered outages must not leak exception names such as
   `TimeoutError` into lifecycle messages.
-- Never commit without explicit instruction; append `[llm]` to commit messages.
+- Commit only with explicit instruction or when recording the plan before
+  implementation as described below. Append `[llm]` to commit messages.
   Never push. Before committing, run pytest and mypy successfully and ensure
   secrets are ignored. Do not modify `.env` or credential files.
 - Explain deletions. Do not execute database migrations or change production
@@ -87,6 +88,10 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
   enough context for execution in a separate session.
 - Revise drafts as the user makes decisions. Distinguish agreed decisions
   from proposals and open questions.
+- A request to implement a plan or one of its stages authorizes an initial
+  commit if the plan has uncommitted changes. Before making implementation
+  edits, commit only the plan files. Follow the commit rules under Workflow
+  and scope.
 - During implementation, follow the approved design. Discuss material
   deviations with the user and obtain agreement before implementing them.
 - As you implement agreed changes, update all affected stage files, including
