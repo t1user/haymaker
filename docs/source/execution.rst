@@ -711,6 +711,14 @@ contract_spec and qualified contract-detail chain. The default
 are retained. FutureRoller persists ``RollState`` before any broker order and never infers
 series membership from symbol, exchange, or multiplier alone.
 
+Before sending a signal roll spread, the executor waits for Book to confirm
+``SUBMITTING_ROLL``. Book saves the broker order ID and its roll registration
+together. If startup finds the intent alone, automatic recovery stops.
+Check the account and API client, both expiries, the submission time,
+broker order history and executions against the saved generation and
+participants. Resolve the registration offline before resuming. Matching
+net positions or an empty open-order list cannot rule out a submission.
+
 Custom triggers and destinations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

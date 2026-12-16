@@ -508,6 +508,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def __init__(self, *, name: str | None = None) -> None:
         super().__init__(name=name)
         self._reference_price_tasks: set[str] = set()
+        self._submitting: dict[str, RollState] = {}
 
     def holdings(self) -> tuple[RollHolding, ...]:
         """Return non-flat, roll-enabled signal execution futures holdings."""
@@ -592,6 +593,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
         if state.terminal:
             return
+        if state.stage is FutureRollStage.SUBMITTING_ROLL:
+            if self._submitting.get(state.series_key) is state:
+                return
+            reason = "Unverified signal roll submission requires broker review"
+            self._block(state, reason)
+            raise RuntimeError(reason)
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._recover_roll_order(state)
             return
@@ -633,9 +640,70 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         elif not participant.filled_quantity:
             self._finish_participant(state)
         elif participant.requires_trade:
-            self._submit_roll(state, participant)
+            self._checkpoint_submission(state)
         else:
             self._request_reference_price(state)
+
+    def _checkpoint_submission(self, state: RollState) -> None:
+        pending = replace(
+            state,
+            stage=FutureRollStage.SUBMITTING_ROLL,
+            updated_at=datetime.now(timezone.utc),
+        )
+        generation = self.controller.broker_generation
+        self._submitting[state.series_key] = pending
+
+        def confirmed() -> None:
+            if self._submitting.get(state.series_key) is not pending:
+                return
+            del self._submitting[state.series_key]
+            if self.book.rolls.for_series(state.series_key) is not pending:
+                return
+            try:
+                self._submit_confirmed(pending, generation)
+            except Exception as exc:
+                self.controller.disable_trading(f"Confirmed futures roll failed: {exc}")
+
+        try:
+            self.book.checkpoint_roll_submission(pending, confirmed)
+        except Exception:
+            self._submitting.pop(state.series_key, None)
+            raise
+
+    def _submit_confirmed(self, state: RollState, generation: int) -> None:
+        """Only this live continuation can prove the BAG is still unsent."""
+        self.book.check_writable()
+        controller = self.controller
+        if (
+            generation != controller.broker_generation
+            or controller.sync_interrupted() is not None
+            or controller.reset
+            or controller.zero
+            or controller.nuke
+            or self.book.safety.for_contract(state.old_contract)
+            or self.book.safety.for_contract(state.new_contract)
+            or any(
+                self.book.safety.for_signal(p.signal_key or "")
+                for p in state.participants
+            )
+        ):
+            self.book.update_roll(
+                replace(
+                    state,
+                    stage=FutureRollStage.PLANNED,
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            return
+        refreshed = self._refresh_pending(state)
+        if refreshed is None:
+            return
+        if refreshed is not state:
+            self.advance(refreshed)
+            return
+        participant = state.current_participant
+        assert participant is not None
+        self._submit_roll(state, participant)
 
     def _refresh_pending(self, state: RollState) -> RollState | None:
         """Reconcile all unprocessed positions before planning any broker work.
@@ -726,10 +794,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         participants = completed + tuple(
             replace(p, requires_trade=p.signal_key in physical) for p in pending
         )
-        if (
-            participants == state.participants
-            and state.stage is FutureRollStage.PLANNED
-        ):
+        if participants == state.participants and state.stage in {
+            FutureRollStage.PLANNED,
+            FutureRollStage.SUBMITTING_ROLL,
+        }:
             return state
         return self.book.update_roll(
             replace(

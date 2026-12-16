@@ -1,5 +1,6 @@
 """Ordered, confirmed Book changes and cold recovery of absolute replacements."""
 
+import asyncio
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
@@ -107,6 +108,7 @@ class PersistenceWriter:
         self._failure: Exception | None = None
         self.on_failure: Callable[[str], None] | None = None
         self._changes: dict[Destination, Document] | None = None
+        self._continuations: list[Callable[[], None]] = []
         self._revisions: dict[Destination, str] = {}
         self._provenance: dict[Destination, Document] = {}
         self.on_confirm: Callable[[int, dict[int, bool]], None] | None = None
@@ -229,19 +231,32 @@ class PersistenceWriter:
             return
         self.check_writable()
         self._changes = {}
+        callbacks: list[Callable[[], None]] = []
         try:
             yield
             if self._changes:
                 changes = self._changes
                 # Synchronous confirmations can submit a separate final marker.
                 self._changes = None
-                self._submit(changes, reset)
+                callbacks, self._continuations = self._continuations, []
+                self._submit(changes, reset, callbacks)
         except Exception as exc:
             if self._changes or self._changes is None:
                 self._fail(exc)
             raise
         finally:
             self._changes = None
+            self._continuations.clear()
+        if self._queue is None:
+            # Synchronous confirmation has returned and the operation is closed.
+            for callback in callbacks:
+                callback()
+
+    def after_confirmation(self, callback: Callable[[], None]) -> None:
+        """Attach work to the sequence assigned at the outer operation boundary."""
+        if not self._changes:
+            raise RuntimeError("Confirmation requires a pending Book write")
+        self._continuations.append(callback)
 
     def save(self, saver: AbstractBaseSaver, document: Document) -> None:
         """Capture a replacement, including standalone single-owner writes."""
@@ -250,7 +265,12 @@ class PersistenceWriter:
             collection = "orders" if saver is self._stores["orders"] else "state"
             self._changes[_destination(collection, document)] = document
 
-    def _submit(self, changes: dict[Destination, Document], reset: bool) -> None:
+    def _submit(
+        self,
+        changes: dict[Destination, Document],
+        reset: bool,
+        callbacks: list[Callable[[], None]],
+    ) -> None:
         metadata: Destination = ("state", "book:current")
         if metadata not in self._revisions and metadata not in changes:
             changes[metadata] = book_metadata()
@@ -314,6 +334,9 @@ class PersistenceWriter:
                     except Exception as exc:
                         self._fail(exc)
                         raise
+                if self._queue is not None and self._failure is None:
+                    for callback in callbacks:
+                        asyncio.get_running_loop().call_soon(callback)
 
         if self._queue is None:
             self._commit(targets, revision, marker)

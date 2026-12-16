@@ -770,3 +770,85 @@ async def test_controller_roll_opt_out_preserves_holding(rolling):
     assert not runtime.book.rolls.all()
     assert runtime.book.positions.by_contract() == broker.quantities == {old: 2}
     assert len(broker.submitted) == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "suspend", "flat", "failure", "generation", "reset"]
+)
+async def test_roll_waits_for_confirmed_intent(
+    rolling, state_saver, monkeypatch, change
+):
+    from threading import Event
+    from helpers import wait_for_condition
+    from haymaker.async_wrappers import QueueProcessingError
+
+    runtime, broker, controller, (old, _, _) = rolling
+    model = BracketExecutionModel("alpha", stop=FixedStop(2))
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=1,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    book = runtime.book
+    book._writer.enable_async()
+    entered, release = Event(), Event()
+    write = state_saver.replace_book
+    key = runtime.contract_registry.series_key(old)
+
+    def pause(document, expected):
+        if document.get("stage") == "SUBMITTING_ROLL":
+            entered.set()
+            assert release.wait(5)
+            if change == "failure":
+                raise RuntimeError("interrupted checkpoint")
+        write(document, expected)
+
+    monkeypatch.setattr(state_saver, "replace_book", pause)
+    try:
+        controller.future_roller.roll()
+        assert len(broker.submitted) == 2
+        assert await wait_for_condition(entered.is_set)
+        pending = book.rolls.for_series(key)
+        assert pending.stage is FutureRollStage.SUBMITTING_ROLL
+        controller.future_roller.roll()
+        controller.future_roller.recover()
+        assert len(broker.submitted) == 2
+        if change == "suspend":
+            controller.suspend_broker_work()
+        if change == "flat":
+            await broker.fill(broker.submitted[1])
+        if change == "generation":
+            book.update_roll(
+                replace(pending, generation="new", stage=FutureRollStage.PLANNED)
+            )
+        if change == "reset":
+            controller.reset = True
+        release.set()
+        if change == "failure":
+            assert await wait_for_condition(lambda: controller._trading_disabled)
+        else:
+            assert await wait_for_condition(
+                lambda: book._writer.acknowledged >= book.mutation_number
+            )
+            await settle_events()
+        if change == "none":
+            controller.future_roller.recover()
+            assert (
+                book.rolls.for_series(key).roll_order_id
+                == broker.submitted[-1].order.orderId
+            )
+        assert len(
+            [t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]
+        ) == int(change == "none")
+    finally:
+        release.set()
+        if change == "failure":
+            with pytest.raises(QueueProcessingError):
+                await book.close()
+        else:
+            await book.close()

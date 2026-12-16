@@ -125,9 +125,15 @@ class FakeController:
         self.trades: list[ibi.Trade] = []
         self.cancelled: list[ibi.Trade] = []
         self.broker_ready = True
+        self.broker_generation = 0
+        self.reset = self.nuke = self.zero = False
         self.sync_requested = False
 
+    def sync_interrupted(self):
+        return None if self.broker_ready else "suspended"
+
     def suspend_broker_work(self) -> None:
+        self.broker_generation += 1
         self.broker_ready = False
 
     def request_position_sync(self) -> None:
@@ -1384,3 +1390,50 @@ def test_restart_registered_profit_without_stop(
     assert len(controller.trades) == 3
     assert controller.trades[-1].order.lmtPrice == 13.25
     assert controller.trades[-1].order.ocaType == 2
+
+
+@pytest.mark.parametrize("interrupt", ["unsent", "accepted", "prepared", "registered"])
+def test_restart_submission_boundary(
+    book, order_saver, state_saver, monkeypatch, interrupt
+):
+    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
+    persist_bracket_position(book, old, quantity=2)
+    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    roller = FutureRoller(controller)
+    executor = roller.register_executor()
+    original_write = state_saver.replace_book
+    failures = []
+
+    def interrupt_registration(document, expected):
+        if document.get("stage") == "ROLL_ORDER_ACTIVE":
+            raise RuntimeError("interrupted registration")
+        original_write(document, expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "disable_trading", failures.append, raising=False)
+        if interrupt == "unsent":
+            patch.setattr(executor, "_submit_roll", lambda *args: None)
+        if interrupt == "accepted":
+            patch.setattr(book, "save_order", lambda info: None)
+        if interrupt == "prepared":
+            patch.setattr(state_saver, "replace_book", interrupt_registration)
+        roller.roll()
+    assert len(controller.trades) == int(interrupt != "unsent")
+    if interrupt == "prepared":
+        assert failures and state_saver.read({"state_key": "pending_write_targets"})
+    fresh = restore_unfinished(book, order_saver, state_saver)
+    restarted = make_controller(fresh, old, active, next_, mode=ExecutionMode.SIGNAL)
+    resumed = FutureRoller(restarted)
+    resumed.register_executor()
+    saved = fresh.rolls.for_series("ng-series")
+    if interrupt in {"unsent", "accepted"}:
+        assert saved.stage is FutureRollStage.SUBMITTING_ROLL
+        with pytest.raises(RuntimeError, match="requires broker review"):
+            resumed.recover()
+        assert fresh.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
+    else:
+        assert saved.stage is FutureRollStage.ROLL_ORDER_ACTIVE
+        assert saved.roll_order_id == controller.trades[0].order.orderId
+        assert resumed.recover()
+        assert not state_saver.read({"state_key": "pending_write_targets"})
+    assert not restarted.trades

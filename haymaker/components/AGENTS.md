@@ -221,6 +221,10 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Contract rolls wait for endpoint adjustments and save repeat-safe target
   transfers: old target zero, destination target plus old target. Newer explicit
   targets take precedence; serial convergence resumes after completion.
+- Only the live signal executor that requested a submission checkpoint
+  may send the BAG after acknowledgement. Recheck connection generation,
+  reset, safety and holdings. Losing the continuation before registration
+  requires review. Never retry by matching spread size or broker net.
 - Signal rolls preserve signal/position_id and move broker-net exposure.
   Refresh all unprocessed position quantities/identities after OPEN/CLOSE work
   and accounting settle. During WAITING_FOR_ACTIVE_WORK, install the initial

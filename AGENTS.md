@@ -289,6 +289,9 @@ and distinguish pre-existing failures from regressions.
   `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`, `book:current`, `roll:{series_key}`,
   `portfolio:{portfolio_key}`, `execution_safety:current`. Do not add snapshot/decision/lock collections
   without an explicit design change.
+- Before sending a signal roll BAG, confirm its exact `SUBMITTING_ROLL`
+  operation through the shared writer. Register the actual ID with the
+  order in one mutation. An orphaned intent requires broker review.
 - Queue Book mutations through one ordered critical DRAIN queue: order evidence
   precedes dependent state. Capture detached final documents on the loop.
   Queue one operation per mutation. For multiple documents, prepare the slot,

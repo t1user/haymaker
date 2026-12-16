@@ -797,6 +797,16 @@ class Book:
         self.rolls._put(state)
         return state
 
+    @_operation
+    def checkpoint_roll_submission(
+        self, state: RollState, confirmed: Callable[[], None]
+    ) -> None:
+        """Resume the originating signal executor after this roll write commits."""
+        if state.stage is not FutureRollStage.SUBMITTING_ROLL:
+            raise ValueError("Expected a signal roll submission checkpoint")
+        self.update_roll(state)
+        self._writer.after_confirmation(confirmed)
+
     def defer_signal(self, order_id: int) -> None:
         """Keep a pending decision visible through order eviction until callback."""
         info = self.orders.by_id(order_id)

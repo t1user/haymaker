@@ -85,6 +85,7 @@ class FutureRollStage(StrEnum):
 
     PLANNED = "PLANNED"
     WAITING_FOR_ACTIVE_WORK = "WAITING_FOR_ACTIVE_WORK"
+    SUBMITTING_ROLL = "SUBMITTING_ROLL"
     ROLL_ORDER_ACTIVE = "ROLL_ORDER_ACTIVE"
     ROLL_FILLED = "ROLL_FILLED"
     LOADING_REFERENCE_PRICE = "LOADING_REFERENCE_PRICE"
@@ -270,6 +271,10 @@ class RollState:
             raise TypeError("mode must be an ExecutionMode")
         if not isinstance(self.stage, FutureRollStage):
             raise TypeError("stage must be a FutureRollStage")
+        if self.stage is FutureRollStage.SUBMITTING_ROLL and (
+            self.mode is not ExecutionMode.SIGNAL or self.roll_order_id is not None
+        ):
+            raise ValueError("Submission intent requires an unregistered signal roll")
         if not isinstance(self.old_contract, ibi.Future) or not isinstance(
             self.new_contract, ibi.Future
         ):
@@ -510,6 +515,7 @@ class RollState:
         price = self.reference_price
         if stage in {
             FutureRollStage.PLANNED,
+            FutureRollStage.SUBMITTING_ROLL,
             FutureRollStage.ROLL_ORDER_ACTIVE,
             FutureRollStage.ROLL_FILLED,
         }:
