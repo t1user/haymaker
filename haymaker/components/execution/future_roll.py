@@ -533,7 +533,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     price to offset signals, and preserves each signal and ``position_id``.
     Confirm cancellation before moving each holding. Copy only its working
     exits, with the stop first when both exist. Controller applies policy
-    for missing protection after the entire roll completes.
+    for missing protection after the entire roll completes. A proven rejection
+    leaves a missing leg. Pending submissions wait for broker evidence.
     """
 
     mode = ExecutionMode.SIGNAL
@@ -1008,18 +1009,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         self._continue_stop_installation(installed)
 
-    def _bind_stop(self, trade: ibi.Trade, state: RollState) -> None:
-        callback = partial(
-            self.onReplacementStopStatusEvent, series_key=state.series_key
-        )
-        self.book.bind_order_events(
-            trade,
-            id(self),
-            statusEvent=callback,
-            filledEvent=callback,
-            cancelledEvent=callback,
-        )
-
     def _replacement_info(
         self, state: RollState, role: StandardOrderRole
     ) -> OrderInfo | None:
@@ -1039,35 +1028,96 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             else None
         )
 
-    def onReplacementStopStatusEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Advance only after the replacement stop is active or filled."""
-
-        state = self.book.rolls.for_series(series_key)
-        if state is not None:
-            self._defer(self._continue_stop_installation, state)
-
     def _continue_stop_installation(self, state: RollState) -> None:
-        current = self.book.rolls.for_series(state.series_key)
-        if current is None or current.stage is not FutureRollStage.INSTALLING_STOP:
+        self._continue_replacement(state, StandardOrderRole.STOP_LOSS)
+
+    def _continue_take_profit_installation(self, state: RollState) -> None:
+        self._continue_replacement(state, StandardOrderRole.TAKE_PROFIT)
+
+    def _continue_replacement(
+        self, expected: RollState, role: StandardOrderRole
+    ) -> None:
+        """Accept only a verified working exit, a settled rejection or a full exit."""
+        state = self.book.rolls.for_series(expected.series_key)
+        if (
+            not state
+            or state.stage != expected.stage
+            or state.generation != expected.generation
+            or state.participant_index != expected.participant_index
+            or state.replacement_stop_order_id != expected.replacement_stop_order_id
+            or state.replacement_take_profit_order_id
+            != expected.replacement_take_profit_order_id
+        ):
             return
-        state = current
+        participant = state.current_participant
+        if not participant or not participant.signal_key:
+            self._block(state, "Missing replacement participant")
+            return
+        position = self.book.positions.for_signal(participant.signal_key)
         if state.replacement_filled:
-            self._finish_participant(state)
+            if (
+                position
+                and not position.filled_quantity
+                and position.contract == state.new_contract
+            ):
+                self._finish_participant(state)
+            else:
+                self._block(
+                    state, "Replacement fill conflicts with destination holding"
+                )
             return
-        info = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
-        if info is None:
-            self._block(state, "Replacement stop cannot be verified")
+        info = self._replacement_info(state, role)
+        if info and info.fills:
+            self._block(state, f"Partial destination exit requires review: {role}")
+            return
+        if (
+            not info
+            or not position
+            or position.contract != state.new_contract
+            or position.position_id != participant.position_id
+            or position.execution_model_name != participant.execution_model_name
+            or position.filled_quantity != participant.filled_quantity
+        ):
+            self._block(state, f"Cannot verify replacement {role} or holding")
             return
         status = info.trade.orderStatus.status
-        if info.active and status in {
+        rejected = info.rejected and info.terminal
+        if not rejected and status not in {
             ibi.OrderStatus.PreSubmitted,
             ibi.OrderStatus.Submitted,
         }:
-            self._install_take_profit(state, info)
-        elif info.trade.isDone():
-            self._block(state, "Replacement stop became terminal before activation")
+            if info.terminal or status == ibi.OrderStatus.Inactive:
+                self._block(state, f"Unconfirmed replacement {role} outcome")
+                return
+
+            def resume(trade: ibi.Trade) -> None:
+                if trade.order.orderId == info.orderId:
+                    self._defer(self._continue_replacement, state, role)
+
+            self.book.bind_order_events(
+                info.trade,
+                id(self),
+                statusEvent=resume,
+                fillEvent=lambda trade, fill: resume(trade),
+                filledEvent=resume,
+                cancelledEvent=resume,
+            )
+            return
+        survivors = [] if rejected else [info]
+        if role == StandardOrderRole.TAKE_PROFIT and state.replacement_stop_order_id:
+            stop = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
+            if not stop:
+                self._block(state, "Replacement stop disappeared before take-profit")
+                return
+            if not (stop.terminal and stop.rejected and not stop.fills):
+                survivors.append(stop)
+        if not compatible_exits(position, tuple(survivors)):
+            self._block(state, "Inconsistent replacement exit terms")
+            return
+        if role == StandardOrderRole.STOP_LOSS:
+            self._install_take_profit(state, None if rejected else info)
         else:
-            self._bind_stop(info.trade, state)
+            self._finish_participant(state)
 
     def _install_take_profit(
         self, state: RollState, stop_info: OrderInfo | None
@@ -1136,37 +1186,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._block(pending, "Replacement take-profit registration is inconsistent")
             return
         self._continue_take_profit_installation(installed)
-
-    def _continue_take_profit_installation(self, state: RollState) -> None:
-        current = self.book.rolls.for_series(state.series_key)
-        if (
-            current is None
-            or current.stage is not FutureRollStage.INSTALLING_TAKE_PROFIT
-        ):
-            return
-        state = current
-        if state.replacement_filled:
-            self._finish_participant(state)
-            return
-        stop_info = self._replacement_info(state, StandardOrderRole.STOP_LOSS)
-        if StandardOrderRole.STOP_LOSS in state.protection_terms and (
-            not stop_info or not stop_info.active
-        ):
-            self._block(state, "Replacement stop disappeared before take-profit")
-            return
-        info = self._replacement_info(state, StandardOrderRole.TAKE_PROFIT)
-        if (
-            not info
-            or not info.active
-            or not info.trade.order.ocaGroup
-            or (
-                stop_info
-                and info.trade.order.ocaGroup != stop_info.trade.order.ocaGroup
-            )
-        ):
-            self._block(state, "Replacement take-profit cannot be verified")
-            return
-        self._finish_participant(state)
 
     def _finish_participant(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)

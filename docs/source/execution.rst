@@ -843,10 +843,18 @@ compatible:
    )
 
 Synchronization back-reports Fill evidence before resuming an incomplete roll.
-A missing executor, changed mode or executor name, lost roll evidence, failed
-critical stop replacement, or explicit ``BLOCKED`` state fails closed. Process
+A missing executor, changed mode or executor name, lost roll evidence, an
+ambiguous submission, or explicit ``BLOCKED`` state fails closed. Process
 shutdown warns about incomplete roll work; preserve the mode and executor name
 until it completes or is reviewed.
+
+A confirmed rejection of a copied exit without fills leaves that leg missing.
+The executor continues with any other saved leg. Controller applies the
+missing-bracket policy after completion. A rejected initial stop always
+requires review. An unresolved replacement must never be resubmitted solely
+because its ID is missing. A partial replacement fill during transfer or an
+old exit filling during cancellation blocks the roll. Compare both expiries,
+the working remainder and the accepted target before resuming.
 
 .. autoclass:: haymaker.components.FutureRollExecutor
    :members: holdings, create_state, advance, recover

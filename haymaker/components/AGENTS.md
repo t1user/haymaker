@@ -238,6 +238,12 @@ a shared Portfolio or make execution models own contract allocation policy.
   A lone take-profit gets a fresh OCA group. With neither exit, transfer
   the holding alone. Controller applies policy after group completion.
 
+- Treat a proven rejection of a copied exit without fills as a missing leg.
+  Wait for pending outcomes. Block ambiguous submissions, old exits that
+  fill during cancellation and partial destination exits during transfer.
+  Preserve the target and remaining order for review. A verified full
+  destination exit retains the ordinary protective direction block.
+
 ## Market data, persistence and timeouts
 
 - FuturesPandasAggregator maintains/saves complete futures dataframe history;

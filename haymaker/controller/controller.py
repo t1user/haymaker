@@ -929,6 +929,13 @@ class Controller(Atom):
                     and info.execution_gap()
                 )
                 self.register_position(trade, fill)
+                if (
+                    info.signal_key
+                    and info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+                    and self.book.rolls.for_signal(info.signal_key)
+                    and self.broker_ready
+                ):
+                    self.request_reconciliation()
                 if waiting:
                     self._resume_adjustment(info.orderId)
         except (ValueError, TypeError) as exc:

@@ -424,6 +424,12 @@ class RollState:
     def _with_order(self, info: OrderInfo) -> RollState:
         """Checkpoint registration and confirmed outcomes with the order write."""
         if info.orderId in self.old_protection_order_ids:
+            if info.fills:
+                return replace(
+                    self,
+                    stage=FutureRollStage.BLOCKED,
+                    failure_reason="Old exit filled during roll cancellation",
+                )
             if info.trade.orderStatus.status in {
                 ibi.OrderStatus.Cancelled,
                 ibi.OrderStatus.ApiCancelled,
