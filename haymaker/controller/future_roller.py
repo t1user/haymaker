@@ -150,7 +150,11 @@ class FutureRoller:
         ``now`` is an optional aware check time for deterministic policies/tests.
         In-flight work always resumes its persisted endpoints and stage.
         """
-        if self._checking or not self.controller.broker_ready:
+        if (
+            self._checking
+            or not self.controller.broker_ready
+            or self.controller.roll_discovery_pending
+        ):
             return
         check_time = aware_datetime(now or datetime.now(timezone.utc), "now")
         self._checking = True
@@ -195,7 +199,6 @@ class FutureRoller:
                     "Roll deferred pending position reconciliation for %s",
                     old_contract.localSymbol,
                 )
-                self.controller.suspend_broker_work()
                 self.controller.request_position_sync()
                 return
             details = self.controller.contract_registry.get_details(new_contract)

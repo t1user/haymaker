@@ -1354,8 +1354,9 @@ before the order write. Use Book evidence for recovery.
 
 Scheduled and custom futures-roll checks defer while disconnected, during
 reconciliation, or before successful reconciliation of the current workload.
-A cached quantity mismatch defers discovery and requests reconciliation; it
-does not create a permanently blocked roll from the cache alone.
+A cached quantity mismatch defers discovery until reconciliation succeeds.
+Repeated checks share the pending comparison. Outstanding adjustments and
+their callbacks stay active. A disconnect suspends the workload.
 
 With ``missing_brackets=remove``, required protection is checked against the
 position's contract, side, identity and remaining stop quantity. Optional

@@ -131,6 +131,7 @@ class FakeController:
         self.broker_generation = 0
         self.broker_request_timeout = 10
         self.reset = self.nuke = self.zero = False
+        self.roll_discovery_pending = False
         self.sync_requested = False
 
     def restore_book(self, book: Book) -> None:
@@ -156,6 +157,7 @@ class FakeController:
         self.sync_requested = True
 
     def request_position_sync(self) -> None:
+        self.roll_discovery_pending = True
         self.sync_requested = True
 
     def trade(
@@ -295,7 +297,7 @@ def test_cached_roll_mismatch_requests_reconciliation_without_blocking(book):
     roller.register_executor()
     roller.roll()
     assert controller.sync_requested
-    assert not controller.broker_ready
+    assert controller.broker_ready and controller.broker_generation == 0
     assert book.rolls.all() == ()
     assert controller.trades == []
 
@@ -1488,5 +1490,6 @@ def test_destination_cache_mismatch_defers_roll(book):
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
-    assert controller.sync_requested and not controller.broker_ready
+    assert controller.sync_requested and controller.broker_ready
+    assert controller.broker_generation == 0
     assert not book.rolls.all() and not controller.trades

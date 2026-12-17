@@ -2210,3 +2210,35 @@ async def test_immediate_bag_outcome(rolling, monkeypatch, reject):
         assert not runtime.book.orders.active(signal_key=key, contract=active)
     if controller._extra_sync:
         await controller._extra_sync
+
+
+@pytest.mark.parametrize("mismatch", [True, False])
+async def test_roll_cache_check_preserves_superseding_adjustment(rolling, mismatch):
+    runtime, broker, controller, (old, active, later) = rolling
+    model = SerialTargetExecutionModel(name="serial")
+    model.onData(PositionTarget(contract=old, target_quantity=1))
+    await broker.fill(broker.submitted[-1])
+    model.onData(PositionTarget(contract=later, target_quantity=1))
+    pending = broker.submitted[-1]
+    model.onData(PositionTarget(contract=later, target_quantity=3))
+    generation = controller.broker_generation
+    if mismatch:
+        broker.quantities[old] = 0
+    controller.future_roller.roll()
+    broker.quantities[old] = 1
+    if mismatch:
+        assert controller.roll_discovery_pending
+        controller.future_roller.roll()
+        assert not runtime.book.rolls.all()
+    assert generation == controller.broker_generation
+    await broker.fill(pending)
+    additions = [
+        t for t in broker.submitted if t.contract == later and t is not pending
+    ]
+    assert len(additions) == 1
+    assert additions[0].order.totalQuantity == 2
+    await broker.fill(additions[0])
+    await settle_events()
+    assert runtime.book.positions.filled_quantity(later) == 3
+    assert not runtime.book.orders.outstanding_adjustments()
+    assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1

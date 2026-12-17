@@ -529,6 +529,11 @@ class Controller(Atom):
             return
         self._start_sync()
 
+    @property
+    def roll_discovery_pending(self) -> bool:
+        """Return whether discovery must wait for a requested comparison."""
+        return self._roll_after_sync
+
     def request_position_sync(self) -> None:
         """Require reconciliation before scheduled roll discovery."""
         self._roll_after_sync = True

@@ -209,6 +209,9 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Controller owns discovery and recovery coordination. One configured
   FutureRollExecutor family owns durable sequencing; contract and signal
   families cannot mix. Preserve mode/executor name while a roll is incomplete.
+- Defer discovery on a cached endpoint mismatch until reconciliation succeeds.
+  Keep callbacks and the workload generation active while adjustments settle.
+  Only lifecycle suspension invalidates them.
 - Default PastToActiveRollPolicy rolls only selector `past_contracts` into ACTIVE,
   retaining NEXT and later eligible expiries. Custom FutureRollPolicy selects
   triggers and same-series destinations from a date-refreshed selector.
