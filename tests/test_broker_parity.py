@@ -2,7 +2,7 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import ib_insync as ibi
@@ -1309,3 +1309,19 @@ def test_spread_price_is_new_minus_old(side, aggregate):
         combo.execution.price = -2.25
         current.fills.append(combo)
     assert execution_totals(current) == (1, -2.25 if aggregate else -2)
+
+
+async def test_clock_offset_after_reset(controller_runtime, caplog):
+    runtime, controller, _ = controller_runtime
+    current = trade()
+    runtime.book.save_order(order_info(current))
+    runtime.book.clear_state()
+    item = fill(current)
+    item.execution.time -= timedelta(hours=1)
+    current.fills.append(item)
+    with caplog.at_level("INFO"):
+        controller.onExecDetailsEvent(current, item)
+        controller.onExecDetailsEvent(current, item)
+    assert caplog.text.count("at or before reset") == 1
+    assert not controller._trading_disabled
+    assert runtime.book.positions.filled_quantity(current.contract) == 1

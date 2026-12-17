@@ -459,8 +459,8 @@ def test_both_roll_endpoints_share_one_recoverable_write(
 
 
 @pytest.mark.parametrize("signal_key", ["alpha", None])
-def test_pre_reset_execution_cannot_move_owner(
-    book, signal_key, order_saver, state_saver
+def test_execution_at_reset_is_accounted_once(
+    caplog, book, signal_key, order_saver, state_saver
 ):
     book.publish_identity(
         mode=ExecutionMode.SIGNAL if signal_key else ExecutionMode.CONTRACT
@@ -469,16 +469,16 @@ def test_pre_reset_execution_cannot_move_owner(
     book.save_order(order_info(opening, signal_key=signal_key))
     late = fill(opening)
     book.clear_state()
-    with pytest.raises(ValueError, match="predates"):
-        book.apply_fill(opening, late)
-    assert not book.positions.by_contract()
-    assert read_positions(state_saver) == {}
+    late.execution.time = book._reset_at
+    caplog.set_level("INFO")
+    book.apply_fill(opening, late)
+    assert read_positions(state_saver) == {1: 1}
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )
-    with pytest.raises(ValueError, match="predates"):
-        restored.apply_fill(opening, late)
-    assert not restored.positions.by_contract()
+    restored.apply_fill(opening, late)
+    assert restored.positions.filled_quantity(opening.contract) == 1
+    assert caplog.text.count("at or before reset") == 1
 
 
 def test_rebinding_and_commissions_do_not_reapply_contract_position(
@@ -1013,7 +1013,8 @@ def test_clear_state_durably_resets_contract_holdings(
     assert recovered.positions.filled_quantity(contract()) == 0
 
 
-def test_contract_fill_after_clear_cutoff_is_accounted(book):
+def test_contract_fill_after_clear_cutoff_is_accounted(book, caplog):
+    caplog.set_level("INFO")
     trade_ = trade(quantity=2)
     book.update_target(
         ContractTarget(
@@ -1036,6 +1037,7 @@ def test_contract_fill_after_clear_cutoff_is_accounted(book):
 
     late_fill = fill(trade_, exec_id="late-after-clear", quantity=1)
     book.apply_fill(trade_, late_fill)
+    assert "at or before" not in caplog.text
 
     assert book.positions.filled_quantity(contract()) == 1
 
@@ -1099,20 +1101,23 @@ def test_corrected_decision_survives_bson_and_missing_metadata_defaults_empty(
     assert SignalExecutionState.decode(document).target.metadata == {}
 
 
-def test_flat_identity_and_correction_survive_restart(book, order_saver, state_saver):
+def test_flat_identity_and_correction_survive_restart(
+    book, order_saver, state_saver, caplog
+):
     assert read_positions(state_saver) is None
     book.publish_identity(account="DU123")
     assert read_positions(state_saver) is None
     book.publish_identity(mode=ExecutionMode.SIGNAL)
     assert read_positions(state_saver) == {}
-    opening = trade()
+    opening = trade(quantity=3)
     book.save_order(order_info(opening))
     book.apply_fill(opening, fill(opening, quantity=2))
     late = fill(opening, exec_id="delayed")
     book.correct_signal_position("alpha", 1, datetime.now(timezone.utc))
     assert read_positions(state_saver) == {1: 1}
-    with pytest.raises(ValueError, match="predates"):
+    with caplog.at_level("INFO"):
         book.apply_fill(opening, late)
+    assert "at or before correction" in caplog.text
     opening.orderStatus.status = "Cancelled"
     book.rebind_trade(opening)
     assert not book.orders.query()
@@ -1127,8 +1132,8 @@ def test_flat_identity_and_correction_survive_restart(book, order_saver, state_s
         restored.publish_identity(mode=ExecutionMode.CONTRACT)
     with pytest.raises(ValueError, match="account conflict"):
         restored.publish_identity(account="DU456")
-    assert restored.positions.by_contract() == {opening.contract: 1}
-    assert read_positions(state_saver) == {1: 1}
+    assert restored.positions.by_contract() == {opening.contract: 2}
+    assert read_positions(state_saver) == {1: 2}
     assert restored.mutation_number == before
 
 
@@ -1483,3 +1488,21 @@ def test_shared_roll_rebind_cannot_resize(book, shared_bag, change):
         book.rebind_trade(rebound)
     assert book.orders.by_id(1).trade is info.trade
     assert book.rolls.for_series("es").net_quantity == 1
+
+
+def test_execution_at_position_change_is_accounted(book, caplog):
+    opening = trade()
+    item = fill(opening)
+    book.save_order(order_info(opening))
+    book._update_signal_state(
+        signal_execution_state(
+            signal_key="alpha",
+            execution_model_name="brackets",
+            contract=opening.contract,
+            updated_at=item.execution.time,
+        )
+    )
+    with caplog.at_level("INFO"):
+        book.apply_fill(opening, item)
+    assert "at or before position change" in caplog.text
+    assert book.positions.filled_quantity(opening.contract) == 1

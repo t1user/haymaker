@@ -1139,7 +1139,10 @@ Trade alone cannot establish a new order. Reconciliation checks active orders
 and net positions independently.
 
 An explicit reset retains order evidence and a cutoff for delayed executions.
-A new execution after the cutoff can change exposure.
+Book logs an execution timestamp at or before a reset, correction or position
+change at INFO. A previously unseen execution can still change exposure, even
+if it is genuinely old. Timing alone cannot establish whether a correction
+already accounted for it. Reconciliation still checks the broker position.
 
 One ordered critical ``DRAIN`` writer saves order evidence before dependent state.
 Its first failed write stops dependent work and prevents new broker submissions.

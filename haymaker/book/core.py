@@ -8,6 +8,7 @@ queued saving is enabled their return means acceptance, not database commit.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -67,6 +68,8 @@ from .persistence import (
 
 if TYPE_CHECKING:
     from ..blotter import Blotter
+
+log = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -1306,8 +1309,8 @@ class Book:
     def _verify_new_executions(
         self, info: OrderInfo, additions: Sequence[FillRecord]
     ) -> None:
-        """Reject historical fills when the position may already reflect them."""
-        boundaries = [self._reset_at]
+        """Validate ownership and report possible clock or recovery discrepancies."""
+        boundaries = [("reset", self._reset_at)]
         signals = [(info.signal_key, info.position_id)] if info.signal_key else []
         if "roll_signals" in info.params:
             signals = [
@@ -1333,25 +1336,29 @@ class Book:
                 and state.contract != info.trade.contract
             ):
                 raise ValueError("Execution conflicts with held signal Contract")
-            boundaries.append(state.fill_recovery_cutoff)
+            boundaries.append(("correction", state.fill_recovery_cutoff))
             if position_id != state.position_id:
-                boundaries.append(state.updated_at)
+                boundaries.append(("position change", state.updated_at))
         if info.contract_spec_key:
             owner = self.positions._contracts.get(info.contract_spec_key)
             if owner is None:
                 raise ValueError("Missing contract execution owner")
-            boundaries.append(owner.fill_recovery_cutoff)
+            boundaries.append(("correction", owner.fill_recovery_cutoff))
 
         for evidence in additions:
             executed_at = evidence.execution.time or evidence.time
-            if any(
-                boundary is not None and executed_at <= boundary
-                for boundary in boundaries
-            ):
-                raise ValueError(
-                    f"Execution {evidence.deduplication_key} for order {info.orderId} "
-                    "predates a reset, correction or position change"
-                )
+            for name, boundary in boundaries:
+                if boundary is not None and executed_at <= boundary:
+                    log.info(
+                        "Order %s execution %s at %s (evidence time %s) at or before %s at %s",
+                        info.orderId,
+                        evidence.deduplication_key,
+                        executed_at,
+                        evidence.time,
+                        name,
+                        boundary,
+                    )
+                    break
             if not isinstance(info.trade.contract, ibi.Bag):
                 fill_direction(evidence)
 

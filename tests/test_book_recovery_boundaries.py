@@ -178,8 +178,8 @@ def test_terminal_rebind_preserves_all_raw_fills_before_projection_failure(
         assert book.positions.filled_quantity(original.contract) == 2
 
 
-def test_terminal_recovery_rejects_execution_before_correction(
-    book, order_saver, state_saver
+def test_terminal_recovery_accounts_execution_before_correction(
+    caplog, book, order_saver, state_saver
 ):
     original = trade()
     original.orderStatus.status = "Cancelled"
@@ -196,12 +196,10 @@ def test_terminal_recovery_rejects_execution_before_correction(
     book.correct_signal_position("alpha", 0, datetime.now(timezone.utc))
     book = restore(order_saver, state_saver)
 
-    with pytest.raises(
-        ValueError, match="predates a reset, correction or position change"
-    ):
+    with caplog.at_level("INFO"):
         book.recover_terminal_executions(book.orders.by_id(original.order.orderId))
-    assert book.positions.filled_quantity(original.contract) == 0
-    assert not book.orders.by_id(original.order.orderId).fills
+    assert "at or before correction" in caplog.text
+    assert book.positions.filled_quantity(original.contract) == 1
 
 
 def test_live_replay_and_new_fill_after_reset_keep_checkpoint(

@@ -360,7 +360,9 @@ and distinguish pre-existing failures from regressions.
   lookups by deduplication key and reject duplicate stored keys. Converted
   legacy execution IDs must be a subset and supply provenance only. Save the
   resulting absolute owner state in the same operation as the fills.
-  Retain correction and reset boundaries. Reject
+  Log execution times at or before reset, correction or position changes
+  at INFO. A genuinely old unseen fill can move exposure. Time alone cannot
+  prove a correction included it. Reject
   ambiguous order identities during restore and conversion.
 - Both execution modes store signed `Position` values on their execution owners.
   Query `book.positions.filled_quantity(contract)` or `by_contract()` for physical
