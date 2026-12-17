@@ -28,6 +28,33 @@ from haymaker.controller.controller import SyncOutcome
 from haymaker.details_processor import Details
 
 
+def apply_day_preset(broker, trade):
+    if trade.order.orderType == "MKT" and not trade.order.tif:
+        wrapper = broker.wrapper
+        wrapper.trades[wrapper.clientId, trade.order.orderId] = trade
+        wrapper.error(trade.order.orderId, 10349, "Preset applied DAY", "")
+
+
+def test_blank_market_tif_triggers_wrapper_cancellation():
+    broker = PositionBroker()
+    trade = broker.placeOrder(ibi.Bag(), ibi.MarketOrder("BUY", 1))
+    apply_day_preset(broker, trade)
+    assert trade.orderStatus.status == "Cancelled"
+
+
+@pytest.fixture
+def day_preset(rolling, monkeypatch):
+    broker = rolling[1]
+    place = broker.placeOrder
+
+    def submit(contract, order):
+        trade = place(contract, order)
+        apply_day_preset(broker, trade)
+        return trade
+
+    monkeypatch.setattr(broker, "placeOrder", submit)
+
+
 @pytest.mark.parametrize(
     "unavailable", ["disconnected", "startup", "recovering", "syncing"]
 )
@@ -256,7 +283,7 @@ def rolling(atom_runtime_factory, monkeypatch):
 
 @pytest.mark.parametrize("newer_target", [False, True])
 async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
-    rolling, newer_target, state_saver
+    rolling, day_preset, newer_target, state_saver
 ):
     """Physical combo legs and concrete targets agree after resumed completion."""
     runtime, broker, controller, (old, active, next_) = rolling
@@ -280,6 +307,8 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     await settle_events()
     combo = broker.submitted[-1]
     assert isinstance(combo.contract, ibi.Bag)
+    assert combo.order.tif == "DAY"
+    assert not controller._trading_disabled
     assert book.orders.by_id(combo.order.orderId).contract_spec_key == key
     if newer_target:
         model.onData(PositionTarget(contract=active, target_quantity=5))
@@ -321,7 +350,7 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
 
 @pytest.mark.parametrize("reverse_during_roll", [False, True, "back"])
 async def test_signal_roll_preserves_position_and_pending_reversal(
-    rolling, reverse_during_roll, order_saver
+    rolling, day_preset, reverse_during_roll, order_saver
 ):
     """Replacement protection precedes continuation; pending OPEN stays distinct."""
     runtime, broker, controller, (old, active, next_) = rolling
@@ -346,6 +375,8 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
     await settle_events()
     combo = broker.submitted[-1]
     assert isinstance(combo.contract, ibi.Bag)
+    assert combo.order.tif == "DAY"
+    assert not controller._trading_disabled
     if reverse_during_roll:
         model.onData(
             PositionTarget(

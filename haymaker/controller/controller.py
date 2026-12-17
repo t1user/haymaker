@@ -901,6 +901,8 @@ class Controller(Atom):
         ):
             raise ValueError("Shared roll requires reconciled signal execution")
         self.book.check_writable()
+        if order.orderType == "MKT" and not order.tif:
+            order.tif = "DAY"
         reference = uuid4().hex
         order.orderRef = reference
         trade = self.trader.trade(contract, order)

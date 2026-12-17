@@ -664,6 +664,30 @@ def test_order_rejection_is_visible_and_registered(controller_runtime, caplog):
     assert runtime.book.orders.rejection_count("brackets") == 1
 
 
+@pytest.mark.parametrize(
+    "kind,tif,expected", [("MKT", "", "DAY"), ("MKT", "GTC", "GTC"), ("LMT", "", "")]
+)
+def test_new_order_options(controller_runtime, kind, tif, expected):
+    _, controller, trader = controller_runtime
+    order = ibi.Order(
+        orderType=kind,
+        action="BUY",
+        totalQuantity=1,
+        tif=tif,
+        outsideRth=True,
+        ocaGroup="group",
+    )
+    controller.trade(
+        contract(),
+        order,
+        role=StandardOrderRole.OPEN,
+        execution_model_name="brackets",
+        signal_key="alpha",
+    )
+    sent = trader.trades[0].order
+    assert (sent.tif, sent.outsideRth, sent.ocaGroup) == (expected, True, "group")
+
+
 def test_trade_registers_complete_attribution_immediately(controller_runtime):
     runtime, controller, trader = controller_runtime
 
@@ -914,6 +938,7 @@ def test_close_position_for_signal_logs_fill(controller_runtime, caplog):
     with caplog.at_level(logging.INFO, logger="haymaker.controller.controller"):
         controller.close_position_for_signal("alpha", role="test close")
         close_trade = trader.trades[-1]
+        assert close_trade.order.tif == "DAY"
         close_trade.orderStatus.filled = 1
         close_trade.filledEvent.emit(close_trade)
 
@@ -1777,6 +1802,7 @@ def test_emergency_reset_liquidation_is_registered_with_position_attribution(
     assert len(trader.trades) == 1
     trade = trader.trades[0]
     info = runtime.book.orders.by_id(trade.order.orderId)
+    assert trade.order.tif == "DAY"
     assert trade.order.action == ("BUY" if quantity < 0 else "SELL")
     assert trade.order.totalQuantity == abs(quantity)
     assert info.role == StandardOrderRole.LIQUIDATION
@@ -3001,6 +3027,7 @@ async def test_reset_tags_residual_liquidation(controller_runtime, monkeypatch):
     seen = []
 
     def filled(contract, order):
+        assert order.tif == "DAY"
         seen.append(order.orderRef)
         result = send(contract, order)
         result.orderStatus.status = "Filled"

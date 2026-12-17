@@ -1257,6 +1257,10 @@ history response and the original API client connection. A cached Trade
 alone cannot prove these omitted fields. Live callbacks keep strict client
 checks, and execution IDs remain as IB supplied them.
 
+Controller sets ``tif="DAY"`` on new market orders with an empty time in force,
+including roll spreads and liquidations. An explicit time in force such as
+``GTC`` takes precedence. Modifications and other order types keep their settings.
+
 Haymaker reserves ``orderRef``. Controller assigns a fresh UUID in hexadecimal
 to every new submission, including each protective child, replacement and reset
 order. A modification retains the original reference. Imported and manual
