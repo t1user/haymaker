@@ -7,7 +7,7 @@ from runpy import run_path
 import ib_insync as ibi
 import pytest
 
-from haymaker.book import Book
+from haymaker.book import Book, OrderInfo
 from haymaker.misc import decode_tree, tree
 
 _MIGRATION = run_path(
@@ -922,7 +922,7 @@ def test_migration_indexes_allow_subsequent_runtime_writes():
         migrate(client, source_database="legacy", target_database="fresh")
 
 
-@pytest.mark.parametrize("field", ["orderId", "permId", "clientId", "orderRef"])
+@pytest.mark.parametrize("field", ["orderId", "permId", "orderRef"])
 def test_conversion_rejects_conflicting_order_identity(field):
     with pytest.raises(ValueError, match=field):
         convert_order(
@@ -1181,3 +1181,18 @@ def test_conversion_requires_attributed_entry_and_matching_memo(evidence):
             is state["price_adjustment"]
             is None
         )
+
+
+def test_conversion_preserves_client_evidence_by_source():
+    trade = legacy_trade()
+    trade.fills[0].execution.clientId = 8
+    document = convert_order(
+        {"strategy": "alpha", "action": "OPEN", "clientId": 7, "trade": tree(trade)},
+        source_database="legacy",
+    )
+    info = OrderInfo.decode(document)
+    assert (
+        info.clientId,
+        info.trade.order.clientId,
+        info.fills[0].execution.clientId,
+    ) == (7, 2, 8)

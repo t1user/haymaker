@@ -649,10 +649,6 @@ class OrderInfo:
                 f"Ambiguous broker permId={order.permId}: orderId changed "
                 f"from {self.orderId} to {order.orderId}"
             )
-        if order.clientId != self.clientId:
-            raise OrderIdentityError(
-                f"Incompatible clientId={order.clientId} for orderId={self.orderId}"
-            )
         if self.permId and order.permId and self.permId != order.permId:
             raise OrderIdentityError(
                 "Broker orderId and permId identify different orders"
@@ -709,7 +705,6 @@ class OrderInfo:
         return (
             self.trade is trade
             and self.orderId == trade.order.orderId
-            and self.clientId == trade.order.clientId
             and self.permId == trade.order.permId
             and self.orderRef == trade.order.orderRef
             and self._captured_status == trade.orderStatus
@@ -931,9 +926,9 @@ class OrderInfo:
             ),
             _persistence_priority=int(data.get("priority", 0)),
         )
-        if (info.orderId, info.clientId, info.permId, info.orderRef) != (
+        info.clientId = data["clientId"]
+        if (info.orderId, info.permId, info.orderRef) != (
             data["orderId"],
-            data["clientId"],
             data["permId"],
             data["orderRef"],
         ):

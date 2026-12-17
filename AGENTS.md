@@ -271,15 +271,14 @@ and distinguish pre-existing failures from regressions.
   independently of mutable IB Trade objects. Log and exclude foreign/empty execution
   placeholders; never discard a real fill just because its commission is pending.
   Unknown zero-ID Trades are errors and must not be persisted under synthetic IDs.
-  Match resident orders by the first nonzero orderId and verify clientId and
-  permId before changing a Trade or index. Accept the first nonzero permId.
-  A known permId can restore an omitted orderId. Never renumber an order.
-  Reconnect with the same username and API client ID. IB binding under another
-  username can assign a different orderId and requires operator review.
-  Only explicit completed history can supply an omitted orderId and clientId
-  for a nonzero client via a unique resident permId. Verify the configured
-  client and account, check sparse cache entries against that response and
-  preserve original execution IDs. Keep live callback identity checks strict.
+  Match orders by the first nonzero orderId and accept the first nonzero
+  permId. A unique resident permId can restore an omitted orderId, including
+  in cached history. Never renumber an order. Keep clientId as evidence only,
+  preserving each source value. The configured API client ID selects the
+  connection. Without both permanent IDs, fill matching uses equal nonzero
+  order IDs and cannot distinguish collisions across clients. Check accounts
+  and preserve original execution IDs. Binding under another TWS username
+  can change the orderId and requires operator review.
 - Controller reserves orderRef for a fresh UUID hex string on every new
   submission, including copied replacements and reset orders. Modifications
   retain it. Preserve imported and manual references, including blanks.

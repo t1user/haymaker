@@ -833,6 +833,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
         order=ibi.Order(
             orderId=-1,
             orderRef=reference,
+            clientId=7,
             permId=999,
             action="SELL",
             totalQuantity=1,
@@ -846,6 +847,7 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
 
     info = runtime.book.orders.by_id(-1)
     assert info.orderRef == reference
+    assert info.clientId == 7 and info.fills[0].execution.clientId == 0
     assert info.role == StandardOrderRole.MANUAL
     assert info.signal_key == "alpha"
     assert info.position_id == "position"

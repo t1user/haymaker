@@ -22,10 +22,7 @@ def fill_matches_trade(trade: ibi.Trade, fill: ibi.Fill) -> bool:
     order, execution = trade.order, fill.execution
     if order.permId and execution.permId:
         return order.permId == execution.permId
-    return bool(order.orderId) and (order.clientId, order.orderId) == (
-        execution.clientId,
-        execution.orderId,
-    )
+    return bool(order.orderId) and order.orderId == execution.orderId
 
 
 def valid_trade_fill(trade: ibi.Trade, fill: ibi.Fill) -> bool:

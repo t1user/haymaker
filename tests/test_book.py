@@ -1541,3 +1541,21 @@ def test_partial_entry_checkpoint_survives_restore(book, order_saver, state_save
     assert not final.orders.outstanding_adjustments()
     assert final.protection.for_signal("alpha").entry_quantity == 1
     assert final.targets.for_signal("alpha").target_quantity == 1
+
+
+def test_mixed_clients_before_permanent_id(book):
+    opening = trade(perm_id=0)
+    opening.order.clientId = 7
+    info = book.save_order(order_info(opening))
+    item = fill(opening)
+    item.execution.clientId = 3
+    assert book.apply_fill(opening, item)
+    rebound = trade(perm_id=101)
+    book.rebind_trade(rebound)
+    assert (info.orderId, info.clientId, info.permId) == (1, 7, 101)
+    before = book.mutation_number
+    rebound.order.clientId = 9
+    book.rebind_trade(rebound, during_sync=True)
+    assert book.mutation_number == before
+    with pytest.raises(ValueError, match="permId"):
+        book.rebind_trade(trade(perm_id=102))

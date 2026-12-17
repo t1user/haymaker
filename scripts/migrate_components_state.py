@@ -163,7 +163,7 @@ def convert_order(
             "Legacy order with orderId 0 cannot use Book's natural identity; "
             "reconcile its real broker orderId by permId before conversion"
         )
-    for key in ("orderId", "clientId", "permId", "orderRef"):
+    for key in ("orderId", "permId", "orderRef"):
         if key in document and document[key] != getattr(trade.order, key):
             raise ValueError(f"Ambiguous broker {key} in legacy order")
     signal_key = str(document.get("strategy") or "UNKNOWN")
@@ -193,7 +193,7 @@ def convert_order(
         )
     result = {
         "orderId": trade.order.orderId,
-        "clientId": trade.order.clientId,
+        "clientId": document.get("clientId", trade.order.clientId),
         "permId": trade.order.permId,
         "orderRef": trade.order.orderRef,
         "generated_reference": False,
@@ -694,14 +694,8 @@ class _Plan:
             ):
                 raise ValueError("Conflicting execution side, contract or quantity")
             self.unique("fill identity", r.deduplication_key)
-            if (
-                r.execution.orderId not in (0, info.orderId)
-                or (r.execution.clientId and r.execution.clientId != info.clientId)
-                or (
-                    r.execution.permId
-                    and info.permId
-                    and r.execution.permId != info.permId
-                )
+            if r.execution.orderId not in (0, info.orderId) or (
+                r.execution.permId and info.permId and r.execution.permId != info.permId
             ):
                 raise ValueError("Ambiguous broker fill identity")
         quantity, _ = execution_totals(info.report_trade())

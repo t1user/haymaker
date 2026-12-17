@@ -604,7 +604,7 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
 @pytest.mark.parametrize("completed", [False, True])
 @pytest.mark.parametrize(
     "field,value",
-    [("orderId", 2), ("permId", 202), ("clientId", 3), ("orderRef", "other")],
+    [("orderId", 2), ("permId", 202), ("orderRef", "other")],
 )
 def test_sync_conflict_leaves_cached_and_saved_trades_untouched(
     book, completed, field, value
@@ -684,7 +684,7 @@ async def test_conflict_disables_trading_before_rebind(
     elif conflict == "account":
         item.execution.acctNumber = "other"
     else:
-        rebound.order.clientId += 1
+        rebound.order.permId += 1
     args = [rebound, item]
     if event == "commissionReportEvent":
         args.append(ibi.CommissionReport(execId=item.execution.execId, commission=3))
@@ -1245,22 +1245,22 @@ async def test_sparse_completed_client(controller_runtime, monkeypatch, cached, 
         positions=tuple(positions),
         trades=(first,) if first else (),
     )
-    monkeypatch.setattr(runtime.ib.client, "clientId", 7, raising=False)
+    monkeypatch.setattr(runtime.ib.client, "clientId", 0, raising=False)
     monkeypatch.setattr(
         runtime.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
     )
     runtime.ib.reqCompletedOrdersAsync.return_value = [terminal]
     controller.sync_resync_delay = 0
     assert await controller.sync() is SyncOutcome.OK
-    assert runtime.ib.reqCompletedOrdersAsync.await_count == 1
-    assert info.clientId == info.trade.order.clientId == 7
+    assert runtime.ib.reqCompletedOrdersAsync.await_count == int(not cached)
+    assert info.clientId == 7 and info.trade.order.clientId == 0
     assert info.required_quantity == 1
     assert runtime.book.positions.filled_quantity(saved.contract) == 1
     assert len(info.fills) == 1
 
 
-@pytest.mark.parametrize("conflict", ["account", "orderRef", "clientId", "missing"])
-def test_sparse_history_requires_proof(book, conflict):
+@pytest.mark.parametrize("conflict", ["account", "orderRef"])
+def test_cached_history_rejects_conflict(book, conflict):
     saved = trade()
     saved.order.clientId = 7
     saved.order.orderRef = "known"
@@ -1268,19 +1268,65 @@ def test_sparse_history_requires_proof(book, conflict):
     info = book.save_order(order_info(saved))
     first = completed_order(saved, "Cancelled")
     first.order.clientId = 0
-    with pytest.raises(ValueError, match="clientId"):
-        book.orders.match_trade(first)
+    assert book.orders.match_trade(first) is info
     broker = ibi.IB()
-    broker.client.clientId = 7
     broker.wrapper.trades[first.order.permId] = first
-    response = deepcopy(first)
-    if conflict != "missing":
-        setattr(response.order, conflict, 3 if conflict == "clientId" else "other")
-    sync = OrderSync(broker, book, "test")
+    setattr(first.order, conflict, "other")
     with pytest.raises(ValueError):
-        sync.verify_cached_history([] if conflict == "missing" else [response])
+        OrderSync(broker, book, "test")
     assert info.trade is saved
     assert first.order.clientId == first.order.orderId == 0
+
+
+async def test_cached_history_fee_before_sync(
+    controller_runtime, monkeypatch, order_saver
+):
+    runtime, controller, _ = controller_runtime
+    saved = trade(quantity=1)
+    saved.order.clientId = 7
+    saved.order.account = "test"
+    info = runtime.book.save_order(order_info(saved, signal_key=None))
+    wrapper = runtime.ib.wrapper
+    wrapper._results["completedOrders"] = []
+    order = deepcopy(saved.order)
+    order.orderId = order.clientId = 0
+    order.filledQuantity = 1
+    wrapper.completedOrder(saved.contract, order, ibi.OrderState(status="Filled"))
+    terminal = wrapper._results["completedOrders"][0]
+    execution = fill(saved).execution
+    execution.clientId = 8
+    execution.acctNumber = "test"
+    wrapper.startReq(99)
+    wrapper.execDetails(99, saved.contract, execution)
+    wrapper.execDetailsEnd(99)
+    wrapper.commissionReport(
+        ibi.CommissionReport(execId=execution.execId, commission=2)
+    )
+    positions = [ibi.Position("test", saved.contract, 1, 100)]
+    set_broker_state(
+        controller,
+        monkeypatch,
+        positions=tuple(positions),
+        trades=(terminal,),
+        fills=tuple(terminal.fills),
+    )
+    monkeypatch.setattr(runtime.ib.client, "clientId", 0, raising=False)
+    monkeypatch.setattr(
+        runtime.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
+    )
+    assert await controller.sync() is SyncOutcome.OK
+    runtime.ib.reqCompletedOrdersAsync.assert_not_awaited()
+    assert not controller._trading_disabled
+    assert runtime.book.positions.filled_quantity(saved.contract) == 1
+    assert info.terminated
+    restored = OrderInfo.decode(order_saver.read({"orderId": 1})[0])
+    (record,) = restored.fills
+    assert (
+        restored.clientId,
+        restored.trade.order.clientId,
+        record.execution.clientId,
+    ) == (7, 0, 8)
+    assert record.commission_report.commission == 2
 
 
 @pytest.mark.parametrize("side", ["BUY", "SELL"])

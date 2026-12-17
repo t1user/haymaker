@@ -1254,19 +1254,20 @@ positions and surviving exits again before releasing the order.
 Broker identity
 ---------------
 
-Reconnect with the same TWS username and API client ID. Book keeps the first
-nonzero ``orderId`` and accepts a nonzero ``permId`` when IB assigns it.
-If IB returns a Trade with ``orderId=0``, Book can recover the saved order ID
-by its known ``permId`` for the same client. It rejects a different nonzero
-order ID, a conflicting permanent ID or a different client. Under another
-username, `IB order binding <https://interactivebrokers.github.io/tws-api/modifying_orders.html>`_
-can assign a different API order ID. Review the broker records before resuming.
+Book keeps the first nonzero ``orderId`` and accepts the first nonzero
+``permId`` assigned by IB. A unique resident ``permId`` can identify a Trade
+whose local order ID is missing, including cached completed orders. Book
+rejects a changed nonzero order ID, conflicting permanent IDs or conflicting
+nonempty references. Under another username,
+`IB order binding <https://interactivebrokers.github.io/tws-api/modifying_orders.html>`_
+can assign a different API order ID. Review broker records before resuming.
 
-Completed-order history can omit both local and client IDs. For a saved
-nonzero client, Controller requires a matching permanent ID in the explicit
-history response and the original API client connection. A cached Trade
-alone cannot prove these omitted fields. Live callbacks keep strict client
-checks, and execution IDs remain as IB supplied them.
+The configured API client ID selects the connection. Book retains the
+original ``clientId`` and the values supplied on each Trade and Execution for
+diagnostics. When both permanent IDs are available, they determine whether
+a fill belongs to a Trade. Otherwise the nonzero order IDs must match.
+This fallback cannot distinguish an order ID collision across clients.
+Account checks still apply.
 
 Controller sets ``tif="DAY"`` on new market orders with an empty time in force,
 including roll spreads and liquidations. An explicit time in force such as
