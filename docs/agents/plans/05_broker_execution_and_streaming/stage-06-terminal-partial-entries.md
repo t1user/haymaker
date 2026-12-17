@@ -34,7 +34,10 @@ cancellation, full entry, manual close, emergency close and partial BAG policies
    Compare it with the current target along with the owner, contract and signed
    request. Reduce the target to the held size only when the original decision still
    applies. Preserve superseding targets and their inputs. Repeated sync or a late fee
-   must leave a finalized entry alone.
+   must leave a finalized entry alone. Persist the approved boolean
+   `OrderInfo.partial_entry_finalized` with that signal write in one operation.
+   Missing flags default to false. The flag must survive a close that clears
+   the protection basis while an unpaid commission keeps the OPEN resident.
 5. **Install protection.** Adapt `ProtectionState._with_entry` and
    `BracketExecutionModel._complete_entry`, `_entry_for_brackets` and recovery to use
    that verified basis. Submit the stop first, then the configured optional profit for

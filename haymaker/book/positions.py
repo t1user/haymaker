@@ -211,8 +211,14 @@ class ProtectionState:
     price_adjustment: float | None = None
     stop_installed: bool = False
 
-    def _with_entry(self, info: OrderInfo, position: SignalPosition) -> ProtectionState:
-        """Only a complete normalized OPEN can supply initial bracket inputs."""
+    def _with_entry(
+        self,
+        info: OrderInfo,
+        position: SignalPosition,
+        *,
+        reconciled_partial: bool = False,
+    ) -> ProtectionState:
+        """Accept a full OPEN or the reconciled quantity of a cancelled partial OPEN."""
         quantity = position.filled_quantity
         if (
             not quantity
@@ -222,7 +228,10 @@ class ProtectionState:
             or info.trade.contract != position.contract
             or not info.trade.contract.conId
             or info.trade.order.action != ("BUY" if quantity > 0 else "SELL")
-            or info.trade.order.totalQuantity != abs(quantity)
+            or (
+                not reconciled_partial
+                and info.trade.order.totalQuantity != abs(quantity)
+            )
             or any(
                 r.contract != position.contract or fill_direction(r) * quantity <= 0
                 for r in info.fills

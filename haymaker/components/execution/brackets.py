@@ -578,7 +578,7 @@ class BracketExecutionModel(ExecutionModel):
         missing-bracket policy. Existing stops, including terminal historical
         stops, are not recreated: recovering broker-maintained trailing state
         or intentionally removed protection is outside initial installation.
-        Partial entries, active exits and rolls retain their existing sequencing.
+        Working partial entries wait for completion or a reconciled cancellation.
 
         Raises:
             RuntimeError: If the position or complete entry evidence is ambiguous.
@@ -782,6 +782,7 @@ class BracketExecutionModel(ExecutionModel):
             position_id=state.position_id,
             params={
                 **self._current_protection_inputs(state),
+                "target_created_at": accepted.target_created_at,
                 "metadata": dict(accepted.metadata),
             },
         )
@@ -858,7 +859,10 @@ class BracketExecutionModel(ExecutionModel):
             info = self.book.orders.by_id(order_id)
             if info is None:
                 self.recover_protection()
-            elif info.execution_trade().orderStatus.status == ibi.OrderStatus.Filled:
+            elif (
+                info.partial_entry_finalized
+                or info.execution_trade().orderStatus.status == ibi.OrderStatus.Filled
+            ):
                 self.ensure_entry_brackets(info.trade)
         except Exception as exc:
             self.controller.disable_trading(
@@ -877,7 +881,7 @@ class BracketExecutionModel(ExecutionModel):
         A missing optional take-profit alone is not repaired.
 
         Args:
-            entry_trade: The current position's fully filled opening Trade.
+            entry_trade: The current position's full or reconciled partial OPEN.
 
         Raises:
             RuntimeError: If evidence is incomplete, inconsistent or submission
@@ -907,7 +911,10 @@ class BracketExecutionModel(ExecutionModel):
             or info.execution_model_name != self.name
             or state.execution_model_name != self.name
             or trade.contract != state.contract
-            or trade.orderStatus.filled != trade.order.totalQuantity
+            or (
+                not info.partial_entry_finalized
+                and trade.orderStatus.filled != trade.order.totalQuantity
+            )
             or trade.orderStatus.filled != abs(state.filled_quantity)
             or trade.order.action != action(sign(state.filled_quantity))
             or any(

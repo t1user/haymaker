@@ -315,6 +315,7 @@ class OrderInfo:
         signal_key: Optional signal execution input identity.
         position_id: Optional independently managed position identity.
         params: Diagnostic inputs captured at submission.
+        partial_entry_finalized: A cancelled partial OPEN has been reconciled.
         fills: Normalized execution evidence already observed.
         pending_commissions: Fee callbacks waiting for independent execution evidence.
         required_quantity: Largest verified quantity due in normalized executions.
@@ -341,6 +342,7 @@ class OrderInfo:
     execution_resolution: dict[str, Any] | None = None
     _awaiting_positions: bool = field(default=False, init=False, repr=False)
     report_ready_at: datetime | None = None
+    partial_entry_finalized: bool = False
     generated_reference: bool = False
     terminated: bool = field(default=False, init=False)
     _awaiting_session: bool = field(default=False, init=False, repr=False)
@@ -458,12 +460,27 @@ class OrderInfo:
         return quantity < self.required_quantity
 
     @property
+    def pending_partial_entry(self) -> bool:
+        """Reserve a cancelled partial signal OPEN until reconciliation."""
+        return bool(
+            self.role == "OPEN"
+            and self.signal_key
+            and not self.partial_entry_finalized
+            and self.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
+            and self.fills
+            and 0
+            < self.execution_trade().orderStatus.filled
+            < self.trade.order.totalQuantity
+        )
+
+    @property
     def unsettled(self) -> bool:
         """Whether broker activity or execution evidence still blocks new work."""
         return bool(
             self.review_reason
             or self.discrepancy
             or not self.terminal
+            or self.pending_partial_entry
             or self.execution_gap()
         )
 
@@ -826,6 +843,7 @@ class OrderInfo:
             params = tree(params)
         return {
             "terminated": self.terminated,
+            "partial_entry_finalized": self.partial_entry_finalized,
             "generated_reference": self.generated_reference,
             "orderId": self.orderId,
             "clientId": self.clientId,
@@ -868,6 +886,7 @@ class OrderInfo:
         if (
             type(data.get("terminated")) is not bool
             or type(data.get("generated_reference")) is not bool
+            or type(data.get("partial_entry_finalized", False)) is not bool
         ):
             raise ValueError("Invalid Book order schema")
         trade = decode_tree(data["trade"])
@@ -888,6 +907,7 @@ class OrderInfo:
             generated_reference=data["generated_reference"],
             review_reason=data["review_reason"],
             required_quantity=data["required_quantity"],
+            partial_entry_finalized=data.get("partial_entry_finalized", False),
             discrepancy=data["discrepancy"],
             execution_resolution=data["execution_resolution"],
             submitted_at=decode_tree(data["submitted_at"]),

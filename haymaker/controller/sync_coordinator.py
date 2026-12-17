@@ -247,6 +247,13 @@ class SyncCoordinator:
                 raise SyncBrokenStateError(
                     f"Emergency close incomplete for {info.signal_key!r} orderId={info.orderId}"
                 )
+        partials = [
+            info
+            for info in book.orders.query(role="OPEN")
+            if info.pending_partial_entry
+        ]
+        if any(info.trade.contract in position_sync.errors for info in partials):
+            raise SyncBrokenStateError("Position mismatch for cancelled partial entry")
         position_errors = self._defer_active_position_errors(position_sync.errors)
 
         if any(book.safety.for_contract(contract) for contract in position_sync.errors):
@@ -300,6 +307,24 @@ class SyncCoordinator:
                 ) from exc
             return False
 
+        confirmations = []
+        try:
+            for entry in partials:
+                saved = asyncio.Event()
+                book.finalize_partial_entry(entry, saved.set)
+                if not saved.is_set():
+                    confirmations.append(saved)
+            if confirmations:
+                # The shared writer confirms operations in submission order.
+                await asyncio.wait_for(
+                    confirmations[-1].wait(), self.controller.broker_request_timeout
+                )
+                self.needs_snapshot = True
+                return False
+        except (ValueError, TimeoutError) as exc:
+            raise SyncBrokenStateError(
+                f"Partial entry reconciliation failed: {exc}"
+            ) from exc
         for close in ready:
             book.confirm_manual_close(close)
         before = book.mutation_number

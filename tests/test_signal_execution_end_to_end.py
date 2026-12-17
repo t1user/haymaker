@@ -174,6 +174,7 @@ async def test_differing_contract_exit_and_reversal(
         if runtime.book.orders.by_id(t.order.orderId).role == StandardOrderRole.CLOSE
     )
     assert runtime.book.orders.by_id(entry.order.orderId).params == {
+        "target_created_at": original.target_created_at,
         "atr": 5,
         "metadata": {"atr": 5},
     }
@@ -278,6 +279,7 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
     assert new_entry.contract == incoming
     assert recovered.targets.for_signal("alpha") == decision
     assert recovered.orders.by_id(new_entry.order.orderId).params == {
+        "target_created_at": decision.target_created_at,
         "atr": 7 if supersede else 9,
         "metadata": dict(decision.metadata),
     }
@@ -323,6 +325,7 @@ async def test_decision_round_trip_and_protection(position, order_saver, state_s
     )
     assert restored.targets.for_signal("alpha").metadata == expected
     assert restored.orders.by_id(entry.order.orderId).params == {
+        "target_created_at": accepted.target_created_at,
         "atr": 5,
         "metadata": expected,
     }

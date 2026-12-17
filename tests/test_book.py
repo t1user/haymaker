@@ -383,10 +383,10 @@ def test_execution_owner_write_interruption_recovers_without_double_fill(
 def test_restart_needs_no_completed_orders(
     book, order_saver, state_saver, signal_key, monkeypatch
 ):
-    opening = trade()
+    opening = trade(quantity=1)
     book.save_order(order_info(opening, signal_key=signal_key))
     book.apply_fill(opening, fill(opening))
-    opening.orderStatus.status = "Cancelled"
+    opening.orderStatus.status = "Filled"
     book.rebind_trade(opening)
     assert not book.orders.query()
     monkeypatch.setattr(
@@ -1506,3 +1506,38 @@ def test_execution_at_position_change_is_accounted(book, caplog):
         book.apply_fill(opening, item)
     assert "at or before position change" in caplog.text
     assert book.positions.filled_quantity(opening.contract) == 1
+
+
+def test_partial_entry_checkpoint_survives_restore(book, order_saver, state_saver):
+    book.publish_identity(mode=ExecutionMode.SIGNAL)
+    opening = trade()
+    when = datetime.now(timezone.utc)
+    pos = book.create_signal_position(
+        "alpha", "brackets", opening.contract, target_quantity=2, target_created_at=when
+    )
+    info = book.save_order(
+        order_info(
+            opening, position_id=pos.position_id, params={"target_created_at": when}
+        )
+    )
+    item = fill(opening)._replace(commissionReport=ibi.CommissionReport())
+    book.apply_fill(opening, item)
+    opening.orderStatus.status = "Cancelled"
+    opening.orderStatus.filled = 1
+    book.rebind_trade(opening)
+    assert info.pending_partial_entry
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    entry = restored.orders.by_id(1)
+    assert entry.unsettled
+    confirmed = Mock()
+    restored.finalize_partial_entry(entry, confirmed)
+    confirmed.assert_called_once_with()
+    final = Book(
+        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+    )
+    assert final.orders.by_id(1).partial_entry_finalized
+    assert not final.orders.outstanding_adjustments()
+    assert final.protection.for_signal("alpha").entry_quantity == 1
+    assert final.targets.for_signal("alpha").target_quantity == 1

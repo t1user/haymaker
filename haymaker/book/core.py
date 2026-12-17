@@ -638,7 +638,7 @@ class Book:
         )
 
     def _outstanding_reason(self, info: OrderInfo) -> str | None:
-        if info._awaiting_positions:
+        if info._awaiting_positions or info.pending_partial_entry:
             return "positions"
         if info._awaiting_session:
             return "session"
@@ -684,6 +684,57 @@ class Book:
                 oldest, (now - info.submitted_at).total_seconds()
             )
         return result
+
+    @_operation
+    def finalize_partial_entry(
+        self, info: OrderInfo, confirmed: Callable[[], None]
+    ) -> None:
+        """Save the reconciled OPEN and its held basis before resuming execution.
+
+        Args:
+            info: Resident partial entry matched to a fresh position comparison.
+            confirmed: Called after the order and signal write succeeds.
+
+        Raises:
+            ValueError: If ownership or execution evidence is inconsistent.
+        """
+        if (
+            not info.pending_partial_entry
+            or not info.signal_key
+            or info.review_reason
+            or info.discrepancy
+            or info.execution_gap()
+            or info.pending_commissions
+            or self.orders.by_id(info.orderId) is not info
+        ):
+            raise ValueError("Unresolved partial entry evidence")
+        state = self.positions._for_signal(info.signal_key)
+        entries = [
+            item
+            for item in self.orders.query(signal_key=info.signal_key, role="OPEN")
+            if item.position_id == info.position_id
+        ]
+        if state is None or len(entries) != 1:
+            raise ValueError("Ambiguous partial entry owner")
+        protection = state.protection._with_entry(
+            info, state.position, reconciled_partial=True
+        )
+        if protection is state.protection:
+            raise ValueError("Partial entry does not match held position")
+        target = state.target
+        if (
+            target is not None
+            and target.target_created_at is not None
+            and target.target_created_at == info.params.get("target_created_at")
+            and target.contract == info.trade.contract
+            and target.target_quantity == info.signed_total_quantity
+        ):
+            target = replace(target, target_quantity=state.filled_quantity)
+        updated = replace(state, protection=protection, target=target)
+        info.partial_entry_finalized = True
+        self.orders._put(info)
+        self._update_signal_state(updated)
+        self._writer.after_confirmation(confirmed)
 
     def confirm_recovered_positions(self) -> None:
         """Release Flex evidence only after a fresh broker comparison."""

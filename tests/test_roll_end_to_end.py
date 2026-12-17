@@ -2242,3 +2242,83 @@ async def test_roll_cache_check_preserves_superseding_adjustment(rolling, mismat
     assert runtime.book.positions.filled_quantity(later) == 3
     assert not runtime.book.orders.outstanding_adjustments()
     assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
+
+
+@pytest.mark.parametrize(
+    "direction,case",
+    [
+        (1, "hold"),
+        (-1, "hold"),
+        (1, "roll"),
+        (1, "reverse"),
+        (1, "mismatch"),
+        (1, "weighted"),
+    ],
+)
+async def test_cancelled_partial_entry(rolling, direction, case):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = BracketExecutionModel(
+        "alpha",
+        name="brackets",
+        stop=FixedStop(2),
+        take_profit=TakeProfitAsStopMultiple(2, 2),
+    )
+    size = 4 if case == "weighted" else 2
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=direction * size,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    entry = broker.submitted[0]
+    await broker.fill(entry, 2 if size == 4 else 1)
+    if size == 4:
+        await broker.fill(entry, 1, price=103)
+    if case == "roll":
+        controller.future_roller.roll()
+    elif case == "reverse":
+        model.onData(
+            PositionTarget(
+                signal_key="alpha",
+                contract=active,
+                target_quantity=-2,
+                intent=TargetIntent.REVERSE,
+                metadata={"atr": 9},
+            )
+        )
+    elif case == "mismatch":
+        broker.quantities[old] = 2
+    broker.cancelOrder(entry.order)
+    assert runtime.book.orders.outstanding_adjustments()
+    await controller._extra_sync
+    await settle_events()
+    if case == "mismatch":
+        assert controller._trading_disabled
+        assert broker.submitted == [entry]
+        return
+    assert not controller._trading_disabled
+    state = runtime.book.positions._for_signal("alpha")
+    quantity = direction * (size - 1)
+    assert state.target_quantity == (-2 if case == "reverse" else quantity)
+    assert state.protection.entry_quantity == quantity
+    assert state.protection.entry_price == (101 if size == 4 else 100)
+    assert entry.order.totalQuantity == size
+    assert entry.orderStatus.status == "Cancelled"
+    assert runtime.book.orders.by_id(1).partial_entry_finalized
+    stop, profit = broker.submitted[1:3]
+    assert stop.order.orderType == "STP" and profit.order.orderType == "LMT"
+    assert stop.order.totalQuantity == profit.order.totalQuantity == abs(quantity)
+    assert stop.order.ocaGroup == profit.order.ocaGroup
+    if case == "roll":
+        assert isinstance(broker.submitted[-1].contract, ibi.Bag)
+        assert broker.submitted[-1].order.totalQuantity == 1
+    elif case == "reverse":
+        assert broker.submitted[3].order.ocaGroup == stop.order.ocaGroup
+        assert state.target.protection_inputs["atr"] == 9
+    else:
+        broker.orderStatusEvent.emit(entry)
+        assert await controller.sync() is SyncOutcome.OK
+        assert len(broker.submitted) == 3

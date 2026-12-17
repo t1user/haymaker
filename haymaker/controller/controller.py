@@ -1052,7 +1052,9 @@ class Controller(Atom):
                 self.disable_trading(info.review_reason)
             if info.restoration_rejected:
                 self._report_restoration_rejection(info)
-            if self.broker_ready and info.execution_gap():
+            if self.broker_ready and (
+                info.execution_gap() or info.pending_partial_entry
+            ):
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
                 if trade.orderStatus.status == ibi.OrderStatus.Filled:

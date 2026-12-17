@@ -555,6 +555,8 @@ async def test_termination_waits_for_current_revision(
         assert await wait_for_condition(entered[0].is_set)
         assert not markers and not book.order_write_confirmed(1)
         assert book.orders.by_perm_id(101) is info
+        assert info.pending_partial_entry
+        book.finalize_partial_entry(info, Mock())
         release[0].set()
         assert await wait_for_condition(entered[1].is_set)
         assert restore(order_saver, state_saver).orders.by_id(1) is not None

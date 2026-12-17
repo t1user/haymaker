@@ -172,7 +172,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   protection or starting a roll for a pending manual close. Controller releases
   the holding after verifying cancellations and broker quantity. Keep other
   concrete expiries independent.
-- Attach protection only after complete entry filling. Stop-loss is critical;
+- Protect a full OPEN immediately. For a cancelled partial OPEN, wait for
+  reconciliation and the saved entry basis before installing protection.
+  Protect the actual holding before resuming a newer target or waiting roll.
+  Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.
   Copy both group and type from verified survivors. Reject unresolved,

@@ -639,8 +639,12 @@ the original entry Trade. Recovery stops if that Trade is unavailable.
 Repeated recovery does not duplicate stops. A surviving take-profit supplies its
 existing OCA group when the initial stop was never installed. An existing stop
 is left untouched, and a missing optional take-profit alone is not repaired.
-Partial entries still wait for complete filling; active closes and rolls keep
-their own sequencing. An already closed position receives no new brackets.
+A working partial entry keeps its original order and target. If IB confirms
+cancellation of the remainder, Controller compares the fills and held quantity
+with fresh broker positions. Book saves the signed quantity and weighted
+entry price, reducing the original target to the quantity held. A newer
+target keeps its own inputs. The model protects the holding before resuming
+a close, reversal or waiting roll. A closed position receives no new brackets.
 
 Missing entry evidence, ambiguous orders, unknown Contract ticks or a failed
 stop submission can prevent initial installation. If initial recovery fails

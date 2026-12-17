@@ -1176,3 +1176,32 @@ def test_take_profit_exports():
     for package in (components, execution):
         assert "TakeProfitAsStopMultiple" in package.__all__
         assert package.TakeProfitAsStopMultiple is TakeProfitAsStopMultiple
+
+
+@pytest.mark.parametrize("paid", [False, True])
+async def test_partial_cancellation_restart_and_late_fee(
+    entry_path, restart_entry, paid
+):
+    runtime, broker, _, _ = entry_path
+    entry = broker.submitted[0]
+    item = await broker.fill(entry, 1)
+    if paid:
+        await broker.commission(entry, item)
+    # Cancellation occurs while disconnected. Only completed history knows.
+    entry.orderStatus.status = "ApiCancelled"
+    fresh, session, controller, _ = restart_entry(runtime, broker)
+    assert await controller.run() is SyncOutcome.OK
+    state = fresh.book.positions._for_signal("alpha")
+    assert state.target_quantity == state.protection.entry_quantity == 1
+    assert (fresh.book.orders.by_id(1) is None) == paid
+    assert len(session.submitted) == 3
+    assert session.submitted[1].order.totalQuantity == 1
+    await session.fill(session.submitted[1])
+    restored, final, again, _ = restart_entry(fresh, session)
+    assert await again.run() is SyncOutcome.OK
+    if not paid:
+        assert restored.book.orders.by_id(1).partial_entry_finalized
+        await final.commission(final.submitted[0], final.submitted[0].fills[0])
+    assert not restored.book.positions.by_contract()
+    assert not restored.book.orders.outstanding_adjustments()
+    assert len(final.submitted) == 3

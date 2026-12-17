@@ -418,6 +418,11 @@ and distinguish pre-existing failures from regressions.
   roll orders work, not merely because a roll plan exists. Applied opt-in
   corrections align quantity and target; flattening clears position recovery
   inputs but preserves the direction block. Serialize full sync cycles.
+- Reserve a cancelled partial signal OPEN until immediate reconciliation
+  verifies its executions and fresh broker net. Save `partial_entry_finalized`
+  with the held entry basis and any reduction of the original target. Match
+  `params["target_created_at"]` and preserve newer decisions. A pending fee
+  can keep the finalized order resident after its position closes.
 - After order/fill and position reconciliation, Controller invokes model-owned
   initial-protection recovery before missing-bracket remediation. Controller
   disables trading on confirmed initial stop rejection. Preserve the order
