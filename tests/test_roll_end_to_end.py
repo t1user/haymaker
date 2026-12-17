@@ -97,7 +97,7 @@ async def test_daily_roll_defers_unavailable_state_without_persisting_block(
 
 
 @pytest.mark.parametrize("close_first", [False, True])
-@pytest.mark.parametrize("delivery", ["normal", "late", "history"])
+@pytest.mark.parametrize("delivery", ["normal", "pending_cancel", "history"])
 async def test_signal_roll_refreshes_after_pending_entry_or_close(
     rolling, close_first, delivery
 ):
@@ -133,21 +133,17 @@ async def test_signal_roll_refreshes_after_pending_entry_or_close(
         runtime.book.rolls.for_series(key).stage
         is FutureRollStage.WAITING_FOR_ACTIVE_WORK
     )
-    if delivery == "normal":
-        await broker.fill(pending)
-    else:
+    if delivery == "history":
         controller._broker_ready = False
-        item = await broker.fill(pending, withhold_execution=True)
-        controller.future_roller.recover()
-        assert (
-            runtime.book.rolls.for_series(key).stage
-            is FutureRollStage.WAITING_FOR_ACTIVE_WORK
-        )
-        if delivery == "history":
-            pending.fills.append(item)
-            assert await controller.sync() is SyncOutcome.OK
-        else:
-            await broker.deliver_execution(pending, item)
+        await broker.fill(pending, notify_events=False)
+        assert await controller.sync() is SyncOutcome.OK
+    else:
+        if delivery == "pending_cancel":
+            broker.delay_cancellations = True
+            broker.cancelOrder(pending.order)
+            broker.delay_cancellations = False
+            assert pending.orderStatus.status == "PendingCancel"
+        await broker.fill(pending, defer_status=True)
     await settle_events()
     if close_first:
         assert not any(isinstance(t.contract, ibi.Bag) for t in broker.submitted)
@@ -443,7 +439,7 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
     ]
 
 
-@pytest.mark.parametrize("delivery", ["late", "history", "cancel"])
+@pytest.mark.parametrize("delivery", ["split", "history", "cancel"])
 async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
     runtime, broker, controller, (old, active, _) = rolling
     model = SerialTargetExecutionModel(name="serial")
@@ -458,22 +454,21 @@ async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
         runtime.book.rolls.for_series(key).stage
         is FutureRollStage.WAITING_FOR_ACTIVE_WORK
     )
-    controller._broker_ready = False
     if delivery == "cancel":
         broker.cancelOrder(pending.order)
+    elif delivery == "history":
+        controller._broker_ready = False
+        await broker.fill(pending, notify_events=False)
+        assert await controller.sync() is SyncOutcome.OK
     else:
-        item = await broker.fill(pending, withhold_execution=True)
+        await broker.fill(pending, 1, defer_status=True)
         controller.future_roller.recover()
         assert (
             runtime.book.rolls.for_series(key).stage
             is FutureRollStage.WAITING_FOR_ACTIVE_WORK
         )
         assert broker.submitted[-1] is pending
-        if delivery == "history":
-            pending.fills.append(item)
-            assert await controller.sync() is SyncOutcome.OK
-        else:
-            await broker.deliver_execution(pending, item)
+        await broker.fill(pending, 1, defer_status=True)
     await settle_events()
     controller.future_roller.recover()
     assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
@@ -1228,7 +1223,7 @@ async def test_group_recover_missing_leg(
     first, second = broker.leg_evidence(spread, 100)
     if not aggregate:
         combo.fills.clear()
-    await broker.deliver_execution(combo, first)
+    await broker.deliver_leg(combo, first)
     broker.execDetailsEvent.emit(combo, first)
     assert runtime.book.positions.by_contract() == {old: 4, active: -1}
     assert (broker.quantities[old], broker.quantities[active]) == (4, 3 * direction - 1)

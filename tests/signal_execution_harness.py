@@ -180,7 +180,6 @@ class PositionBroker(ibi.IB):
         *,
         notify_filled: bool = True,
         notify_events: bool = True,
-        withhold_execution: bool = False,
         defer_status: bool = False,
         price: float = 100,
     ) -> ibi.Fill:
@@ -216,7 +215,7 @@ class PositionBroker(ibi.IB):
         )
         fill = ibi.Fill(trade.contract, execution, ibi.CommissionReport(), now)
         trade.fills.append(fill)
-        if notify_events and not withhold_execution:
+        if notify_events:
             # The live wrapper appends the execution before the status update.
             self.execDetailsEvent.emit(trade, fill)
             trade.fillEvent.emit(trade, fill)
@@ -231,19 +230,18 @@ class PositionBroker(ibi.IB):
             sum(item.execution.shares * item.execution.price for item in trade.fills)
             / trade.orderStatus.filled
         )
-        if withhold_execution:
-            trade.fills.pop()
         if notify_events:
             self.orderStatusEvent.emit(trade)
             trade.statusEvent.emit(trade)
-        await settle_events()
-        if complete:
-            if trade.order.ocaGroup:
-                for other in self.openTrades():
-                    if other.order.ocaGroup == trade.order.ocaGroup:
-                        self.cancelOrder(other.order)
-            if notify_filled and notify_events:
+            if complete and notify_filled:
                 trade.filledEvent.emit(trade)
+        if complete and trade.order.ocaGroup:
+            for other in self.openTrades():
+                if other.order.ocaGroup == trade.order.ocaGroup:
+                    if notify_events:
+                        self.cancelOrder(other.order)
+                    else:
+                        other.orderStatus.status = ibi.OrderStatus.Cancelled
         await settle_events()
         return fill
 
@@ -271,8 +269,8 @@ class PositionBroker(ibi.IB):
             detail(new, order.side, old_price + order.price),
         )
 
-    async def deliver_execution(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
-        """Deliver a withheld execution without repeating status or broker movement."""
+    async def deliver_leg(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
+        """Deliver an explicit BAG leg after the aggregate without moving the ledger."""
         trade.fills.append(fill)
         self.execDetailsEvent.emit(trade, fill)
         trade.fillEvent.emit(trade, fill)

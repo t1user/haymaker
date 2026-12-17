@@ -131,7 +131,11 @@ async def test_protective_exit_oca_and_direction_block(position, exit_index):
     runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
     await broker.fill(broker.submitted[0])
-    await broker.fill(broker.submitted[exit_index])
+    exit_trade = broker.submitted[exit_index]
+    await broker.fill(exit_trade, 1, defer_status=True)
+    assert runtime.book.positions.filled_quantity(exit_trade.contract) == 1
+    assert runtime.book.positions._for_signal("alpha").blocked_direction is None
+    await broker.fill(exit_trade, 1, defer_status=True)
     assert not broker.openTrades()
     assert not broker.positions()
     assert runtime.book.positions._for_signal("alpha").blocked_direction == 1
@@ -405,16 +409,18 @@ async def test_split_open_and_close_protect_before_reversal(position):
     signal.onData(observation(1))
     (entry,) = broker.submitted
     signal.onData(observation(-1))
-    opening = await broker.fill(entry, withhold_execution=True)
+    await broker.fill(entry, 1, defer_status=True)
     assert broker.submitted == [entry]
-    await broker.deliver_execution(entry, opening)
+    assert runtime.book.positions.filled_quantity(entry.contract) == 1
+    await broker.fill(entry, 1, defer_status=True)
     assert [
         runtime.book.orders.by_id(t.order.orderId).role for t in broker.submitted
     ] == ["OPEN", "STOP_LOSS", "TAKE_PROFIT", "CLOSE"]
     close = broker.submitted[-1]
-    closing = await broker.fill(close, withhold_execution=True)
+    await broker.fill(close, 1, defer_status=True)
     assert len(broker.submitted) == 4
-    await broker.deliver_execution(close, closing)
+    assert runtime.book.positions.filled_quantity(close.contract) == 1
+    await broker.fill(close, 1, defer_status=True)
     assert len(broker.submitted) == 5
     assert broker.submitted[-1].order.action == "SELL"
     assert broker.submitted[-1].order.totalQuantity == 2

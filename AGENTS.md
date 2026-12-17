@@ -302,7 +302,9 @@ and distinguish pre-existing failures from regressions.
   fill status, as observed in the operator's logs. Do not introduce live
   signal logic or tests that withhold an execution while delivering its
   fill status. Revisit only with contrary broker evidence. Offline recovery
-  and incomplete history still require execution reconciliation.
+  and incomplete history still require execution reconciliation. Use detached
+  completed orders and execution history to test gaps. BAG leg details can
+  arrive after the aggregate Filled status.
 - Account synchronously on execution, status, modification and commission events.
   Eventkit schedules awaitable listeners separately and cannot catch their later
   exceptions through the event error handler. Keep broker work outside accounting.

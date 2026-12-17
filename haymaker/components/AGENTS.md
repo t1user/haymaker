@@ -131,8 +131,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Use `book.orders.outstanding_adjustments` to reserve a target through
   unconfirmed cancellation and missing execution details. Fees and write
   confirmations alone do not delay convergence. Bind through Controller so
-  either late execution accounting or a successful sync resumes the current
-  target. Bind models and waiting rolls with distinct owners. Resume a
+  terminal status after live execution accounting or a successful sync
+  after offline recovery resumes the current target. Bind models and waiting rolls with distinct owners. Resume a
   roll only for the same waiting generation and participant. Protect a
   completed OPEN before acting on a pending reversal.
 - Stable model names promise recovery-compatible implementation/configuration.

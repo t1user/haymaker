@@ -54,6 +54,12 @@ Acknowledgement runs on a later loop turn. Tests can hold it to exercise
 rejection, cancellation, a fill before acknowledgement or a disconnected
 session. Book must register the order before the first callback.
 
+For live fills, the broker appends each execution and emits execution details
+and the Trade fill event before status. The IB status, Trade status and
+terminal events run together. Explicit BAG legs can follow aggregate status.
+Missing evidence tests use independent completed orders and execution history
+after disconnection. They verify one refresh and a stop on unresolved gaps.
+
 - `test_book_recovery_boundaries.py` checks interrupted operations,
   revision conflicts, acknowledgement order, drain failure and reset markers.
 - `test_controller.py` and `test_broker_parity.py` cover live and cached

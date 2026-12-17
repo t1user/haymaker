@@ -1057,13 +1057,7 @@ class Controller(Atom):
             ):
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
-                if trade.orderStatus.status == ibi.OrderStatus.Filled:
-                    # IB can deliver terminal status before the execution callback.
-                    asyncio.get_running_loop().call_soon(
-                        self._check_manual_order, info.orderId
-                    )
-                else:
-                    self.check_manual_status(info)
+                self.check_manual_status(info)
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
@@ -1118,11 +1112,6 @@ class Controller(Atom):
                     f"Unexplained live execution orderId={trade.order.orderId}"
                 )
             else:
-                waiting = (
-                    info.orderId in self._adjustment_callbacks
-                    and info.terminal
-                    and info.execution_gap()
-                )
                 self.register_position(trade, fill)
                 if (
                     info.signal_key
@@ -1131,8 +1120,6 @@ class Controller(Atom):
                     and self.broker_ready
                 ):
                     self.request_reconciliation()
-                if waiting:
-                    self._resume_adjustment(info.orderId)
         except (ValueError, TypeError) as exc:
             self.disable_trading(str(exc))
             if isinstance(exc, OrderIdentityError):

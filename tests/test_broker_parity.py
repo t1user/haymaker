@@ -1407,3 +1407,28 @@ async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
                 lambda: current.orderStatus.status == "Submitted"
             )
         assert events == [("new", "PendingSubmit", 0), ("status", "Submitted", 1001)]
+        events.clear()
+        broker.execDetailsEvent += lambda t, f: events.append(
+            ("execution", t.orderStatus.status, len(t.fills))
+        )
+        current.fillEvent += lambda t, f: events.append(
+            ("fill", t.orderStatus.status, len(t.fills))
+        )
+        current.statusEvent += lambda t: events.append(
+            ("trade status", t.orderStatus.status, t.order.permId)
+        )
+        current.filledEvent += lambda t: events.append(
+            ("filled", t.orderStatus.status, t.order.permId)
+        )
+        if broker is ib:
+            ib.wrapper.execDetails(-1, contract, fill(current).execution)
+            ib.wrapper.orderStatus(1, "Filled", 1, 0, 5000, 1001, 0, 5000, 0, "")
+        else:
+            await simulated.fill(current, price=5000)
+        assert events == [
+            ("execution", "Submitted", 1),
+            ("fill", "Submitted", 1),
+            ("status", "Filled", 1001),
+            ("trade status", "Filled", 1001),
+            ("filled", "Filled", 1001),
+        ]
