@@ -207,9 +207,7 @@ class FakeController:
         if trade.isDone():
             completed(trade)
         else:
-            self.book.bind_order_events(
-                trade, owner, filledEvent=completed, cancelledEvent=completed
-            )
+            self.book.bind_order_events(trade, owner, statusEvent=completed)
 
     def cancel(self, trade: ibi.Trade) -> ibi.Trade:
         """Make cancellation immediate while preserving normal callbacks."""
@@ -219,6 +217,7 @@ class FakeController:
         # Keep both broker events in the same turn before acknowledgement.
         with self.book._writer.operation():
             self.book.rebind_trade(trade)
+            trade.statusEvent.emit(trade)
             trade.cancelledEvent.emit(trade)
         return trade
 
@@ -282,6 +281,7 @@ def apply_fill(book, trade: ibi.Trade, quantity: float, exec_id: str) -> None:
     fill = fill._replace(commissionReport=ibi.CommissionReport())
     trade.fills[-1] = fill
     book.apply_fill(trade, fill)
+    trade.statusEvent.emit(trade)
     if trade.orderStatus.status == ibi.OrderStatus.Filled:
         trade.filledEvent.emit(trade)
     book.update_commission(trade, fill, report)
@@ -629,7 +629,7 @@ def test_contract_roll_waits_for_active_target_adjustment(book):
     assert book.orders.by_id(controller.trades[-1].order.orderId).role == "ROLL"
 
 
-def test_contract_execution_transfer_recovery_after_owner_write(
+async def test_contract_execution_transfer_recovery_after_owner_write(
     book, monkeypatch, order_saver, state_saver
 ):
     """A crash between absolute writes cannot add to the destination twice."""
@@ -641,9 +641,8 @@ def test_contract_execution_transfer_recovery_after_owner_write(
     executor = roller.register_executor()
     roller.roll()
     trade = controller.trades[-1]
-    # Suppress the callback, then reproduce persisted ROLL_FILLED recovery.
-    trade.filledEvent.clear()
     apply_fill(book, trade, 2, "transfer-crash")
+    controller.suspend_broker_work()
     state = book.rolls.for_series("ng-series")
     assert state.stage is FutureRollStage.ROLL_FILLED
     original = state_saver.replace_book
@@ -1212,7 +1211,9 @@ def test_replacement_fill_before_roll_advancement(
     assert len(controller.trades) == 2
 
 
-def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_saver):
+async def test_contract_roll_finishes_without_resident_bag(
+    book, order_saver, state_saver
+):
     """Restore both expiries from one owner without a resident BAG or OPEN."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_contract_position(book, old)
@@ -1222,8 +1223,9 @@ def test_contract_roll_finishes_without_resident_bag(book, order_saver, state_sa
     roller.register_executor()
     roller.roll()
     combo = controller.trades[-1]
-    combo.filledEvent.clear()
     apply_fill(book, combo, 2, "contract-bag")
+    controller.suspend_broker_work()
+    controller.broker_ready = True
     assert not book.orders.query()
     fresh = Book(
         contract_registry=book.contract_registry,

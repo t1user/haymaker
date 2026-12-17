@@ -313,8 +313,8 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert runtime.book.positions.filled_quantity(old) == broker.quantities[old] == 1
     assert notifications == []
     assert read_positions(state_saver) == {old.conId: 1, active.conId: 2}
-    # Exercise recovery without the Trade's filledEvent callback.
-    await broker.fill(combo, 1, notify_filled=False)
+    # Recover the persisted movement before deferred roll advancement.
+    await broker.fill(combo, 1, settle=False)
     controller.future_roller.recover()
     await settle_events()
     assert len(notifications) == 1
@@ -396,7 +396,7 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
         )
         assert runtime.book.signal_direction("alpha") == 1
         reverse_during_roll = False
-    await broker.fill(combo, notify_filled=False)
+    await broker.fill(combo, settle=False)
     controller.future_roller.recover()
     await settle_events()
     state = runtime.book.positions._for_signal("alpha")
@@ -1176,7 +1176,9 @@ async def test_group_transfer_restarts_at_saved_cursor(
             "advance",
             lambda state: advance(state) if state.participant_index == 0 else None,
         )
-    await broker.fill(combo, price=1.5, notify_filled=pause != "balanced")
+    await broker.fill(combo, price=1.5, settle=pause != "balanced")
+    if pause == "balanced":
+        controller.suspend_broker_work()
     await broker.commission(combo, combo.fills[0])
     _check_endpoints(rolling, state_saver, 4, 2)
     assert runtime.book.orders.by_id(combo.order.orderId) is None
@@ -1218,8 +1220,9 @@ async def test_group_recover_missing_leg(
     await settle_events()
     (combo,) = _spreads(broker)
     spread = await broker.fill(
-        combo, price=1.5 * direction, notify_filled=False, notify_events=aggregate
+        combo, price=1.5 * direction, settle=False, notify_events=aggregate
     )
+    controller.suspend_broker_work()
     first, second = broker.leg_evidence(spread, 100)
     if not aggregate:
         combo.fills.clear()

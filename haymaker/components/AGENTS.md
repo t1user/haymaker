@@ -130,9 +130,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   reconciled Book state even when the original Trade still says Submitted.
 - Use `book.orders.outstanding_adjustments` to reserve a target through
   unconfirmed cancellation and missing execution details. Fees and write
-  confirmations alone do not delay convergence. Bind through Controller so
-  terminal status after live execution accounting or a successful sync
-  after offline recovery resumes the current target. Bind models and waiting rolls with distinct owners. Resume a
+  confirmations alone do not delay convergence. Register distinct model and
+  waiting roll callbacks through Controller by order ID. Controller checks
+  settlement once after terminal status accounting and again after sync.
+  Keep adjustment callbacks independent of Trade event subscriptions. Resume a
   roll only for the same waiting generation and participant. Protect a
   completed OPEN before acting on a pending reversal.
 - Stable model names promise recovery-compatible implementation/configuration.

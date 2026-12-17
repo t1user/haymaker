@@ -3280,3 +3280,35 @@ async def test_scheduled_pass_rechecks_execution(controller_runtime, monkeypatch
     await asyncio.sleep(0)
     await controller._extra_sync
     recover.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["Filled", "Cancelled", "ApiCancelled"])
+async def test_one_adjustment_check_for_multiple_owners(controller_runtime, status):
+    runtime, controller, _ = controller_runtime
+    trade = controller.trade(
+        contract(),
+        ibi.MarketOrder("BUY", 1),
+        role=StandardOrderRole.TARGET_ADJUSTMENT,
+        execution_model_name="serial",
+    )
+    callbacks = []
+    for owner in ("model", "roll", "roll"):
+        controller.bind_adjustment(trade, owner, partial(callbacks.append, owner))
+    if status == "Filled":
+        item = fill(trade)
+        item.commissionReport.execId = ""
+        trade.fills.append(item)
+        controller.onExecDetailsEvent(trade, item)
+        trade.orderStatus.filled = 1
+    trade.orderStatus.status = status
+    controller.onOrderStatusEvent(trade)
+    controller.onOrderStatusEvent(trade)
+    assert not callbacks
+    assert controller._scheduled_adjustments == {trade.order.orderId}
+    if status != "Filled":
+        assert runtime.book.orders.by_id(trade.order.orderId) is None
+    await asyncio.sleep(0)
+    assert callbacks == ["model", "roll"]
+    assert (
+        not controller._adjustment_callbacks and not controller._scheduled_adjustments
+    )

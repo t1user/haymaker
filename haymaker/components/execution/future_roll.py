@@ -1168,8 +1168,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             id(self),
             statusEvent=resume,
             fillEvent=resume,
-            filledEvent=resume,
-            cancelledEvent=resume,
         )
 
     def _continue_cancellation(self, state: RollState) -> None:

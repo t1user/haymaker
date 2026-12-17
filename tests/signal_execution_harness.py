@@ -178,12 +178,12 @@ class PositionBroker(ibi.IB):
         trade: ibi.Trade,
         quantity: float | None = None,
         *,
-        notify_filled: bool = True,
+        settle: bool = True,
         notify_events: bool = True,
         defer_status: bool = False,
         price: float = 100,
     ) -> ibi.Fill:
-        """Execute shares and OCA, optionally withholding all events while offline."""
+        """Account trades and OCA. Use settle=False to snapshot before deferred work."""
         quantity = trade.remaining() if quantity is None else quantity
         if (
             not trade.isActive()
@@ -233,7 +233,7 @@ class PositionBroker(ibi.IB):
         if notify_events:
             self.orderStatusEvent.emit(trade)
             trade.statusEvent.emit(trade)
-            if complete and notify_filled:
+            if complete:
                 trade.filledEvent.emit(trade)
         if complete and trade.order.ocaGroup:
             for other in self.openTrades():
@@ -242,7 +242,8 @@ class PositionBroker(ibi.IB):
                         self.cancelOrder(other.order)
                     else:
                         other.orderStatus.status = ibi.OrderStatus.Cancelled
-        await settle_events()
+        if settle:
+            await settle_events()
         return fill
 
     def leg_evidence(

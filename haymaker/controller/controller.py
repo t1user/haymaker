@@ -144,6 +144,9 @@ class Controller(Atom):
     _adjustment_callbacks: dict[int, dict[object, Callable[[], None]]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _scheduled_adjustments: set[int] = field(
+        default_factory=set, init=False, repr=False
+    )
     _protection_recovery: dict[
         str, tuple[Callable[[], None], Callable[[], bool] | None]
     ] = field(default_factory=dict, init=False, repr=False)
@@ -336,6 +339,7 @@ class Controller(Atom):
         self._scheduled = False
         self._cancel_deadline()
         self._adjustment_callbacks.clear()
+        self._scheduled_adjustments.clear()
         self.book.release_signal()
         self._broker_ready = False
 
@@ -1042,8 +1046,8 @@ class Controller(Atom):
             )
             return
         self.execution_changed()
-        # Synchronous retirement can detach the cancelledEvent listener.
-        if trade.orderStatus.status in {"Cancelled", "ApiCancelled"}:
+        # Book may already have evicted the order during synchronous accounting.
+        if trade.orderStatus.status in {"Filled", "Cancelled", "ApiCancelled"}:
             self._resume_adjustment(trade.order.orderId)
         info = self.book.orders.by_id(trade.order.orderId)
         if info is not None:
@@ -1153,26 +1157,25 @@ class Controller(Atom):
         self.book.defer_signal(order_id)
         self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
 
-        def completed(_trade: ibi.Trade) -> None:
-            self._resume_adjustment(order_id)
-
         if trade.isDone():
             self._resume_adjustment(order_id)
-        else:
-            self.book.bind_order_events(
-                trade, owner, filledEvent=completed, cancelledEvent=completed
-            )
 
     def _resume_adjustment(self, order_id: int) -> None:
-        if order_id not in self._adjustment_callbacks:
+        if (
+            order_id not in self._adjustment_callbacks
+            or order_id in self._scheduled_adjustments
+        ):
             return
 
         generation = self.broker_generation
+        self._scheduled_adjustments.add(order_id)
 
         def resume() -> None:
+            if generation != self.broker_generation:
+                return
+            self._scheduled_adjustments.discard(order_id)
             if (
-                generation != self.broker_generation
-                or self._trading_disabled
+                self._trading_disabled
                 or self._sync_lock.locked()
                 or self.reset
                 or self.zero
@@ -1193,6 +1196,7 @@ class Controller(Atom):
                         f"Deferred adjustment failed for orderId={order_id}: {exc}"
                     )
                     return
+            self.execution_changed()
 
         try:
             loop = asyncio.get_running_loop()
@@ -1200,7 +1204,6 @@ class Controller(Atom):
             resume()
         else:
             loop.call_soon(resume)
-            loop.call_soon(self.execution_changed)
 
     def _schedule_manual_check(self, info: OrderInfo) -> None:
         close = self.book.safety.for_contract(info.trade.contract)

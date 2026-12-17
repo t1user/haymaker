@@ -139,15 +139,16 @@ def execution_fill(trade, quantity, exec_id):
     )
 
 
-def apply_fill(controller, trade, quantity, exec_id="exec-1", complete=True):
+async def apply_fill(controller, trade, quantity, exec_id="exec-1", complete=True):
     fill = execution_fill(trade, quantity, exec_id)
     trade.fills.append(fill)
+    controller.register_position(trade, fill)
     trade.orderStatus.filled += quantity
     trade.orderStatus.remaining -= quantity
     if complete:
         trade.orderStatus.status = ibi.OrderStatus.Filled
-    info = controller.book.orders.by_id(trade.order.orderId)
-    controller.register_position(info.trade, fill)
+    controller.onOrderStatusEvent(trade)
+    await asyncio.sleep(0)
     return fill
 
 
@@ -228,14 +229,14 @@ def test_serial_accepts_separate_concrete_expiries_within_one_series(
     assert trader.trades[-1].contract.conId == 2
 
 
-def test_serial_adjusts_requested_expiry_not_other_held_expiry(execution_runtime):
+async def test_serial_adjusts_requested_expiry_not_other_held_expiry(execution_runtime):
     runtime, controller, trader = execution_runtime
     held = contract(con_id=1)
     next_contract = contract(con_id=2)
     runtime.contract_registry = SeriesRegistry((held, next_contract))
     model = SerialTargetExecutionModel(name="serial")
     model.onData(target(1, con_id=1))
-    apply_fill(controller, trader.trades[-1], 1)
+    await apply_fill(controller, trader.trades[-1], 1)
 
     model.onData(target(2, con_id=2))
 
@@ -243,7 +244,7 @@ def test_serial_adjusts_requested_expiry_not_other_held_expiry(execution_runtime
     assert trader.trades[-1].order.totalQuantity == 2
 
 
-def test_serial_executes_concrete_target_without_implicit_roll_decision(
+async def test_serial_executes_concrete_target_without_implicit_roll_decision(
     execution_runtime,
 ):
     runtime, controller, trader = execution_runtime
@@ -253,7 +254,7 @@ def test_serial_executes_concrete_target_without_implicit_roll_decision(
     runtime.contract_registry = SeriesRegistry((active, next_contract))
     model = SerialTargetExecutionModel(name="serial")
     model.onData(target(1, con_id=1))
-    apply_fill(controller, trader.trades[-1], 1)
+    await apply_fill(controller, trader.trades[-1], 1)
 
     model.onData(target(2, con_id=2))
 
@@ -267,13 +268,12 @@ def test_serial_model_rejects_wrong_message_at_runtime(execution_runtime):
         SerialTargetExecutionModel(name="serial").onData({"filled_quantity": 1})
 
 
-def test_serial_model_supports_same_side_resizing(execution_runtime):
+async def test_serial_model_supports_same_side_resizing(execution_runtime):
     _, controller, trader = execution_runtime
     model = SerialTargetExecutionModel(name="serial")
     model.onData(target(1))
     first = trader.trades[0]
-    apply_fill(controller, first, 1)
-    first.filledEvent.emit(first)
+    await apply_fill(controller, first, 1)
 
     assert len(trader.trades) == 1
 
@@ -293,8 +293,7 @@ async def test_serial_target_supersedes_while_order_active(execution_runtime):
     assert len(trader.trades) == 1
 
     first = trader.trades[0]
-    apply_fill(controller, first, 1)
-    first.filledEvent.emit(first)
+    await apply_fill(controller, first, 1)
     await asyncio.sleep(0)
 
     assert len(trader.trades) == 2
@@ -437,7 +436,7 @@ def test_bracket_model_validates_recovery_inputs(execution_runtime, value):
     assert model.book.positions._for_signal("alpha") is None
 
 
-def test_brackets_attach_only_after_complete_entry_fill(execution_runtime):
+async def test_brackets_attach_only_after_complete_entry_fill(execution_runtime):
     _, controller, trader = execution_runtime
     model = BracketExecutionModel(
         "alpha",
@@ -453,14 +452,11 @@ def test_brackets_attach_only_after_complete_entry_fill(execution_runtime):
         )
     )
     entry = trader.trades[0]
-    apply_fill(controller, entry, 1, complete=False)
-    entry.filledEvent.emit(entry)
+    await apply_fill(controller, entry, 1, complete=False)
 
     assert len(trader.trades) == 1
 
-    apply_fill(controller, entry, 1, exec_id="exec-2")
-    entry.orderStatus.avgFillPrice = 100
-    entry.filledEvent.emit(entry)
+    await apply_fill(controller, entry, 1, exec_id="exec-2")
 
     assert len(trader.trades) == 2
     assert controller.book.orders.by_id(2).role == StandardOrderRole.STOP_LOSS
@@ -469,7 +465,7 @@ def test_brackets_attach_only_after_complete_entry_fill(execution_runtime):
     )
 
 
-def test_regular_close_joins_active_signal_oca_group(execution_runtime):
+async def test_regular_close_joins_active_signal_oca_group(execution_runtime):
     """A regular close lets IB cancel stop and take-profit through OCA."""
 
     _, controller, trader = execution_runtime
@@ -488,9 +484,7 @@ def test_regular_close_joins_active_signal_oca_group(execution_runtime):
         )
     )
     entry = trader.trades[0]
-    apply_fill(controller, entry, 1)
-    entry.orderStatus.avgFillPrice = 100
-    entry.filledEvent.emit(entry)
+    await apply_fill(controller, entry, 1)
     brackets = trader.trades[1:3]
     oca_group = brackets[0].order.ocaGroup
 
@@ -535,9 +529,7 @@ async def test_entry_fill_continues_to_newer_close_target(execution_runtime):
         )
     )
 
-    apply_fill(controller, entry, 1)
-    entry.orderStatus.avgFillPrice = 100
-    entry.filledEvent.emit(entry)
+    await apply_fill(controller, entry, 1)
     await wait_for_condition(lambda: len(trader.trades) == 3)
 
     assert [
@@ -578,8 +570,7 @@ async def test_reversal_closes_then_opens_new_position(execution_runtime):
 
     close = trader.trades[0]
     assert close.order.action == "SELL"
-    apply_fill(controller, close, 1)
-    close.filledEvent.emit(close)
+    await apply_fill(controller, close, 1)
     await asyncio.sleep(0)
 
     assert trader.trades[1].order.action == "SELL"
@@ -587,7 +578,7 @@ async def test_reversal_closes_then_opens_new_position(execution_runtime):
     assert runtime.book.positions._for_signal("alpha").protection_inputs == {"atr": 5}
 
 
-def test_stop_fill_closes_position_and_prevents_restart_reentry(
+async def test_stop_fill_closes_position_and_prevents_restart_reentry(
     execution_runtime,
 ):
     runtime, controller, trader = execution_runtime
@@ -613,7 +604,7 @@ def test_stop_fill_closes_position_and_prevents_restart_reentry(
     )
 
     assert stop is not None
-    apply_fill(controller, stop, 1)
+    await apply_fill(controller, stop, 1)
 
     state = runtime.book.positions._for_signal("alpha")
     assert state.filled_quantity == 0
@@ -996,11 +987,7 @@ async def test_router_suppresses_live_model_change_until_order_is_accounted(
     assert other.accepted == []
     assert "target suppressed" in caplog.text
 
-    working.orderStatus.status = ibi.OrderStatus.Filled
-    controller.onOrderStatusEvent(working)
-    router.onData(flatten)
-    assert other.accepted == []
-    apply_fill(controller, working, working.order.totalQuantity)
+    await apply_fill(controller, working, working.order.totalQuantity)
     router.onData(flatten)
     assert other.accepted == [flatten]
 
@@ -1059,7 +1046,7 @@ def test_router_hands_idle_recovered_target_to_current_model(execution_runtime):
     assert state.target_created_at == created_at
 
 
-def test_serial_recovery_handoff_converges_from_existing_quantity(
+async def test_serial_recovery_handoff_converges_from_existing_quantity(
     execution_runtime,
 ):
     runtime, controller, trader = execution_runtime
@@ -1069,7 +1056,7 @@ def test_serial_recovery_handoff_converges_from_existing_quantity(
         role=StandardOrderRole.TARGET_ADJUSTMENT,
         execution_model_name="old",
     )
-    apply_fill(controller, filled, 1)
+    await apply_fill(controller, filled, 1)
     runtime.book.update_target(
         ContractTarget(
             execution_model_name="old",
@@ -1114,7 +1101,7 @@ def test_stale_serial_target_is_not_emitted_as_accepted(execution_runtime):
     assert accepted == [newer]
 
 
-def test_serial_recovery_rebinds_active_order_completion(execution_runtime):
+async def test_serial_recovery_rebinds_active_order_completion(execution_runtime):
     runtime, _, trader = execution_runtime
     model = SerialTargetExecutionModel(name="serial")
     model.onData(target(1))
@@ -1129,10 +1116,13 @@ def test_serial_recovery_rebinds_active_order_completion(execution_runtime):
 
     model.onStart({})
 
-    assert len(rebound.filledEvent) == 1
+    assert not len(rebound.filledEvent)
+    model.onData(target(3))
+    await apply_fill(runtime.controller, rebound, 1)
+    assert len(trader.trades) == 2 and trader.trades[1].order.totalQuantity == 2
 
 
-def test_bracket_recovery_rebinds_active_entry_fill(execution_runtime):
+async def test_bracket_recovery_rebinds_active_entry_fill(execution_runtime):
     runtime, _, trader = execution_runtime
     model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
     model.onData(
@@ -1154,4 +1144,6 @@ def test_bracket_recovery_rebinds_active_entry_fill(execution_runtime):
 
     model.onStart({})
 
-    assert len(rebound.filledEvent) == 1
+    assert not len(rebound.filledEvent)
+    await apply_fill(runtime.controller, rebound, 1)
+    assert len(trader.trades) == 2 and trader.trades[1].order.orderType == "STP"

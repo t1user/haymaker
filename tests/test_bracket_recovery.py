@@ -69,12 +69,19 @@ async def entry_path(atom_runtime_factory, request):
     return runtime, broker, model, pipe
 
 
+async def account_before_suspension(runtime, broker):
+    """Stop after the entry write and before deferred bracket installation."""
+    await broker.fill(broker.submitted[0], settle=False)
+    runtime.controller.suspend_broker_work()
+
+
 @pytest.fixture
 def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
     """Restore a fresh graph, using executions rather than completed Trade history."""
 
     def restart(runtime, broker, *, save_async=False, stop=None, with_profit=True):
         """Detach all old model callbacks and restore the actual saved documents."""
+        runtime.controller.suspend_broker_work()
         book = Book(
             order_saver=order_saver,
             state_saver=state_saver,
@@ -143,7 +150,7 @@ async def test_recover_after_fill_accounted_but_callback_missed(
 ):
     """Even an already terminal persisted entry is inspected without event replay."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], price=103, notify_filled=False)
+    await broker.fill(broker.submitted[0], price=103, settle=False)
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     assert len(replacement.submitted) == 3
@@ -156,10 +163,10 @@ async def test_live_duplicate_completion_uses_accounted_price(entry_path):
     runtime, broker, model, _ = entry_path
     entry = broker.submitted[0]
     await broker.fill(entry, 2, price=100)
-    await broker.fill(entry, 1, price=103, notify_filled=False)
+    await broker.fill(entry, 1, price=103, settle=False)
     entry.orderStatus.avgFillPrice = 0
-    entry.filledEvent.emit(entry)
-    entry.filledEvent.emit(entry)
+    broker.orderStatusEvent.emit(entry)
+    broker.orderStatusEvent.emit(entry)
     await settle_events()
     assert len(broker.submitted) == 3
     assert broker.submitted[1].order.auxPrice == 91
@@ -434,7 +441,7 @@ async def test_recovery_between_leg_submissions(
 ):
     """A lone stop is sufficient; a lone take-profit lends its existing OCA group."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     runtime.controller.trade(
         state.contract,
@@ -493,7 +500,7 @@ async def test_partial_entry_recovers_binding_but_not_brackets(
 async def test_closed_position_is_not_protected_again(entry_path, restart_entry):
     """An entry and its close may both complete before protection recovery runs."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     close = runtime.controller.trade(
         state.contract,
@@ -513,7 +520,7 @@ async def test_closed_position_is_not_protected_again(entry_path, restart_entry)
 async def test_active_close_keeps_its_own_sequencing(entry_path, restart_entry):
     """Remove policy must not submit a second close during missed-entry recovery."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     runtime.controller.trade(
         state.contract,
@@ -553,7 +560,7 @@ async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_s
 async def test_incomplete_evidence_fails_without_fabricated_stop(entry_path, missing):
     """Critical recovery failure is explicit even when missing_brackets is ignore."""
     runtime, broker, model, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     if missing == "fills":
         runtime.book.orders.by_id(1).fills = ()
     else:
@@ -571,7 +578,7 @@ async def test_controller_disables_on_initial_protection_recovery_failure(
 ):
     """Ignore policy does not conceal a failed attempted initial installation."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     runtime.book._update_signal_state(replace_signal_state(state, protection_inputs={}))
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
@@ -585,7 +592,7 @@ async def test_controller_disables_on_initial_protection_recovery_failure(
 async def test_recovery_uses_held_inputs_not_pending_target(entry_path, restart_entry):
     """New target inputs cannot overwrite the original position's protection basis."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     runtime.book._update_signal_state(
         replace_signal_state(state, target_protection_inputs={"atr": 99})
@@ -598,7 +605,7 @@ async def test_recovery_uses_held_inputs_not_pending_target(entry_path, restart_
 async def test_recovery_requires_real_contract_tick(entry_path):
     """Offline repair must not price orders using the bracket leg's fallback tick."""
     runtime, broker, model, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     runtime.contract_registry.details.clear()
     with pytest.raises(RuntimeError, match="minimum tick"):
         model.recover_protection()
@@ -608,7 +615,7 @@ async def test_recovery_requires_real_contract_tick(entry_path):
 async def test_delayed_entry_callback_cannot_protect_replacement_position(entry_path):
     """The signal key alone is not enough to authorize installing old brackets."""
     runtime, broker, model, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
     runtime.book._update_signal_state(
         replace_signal_state(state, position_id="new-position")
@@ -620,7 +627,7 @@ async def test_delayed_entry_callback_cannot_protect_replacement_position(entry_
 async def test_suppressed_stop_does_not_leave_only_take_profit(entry_path, monkeypatch):
     """A failed critical submission is surfaced before attempting an optional exit."""
     runtime, broker, model, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     submission = Mock(return_value=None)
     monkeypatch.setattr(runtime.controller, "trade", submission)
     with pytest.raises(RuntimeError, match="stop submission was suppressed"):
@@ -703,7 +710,8 @@ async def test_initial_brackets_without_resident_entry(
     entry = broker.submitted[0]
     await broker.fill(entry, 1, price=100)
     assert runtime.book.protection.for_signal("alpha").entry_price is None
-    await broker.fill(entry, 2, price=106, notify_filled=False)
+    await broker.fill(entry, 2, price=106, settle=False)
+    runtime.controller.suspend_broker_work()
     for item in broker.submitted[0].fills:
         await broker.commission(broker.submitted[0], item)
     assert order_saver.store["orders"][1]["terminated"]
@@ -732,7 +740,7 @@ async def test_custom_trade_extraction_requires_resident_entry(
             return {**FixedStop._extract_trade(trade), "order_id": trade.order.orderId}
 
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], notify_filled=False)
+    await account_before_suspension(runtime, broker)
     for item in broker.submitted[0].fills:
         await broker.commission(broker.submitted[0], item)
     assert order_saver.store["orders"][1]["terminated"]
@@ -1083,7 +1091,9 @@ async def test_bracket_options(entry_path, expected, saved, monkeypatch):
     monkeypatch.setattr(broker, "isConnected", lambda: True)
     model.stop = TrailingStop(2)
     entry = broker.submitted[0]
-    fill = await broker.fill(entry, price=100, notify_filled=not saved)
+    fill = await broker.fill(entry, price=100, settle=not saved)
+    if saved:
+        runtime.controller.suspend_broker_work()
     await broker.commission(entry, fill)
     if saved:
         assert runtime.book.orders.by_id(1) is None

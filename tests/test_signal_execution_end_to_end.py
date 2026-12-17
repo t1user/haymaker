@@ -214,7 +214,7 @@ async def test_differing_contract_exit_and_reversal(
 @pytest.mark.parametrize(
     "close_filled, supersede", [(0, False), (1, False), (2, False), (2, True)]
 )
-async def test_reversal_recovers_new_contract_without_close_filled_callback(
+async def test_reversal_recovers_new_contract_before_deferred_continuation(
     position,
     atom_runtime_factory,
     order_saver,
@@ -243,7 +243,8 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
         lambda: broker.submitted[-1].orderStatus.status == "Submitted"
     )
     if close_filled:
-        await broker.fill(broker.submitted[-1], close_filled, notify_filled=False)
+        await broker.fill(broker.submitted[-1], close_filled, settle=False)
+    runtime.controller.suspend_broker_work()
     assert len(broker.submitted) == 4
     # Detached documents and a new IB/Controller/model graph: no old closures.
     order_saver.store[order_saver.collection] = deepcopy(
