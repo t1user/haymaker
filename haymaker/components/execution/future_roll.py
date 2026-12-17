@@ -1105,16 +1105,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 "outsideRth",
                 "ocaGroup",
                 "ocaType",
-                "lmtPrice",
-                "auxPrice",
-                "trailingPercent",
-                "trailStopPrice",
-                "triggerPrice",
                 "adjustedOrderType",
-                "adjustedStopPrice",
-                "adjustedStopLimitPrice",
-                "adjustedTrailingAmount",
-                "lmtPriceOffset",
+                *_exit_fields(expected.orderType, expected.adjustedOrderType),
             )
         )
 
@@ -1322,9 +1314,11 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         self, state: RollState, group: RollBrackets, term: ProtectionTerms
     ) -> ibi.Order:
         if group.restoring:
+            options = ibi.util.dataclassNonDefaults(term.order)
+            _filter_exit_prices(options)
             return ibi.Order(
                 **{
-                    **ibi.util.dataclassNonDefaults(term.order),
+                    **options,
                     "orderId": 0,
                     "permId": 0,
                     "clientId": 0,
@@ -1580,13 +1574,54 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         return ibi.Order(**options)
 
 
+_EXIT_PRICES = {
+    "lmtPrice",
+    "auxPrice",
+    "trailStopPrice",
+    "trailingPercent",
+    "triggerPrice",
+    "adjustedStopPrice",
+    "adjustedStopLimitPrice",
+    "adjustedTrailingAmount",
+    "adjustableTrailingUnit",
+    "lmtPriceOffset",
+}
+
+
+def _exit_fields(kind: str, adjustment: str) -> dict[str, bool]:
+    """Map applicable fields to whether they are absolute price levels."""
+    fields = {}
+    if kind in {"LMT", "STP LMT"}:
+        fields["lmtPrice"] = True
+    if kind in {"STP", "STP LMT"}:
+        fields["auxPrice"] = True
+    if kind in {"TRAIL", "FIX PEGGED"}:
+        fields.update(trailStopPrice=True, auxPrice=False, trailingPercent=False)
+    if kind == "STP LMT" or adjustment == "STP LMT":
+        fields["lmtPriceOffset"] = False
+    if adjustment:
+        fields.update(triggerPrice=True, adjustedStopPrice=True)
+        if adjustment == "STP LMT":
+            fields["adjustedStopLimitPrice"] = True
+        if adjustment == "TRAIL":
+            fields.update(adjustedTrailingAmount=False, adjustableTrailingUnit=False)
+    return fields
+
+
+def _filter_exit_prices(options: dict[str, Any]) -> dict[str, bool]:
+    fields = _exit_fields(options["orderType"], options.get("adjustedOrderType", ""))
+    for name in _EXIT_PRICES - fields.keys():
+        options.pop(name, None)
+    return fields
+
+
 def _translate_exit_prices(options: dict[str, Any], spread: float, tick: float) -> None:
-    """Translate absolute prices once. TRAIL auxPrice is a distance."""
-    fields = ["lmtPrice", "trailStopPrice", "triggerPrice", "adjustedStopPrice"]
-    if options.get("orderType") in {"STP", "STP LMT"}:
-        fields.append("auxPrice")
-    for name in fields:
-        if options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE:
+    """Translate only applicable absolute prices, including zero and negative levels."""
+    for name, absolute in _filter_exit_prices(options).items():
+        if (
+            absolute
+            and options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE
+        ):
             options[name] = misc.round_tick(options[name] + spread, tick)
 
 

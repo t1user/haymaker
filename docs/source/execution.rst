@@ -837,7 +837,11 @@ the usual bracket policy check after pending adjustments settle.
 The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages
-and offsets stay unchanged. A normal roll preserves the working trail level
+and offsets stay unchanged.
+Copy and verify only applicable prices. LMT uses the limit, STP the stop
+and STP LMT both. TRAIL uses its explicit stop level. Adjustments use
+the trigger and adjusted stop, plus the adjusted limit for STP LMT.
+Zero and negative levels count as prices. A normal roll preserves the working trail level
 when IB supplies it. Book keeps the original entry price and a cumulative
 signed adjustment. To recover entry-relative terms, calculate the original
 leg first, then translate its absolute prices by that adjustment.

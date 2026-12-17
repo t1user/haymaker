@@ -1314,8 +1314,38 @@ async def test_signed_roll_movements_with_unrelated_holder(
 
 
 @pytest.mark.parametrize("side,spread", [("SELL", 1.25), ("BUY", -1.25)])
-@pytest.mark.parametrize("kind", ["STP", "STP LMT", "TRAIL", "FIX PEGGED"])
-def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
+@pytest.mark.parametrize(
+    "kind,levels,unchanged",
+    [
+        ("LMT", {"lmtPrice": -2}, {}),
+        ("STP", {"auxPrice": 0}, {}),
+        ("STP LMT", {"auxPrice": 2.5, "lmtPrice": 0}, {"lmtPriceOffset": 0.25}),
+        ("TRAIL", {"trailStopPrice": 0}, {"trailingPercent": 1}),
+        ("FIX PEGGED", {"trailStopPrice": 0}, {"auxPrice": 2.5}),
+        (
+            "STP",
+            {
+                "auxPrice": 0,
+                "triggerPrice": 5,
+                "adjustedStopPrice": 4,
+                "adjustedStopLimitPrice": -1,
+            },
+            {"adjustedOrderType": "STP LMT"},
+        ),
+        (
+            "STP",
+            {"auxPrice": 0, "triggerPrice": 5, "adjustedStopPrice": 4},
+            {
+                "adjustedOrderType": "TRAIL",
+                "adjustedTrailingAmount": 1.5,
+                "adjustableTrailingUnit": 1,
+            },
+        ),
+    ],
+)
+def test_roll_translates_only_absolute_exit_prices(
+    side, spread, kind, levels, unchanged
+):
     original = ibi.Order(
         orderId=10,
         permId=11,
@@ -1326,12 +1356,8 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
         action=side,
         totalQuantity=2,
         orderType=kind,
-        auxPrice=2.5,
-        triggerPrice=5,
-        adjustedStopPrice=4,
-        adjustedTrailingAmount=1.5,
-        trailStopPrice=0,
-        lmtPriceOffset=0.25,
+        **levels,
+        **unchanged,
     )
     terms = ProtectionTerms(
         original, {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25}
@@ -1341,11 +1367,40 @@ def test_roll_translates_only_absolute_exit_prices(side, spread, kind):
     assert new.orderId == new.permId == new.parentId == new.parentPermId == 0
     assert new.transmit and not new.orderRef
     assert new.orderType == ("TRAIL" if kind == "FIX PEGGED" else kind)
-    assert new.auxPrice == (2.5 + spread if kind.startswith("STP") else 2.5)
-    assert new.triggerPrice == 5 + spread and new.adjustedStopPrice == 4 + spread
-    assert new.trailStopPrice == spread and new.adjustedTrailingAmount == 1.5
-    assert new.lmtPrice == ibi.util.UNSET_DOUBLE and new.lmtPriceOffset == 0.25
-    assert original.triggerPrice == 5 and original.trailStopPrice == 0
+    for name, price in levels.items():
+        assert getattr(original, name) == price
+        assert getattr(new, name) == price + spread
+    for name, value in unchanged.items():
+        assert getattr(new, name) == value
+
+
+@pytest.mark.parametrize("kind", ["STP", "TRAIL"])
+def test_unused_limit_normalized_on_acknowledgement(kind):
+    source = ibi.Order(orderType=kind, lmtPrice=0, auxPrice=10)
+    if kind == "TRAIL":
+        source.trailStopPrice = 97.5
+    executor = SignalFutureRollExecutor
+    expected = executor._replacement_order(
+        ProtectionTerms(source, {}), 2, "group", 0.25
+    )
+    assert expected.lmtPrice == ibi.util.UNSET_DOUBLE
+    if kind == "TRAIL":
+        assert expected.trailStopPrice == 99.5 and expected.auxPrice == 10
+    wrapper = ibi.IB().wrapper
+    actual = replace(expected, orderId=1)
+    trade = ibi.Trade(ibi.Future(), actual)
+    wrapper.trades[0, 1] = trade
+    wrapper.openOrder(
+        1,
+        trade.contract,
+        replace(actual, lmtPrice=0),
+        ibi.OrderState(status="Submitted"),
+    )
+    assert actual.lmtPrice == 0
+    assert executor._same_terms(actual, expected)
+    assert not executor._same_terms(replace(actual, auxPrice=11), expected)
+    if kind == "TRAIL":
+        assert not executor._same_terms(replace(actual, trailStopPrice=100), expected)
 
 
 def test_restart_registered_profit_without_stop(

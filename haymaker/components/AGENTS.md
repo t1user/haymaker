@@ -256,6 +256,10 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Add the signed spread once to absolute exit prices, including fixed
   stop prices, triggers and any explicit trailing stop level. Keep distances
   and offsets unchanged, including TRAIL `auxPrice`.
+  Copy and verify only applicable prices. LMT uses the limit, STP the stop
+  and STP LMT both. TRAIL uses its explicit stop level. Adjustments use
+  the trigger and adjusted stop, plus the adjusted limit for STP LMT.
+  Zero and negative levels count as prices.
 - Book transfers the position and adds the signed spread to
   `ProtectionState.price_adjustment` once. Preserve the original entry facts.
   Move a matching nonzero target on the old Contract with its holding.
