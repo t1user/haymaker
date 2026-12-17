@@ -41,7 +41,7 @@ from haymaker.controller.controller import SyncOutcome
 
 
 @pytest.fixture
-def entry_path(atom_runtime_factory, request):
+async def entry_path(atom_runtime_factory, request):
     """Build the complete signal execution pipeline with real Controller accounting."""
     broker = PositionBroker()
     runtime = atom_runtime_factory(ib=broker)
@@ -898,45 +898,17 @@ async def test_restore_rechecks_ownership_and_evidence(
 
 
 @pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
-@pytest.mark.parametrize("delayed", [True, False])
-async def test_rejected_restoration_does_not_repeat(
-    entry_path, restart_entry, role, delayed, monkeypatch
-):
+async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, role):
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.cancelOrder(broker.submitted[1 if role == "STOP_LOSS" else 2].order)
     fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
     controller.missing_brackets = "restore"
-    place = session.placeOrder
-
-    def reject(trade):
-        trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        trade.log.append(
-            ibi.TradeLogEntry(
-                time=datetime.now(timezone.utc),
-                status="Cancelled",
-                errorCode=201,
-                message="rejected",
-            )
-        )
-
-    def immediate(contract, order):
-        trade = place(contract, order)
-        reject(trade)
-        return trade
-
-    if not delayed:
-        monkeypatch.setattr(session, "placeOrder", immediate)
     try:
-        result = await controller.sync()
-        if delayed:
-            assert result is SyncOutcome.OK
-            trade = session.submitted[-1]
-            reject(trade)
-            session.orderStatusEvent.emit(trade)
-            session.errorEvent.emit(
-                trade.order.orderId, 201, "rejected", trade.contract
-            )
+        assert await controller.sync() is SyncOutcome.OK
+        trade = session.submitted[-1]
+        session.reject(trade)
+        session.errorEvent.emit(trade.order.orderId, 201, "rejected", trade.contract)
         assert await controller.sync() is (
             SyncOutcome.FAILED if role == "STOP_LOSS" else SyncOutcome.OK
         )
@@ -956,7 +928,7 @@ async def test_rejected_restoration_does_not_repeat(
 
 @pytest.mark.parametrize("fill_stop", [False, True])
 async def test_restore_interrupted_between_replacements(
-    entry_path, restart_entry, monkeypatch, fill_stop
+    entry_path, restart_entry, fill_stop
 ):
     """Compare fresh exposure or restart with only the registered stop."""
     runtime, broker, _, _ = entry_path
@@ -965,40 +937,21 @@ async def test_restore_interrupted_between_replacements(
         broker.cancelOrder(trade.order)
     fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
     controller.missing_brackets = "restore"
-    submit = controller.trade
     abort = asyncio.Event()
     controller.set_sync_abort_event(abort)
-
-    def interrupt(contract, order, **kwargs):
-        trade = submit(contract, order, **kwargs)
-        assert kwargs["role"] == "STOP_LOSS"
+    session.delay_submissions = True
+    submitted = asyncio.Event()
+    session.newOrderEvent += lambda trade: submitted.set()
+    try:
+        comparison = asyncio.create_task(controller.sync())
+        await asyncio.wait_for(submitted.wait(), 2)
+        stop = session.submitted[-1]
+        assert fresh.book.orders.by_id(stop.order.orderId).role == "STOP_LOSS"
         if fill_stop:
-            now = datetime.now(timezone.utc)
-            execution = ibi.Execution(
-                acctNumber="test",
-                time=now,
-                orderId=order.orderId,
-                permId=order.permId,
-                execId="instant-stop",
-                side="SLD",
-                shares=3,
-                price=90,
-            )
-            item = ibi.Fill(contract, execution, ibi.CommissionReport(), now)
-            session.quantities[contract] = 0
-            trade.fills.append(item)
-            trade.orderStatus.filled = 3
-            trade.orderStatus.remaining = 0
-            trade.orderStatus.status = ibi.OrderStatus.Filled
-            session.execDetailsEvent.emit(trade, item)
-            session.orderStatusEvent.emit(trade)
+            await session.fill(stop, price=90)
         else:
             abort.set()
-        return trade
-
-    monkeypatch.setattr(controller, "trade", interrupt)
-    try:
-        assert await controller.sync() is (
+        assert await comparison is (
             SyncOutcome.OK if fill_stop else SyncOutcome.ABORTED
         )
         assert len(session.submitted) == 4
@@ -1009,6 +962,8 @@ async def test_restore_interrupted_between_replacements(
         await fresh.book.close()
     _, cold, restarted, _ = restart_entry(fresh, session)
     restarted.missing_brackets = "restore"
+    if not fill_stop:
+        cold.acknowledge(cold.submitted[-1])
     assert await restarted.sync() is SyncOutcome.OK
     if fill_stop:
         assert not cold.openTrades()
@@ -1048,6 +1003,8 @@ async def test_initial_stop_rejection_requires_review(entry_path, restart_entry,
     runtime, broker, model, pipe = entry_path
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
+    assert broker.submitted[2].order.orderType == "LMT"
+    assert runtime.book.orders.by_id(broker.submitted[2].order.orderId) is not None
     message = "rejected" if code == 201 else "YOUR ORDER IS NOT ACCEPTED"
     stop.orderStatus.status = ibi.OrderStatus.Cancelled
     stop.log.append(
@@ -1094,30 +1051,6 @@ async def test_initial_stop_ordinary_cancellation(entry_path):
     assert runtime.book.protection.for_signal("alpha").stop_installed
 
 
-async def test_immediate_stop_rejection_skips_profit(entry_path, monkeypatch):
-    runtime, broker, model, pipe = entry_path
-    place = broker.placeOrder
-
-    def reject(contract, order):
-        trade = place(contract, order)
-        trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        trade.log.append(
-            ibi.TradeLogEntry(
-                time=datetime.now(timezone.utc),
-                status="Cancelled",
-                errorCode=201,
-                message="rejected",
-            )
-        )
-        return trade
-
-    monkeypatch.setattr(broker, "placeOrder", reject)
-    await broker.fill(broker.submitted[0])
-    assert len(broker.submitted) == 2
-    assert runtime.controller._trading_disabled
-    assert runtime.book.safety.review_reason
-
-
 @pytest.mark.parametrize(
     "entry_path,expected",
     [
@@ -1158,6 +1091,10 @@ async def test_bracket_options(entry_path, expected, saved, monkeypatch):
     initial = broker.openTrades()
     for trade in initial:
         broker.cancelOrder(trade.order)
+    broker.delay_submissions = True
+    assert not model.restore_brackets()
+    (stop,) = broker.openTrades()
+    broker.acknowledge(stop)
     assert model.restore_brackets()
     for pair in (initial, broker.openTrades()):
         stop, profit = [t.order for t in pair]
@@ -1205,3 +1142,14 @@ async def test_partial_cancellation_restart_and_late_fee(
     assert not restored.book.positions.by_contract()
     assert not restored.book.orders.outstanding_adjustments()
     assert len(final.submitted) == 3
+
+
+async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch):
+    runtime, broker, _, _ = entry_path
+    send = Mock(side_effect=RuntimeError("local send failed"))
+    monkeypatch.setattr(broker, "placeOrder", send)
+    await broker.fill(broker.submitted[0])
+    send.assert_called_once()
+    assert send.call_args.args[1].orderType == "STP"
+    assert runtime.controller._trading_disabled
+    assert len(broker.submitted) == 1

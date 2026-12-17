@@ -949,8 +949,8 @@ class BracketExecutionModel(ExecutionModel):
     def restore_brackets(self) -> bool:
         """Restore missing configured legs after a successful broker comparison.
 
-        Keep compatible survivors and their OCA identity. A fill during
-        submission requests another comparison before any further work.
+        Keep compatible survivors and their OCA identity. Wait for a working
+        stop acknowledgement before restoring a missing take-profit.
         """
         state = self.book.positions.for_signal(self.signal_key)
         if not state or not state.filled_quantity:
@@ -988,11 +988,6 @@ class BracketExecutionModel(ExecutionModel):
                 self.stop_options,
                 dynamic,
             )
-            if (
-                trade.orderStatus.status == ibi.OrderStatus.Filled
-                or self.book.positions.for_signal(self.signal_key) != state
-            ):
-                return False
             stop, profit = self._restoration_exits(state)
             if (
                 not stop
@@ -1019,7 +1014,7 @@ class BracketExecutionModel(ExecutionModel):
         ):
             return False
         try:
-            trade = self._restore_leg(
+            self._restore_leg(
                 state,
                 self.take_profit,
                 StandardOrderRole.TAKE_PROFIT,
@@ -1037,7 +1032,7 @@ class BracketExecutionModel(ExecutionModel):
                 exc,
             )
             return True
-        return trade.orderStatus.status != ibi.OrderStatus.Filled
+        return True
 
     def _restoration_exits(
         self, state: SignalPosition
@@ -1105,9 +1100,7 @@ class BracketExecutionModel(ExecutionModel):
             position_id=state.position_id,
             params=memo,
         )
-        if trade is None or not (
-            trade.isActive() or trade.orderStatus.status == ibi.OrderStatus.Filled
-        ):
+        if trade is None:
             raise RuntimeError(f"Restored {role} submission failed")
         return trade
 
@@ -1205,13 +1198,6 @@ class BracketExecutionModel(ExecutionModel):
             )
             if submitted is None and role == StandardOrderRole.STOP_LOSS:
                 raise RuntimeError("Critical initial stop submission was suppressed")
-            if role == StandardOrderRole.STOP_LOSS and submitted is not None:
-                if submitted.orderStatus.status == ibi.OrderStatus.Filled:
-                    return  # Do not install another exit while this fill is accounted.
-                if not submitted.isActive():
-                    raise RuntimeError(
-                        "Critical initial stop was rejected or cancelled"
-                    )
 
 
 __all__ = [

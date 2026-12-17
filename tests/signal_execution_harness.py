@@ -48,31 +48,39 @@ class PositionBroker(ibi.IB):
         self.contracts.update((contract.conId, contract) for contract in contracts)
 
     def placeOrder(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
-        """Accept a broker order and assign real-shaped IB identifiers."""
+        """Register a local pending order before any broker callback."""
         self.references.append(order.orderRef)
         order.orderId = len(self.submitted) + 1
-        order.permId = 1000 + order.orderId
+        order.permId = 0
         trade = ibi.Trade(
             contract=contract,
             order=order,
             orderStatus=ibi.OrderStatus(
                 orderId=order.orderId,
-                permId=order.permId,
-                status=(
-                    ibi.OrderStatus.PendingSubmit
-                    if self.delay_submissions
-                    else ibi.OrderStatus.Submitted
-                ),
+                status=ibi.OrderStatus.PendingSubmit,
                 remaining=order.totalQuantity,
             ),
         )
         self.submitted.append(trade)
-        if not self.delay_submissions:
-            self.acknowledgements.append(trade)
         self.newOrderEvent.emit(trade)
+        if not self.delay_submissions:
+            asyncio.get_running_loop().call_soon(self._acknowledge_pending, trade)
         return trade
 
+    def _acknowledge_pending(self, trade: ibi.Trade) -> None:
+        if trade.orderStatus.status == ibi.OrderStatus.PendingSubmit:
+            self.acknowledge(trade)
+
+    @staticmethod
+    def _assign_perm_id(trade: ibi.Trade) -> None:
+        if not trade.order.permId:
+            trade.order.permId = 1000 + trade.order.orderId
+        trade.orderStatus.permId = trade.order.permId
+
     def acknowledge(self, trade: ibi.Trade, status: str = "Submitted") -> None:
+        if trade.isDone():
+            return
+        self._assign_perm_id(trade)
         self.acknowledgements.append(trade)
         trade.orderStatus.status = status
         self.orderStatusEvent.emit(trade)
@@ -183,6 +191,7 @@ class PositionBroker(ibi.IB):
             and trade.orderStatus.status != ibi.OrderStatus.PendingCancel
         ) or not 0 < quantity <= trade.remaining():
             raise ValueError("Fill must belong to an active order's remainder")
+        self._assign_perm_id(trade)
         self._execution_number += 1
         now = datetime.now(timezone.utc)
         side = 1 if trade.order.action == "BUY" else -1

@@ -49,6 +49,11 @@ matching execution. This index belongs on the offline copy.
 
 ## Recovery coverage
 
+The test broker returns a local `PendingSubmit` Trade with its order ID.
+Acknowledgement runs on a later loop turn. Tests can hold it to exercise
+rejection, cancellation, a fill before acknowledgement or a disconnected
+session. Book must register the order before the first callback.
+
 - `test_book_recovery_boundaries.py` checks interrupted operations,
   revision conflicts, acknowledgement order, drain failure and reset markers.
 - `test_controller.py` and `test_broker_parity.py` cover live and cached

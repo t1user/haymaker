@@ -7,6 +7,7 @@ from dataclasses import replace
 import ib_insync as ibi
 import pytest
 from copy import deepcopy
+from helpers import wait_for_condition
 from signal_execution_harness import (
     PositionBroker,
     PositionSignalModel,
@@ -234,6 +235,9 @@ async def test_reversal_recovers_new_contract_without_close_filled_callback(
     )
     decision = runtime.book.targets.for_signal("alpha")
     close_id = broker.submitted[-1].order.orderId
+    assert await wait_for_condition(
+        lambda: broker.submitted[-1].orderStatus.status == "Submitted"
+    )
     if close_filled:
         await broker.fill(broker.submitted[-1], close_filled, notify_filled=False)
     assert len(broker.submitted) == 4

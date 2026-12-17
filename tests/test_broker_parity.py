@@ -1371,3 +1371,39 @@ async def test_clock_offset_after_reset(controller_runtime, caplog):
     assert caplog.text.count("at or before reset") == 1
     assert not controller._trading_disabled
     assert runtime.book.positions.filled_quantity(current.contract) == 1
+
+
+async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
+    from signal_execution_harness import PositionBroker
+
+    ib = ibi.IB()
+    ib.wrapper.clientId = 0
+    monkeypatch.setattr(ib.client, "getReqId", lambda: 1)
+    monkeypatch.setattr(ib.client, "placeOrder", Mock())
+    simulated = PositionBroker()
+    contract = trade().contract
+    for broker in (ib, simulated):
+        events = []
+        broker.newOrderEvent += lambda t: events.append(
+            ("new", t.orderStatus.status, t.order.permId)
+        )
+        broker.orderStatusEvent += lambda t: events.append(
+            ("status", t.orderStatus.status, t.order.permId)
+        )
+        current = broker.placeOrder(contract, ibi.MarketOrder("BUY", 1))
+        assert current.order.orderId == 1
+        assert events == [("new", "PendingSubmit", 0)]
+        if broker is ib:
+            acknowledged = deepcopy(current.order)
+            acknowledged.permId = 1001
+            acknowledged.lmtPrice = 0
+            ib.wrapper.openOrder(
+                1, contract, acknowledged, ibi.OrderState(status="Submitted")
+            )
+            assert current.order.lmtPrice == 0
+            ib.wrapper.orderStatus(1, "Submitted", 0, 1, 0, 1001, 0, 0, 0, "")
+        else:
+            assert await wait_for_condition(
+                lambda: current.orderStatus.status == "Submitted"
+            )
+        assert events == [("new", "PendingSubmit", 0), ("status", "Submitted", 1001)]

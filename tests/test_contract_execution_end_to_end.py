@@ -254,3 +254,21 @@ async def test_adjustment_waits_for_execution(
         assert not reached
         assert len(broker.submitted) == 2
         assert broker.submitted[1].order.totalQuantity == (2 if partial else 1)
+
+
+async def test_pending_order_registered_before_acknowledgement(contract_execution):
+    runtime, broker, portfolio, model, _ = contract_execution
+    broker.delay_submissions = True
+    portfolio.onData(signal("alpha", 101, 2))
+    (entry,) = broker.submitted
+    info = runtime.book.orders.by_id(entry.order.orderId)
+    assert info.trade is entry and not info.permId
+    assert entry.orderStatus.status == "PendingSubmit"
+    portfolio.onData(signal("alpha", 101, 3))
+    await settle_events()
+    assert broker.submitted == [entry]
+    broker.acknowledge(entry)
+    assert info.permId and runtime.book.orders.by_perm_id(info.permId) is info
+    assert broker.submitted == [entry]
+    await broker.fill(entry)
+    assert broker.submitted[1].order.totalQuantity == 1

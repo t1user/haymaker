@@ -35,7 +35,7 @@ def apply_day_preset(broker, trade):
         wrapper.error(trade.order.orderId, 10349, "Preset applied DAY", "")
 
 
-def test_blank_market_tif_triggers_wrapper_cancellation():
+async def test_blank_market_tif_triggers_wrapper_cancellation():
     broker = PositionBroker()
     trade = broker.placeOrder(ibi.Bag(), ibi.MarketOrder("BUY", 1))
     apply_day_preset(broker, trade)
@@ -702,10 +702,9 @@ async def test_transfer_existing_exits(rolling, roles, direction):
     assert len(broker.references) == len(set(broker.references)) == 4 + len(roles)
 
 
-@pytest.mark.parametrize("delayed", [True, False])
 @pytest.mark.parametrize("reject", [("STP",), ("LMT",), ("STP", "LMT")])
 @pytest.mark.parametrize("policy", ["ignore", "warn", "remove", "restore"])
-async def test_rejected_roll_exit(rolling, monkeypatch, reject, delayed, policy):
+async def test_rejected_roll_exit(rolling, reject, policy):
     runtime, broker, controller, (old, active, _) = rolling
     model = BracketExecutionModel(
         "alpha",
@@ -726,50 +725,21 @@ async def test_rejected_roll_exit(rolling, monkeypatch, reject, delayed, policy)
     controller.future_roller.roll()
     await settle_events()
     controller.missing_brackets = policy
-    place = broker.placeOrder
-
-    def reject_order(trade):
-        trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        trade.log.append(
-            ibi.TradeLogEntry(
-                time=datetime.now(timezone.utc),
-                status="Cancelled",
-                errorCode=201,
-                message="rejected",
-            )
-        )
-
-    replacements = {}
-
-    def install(contract, order):
-        trade = place(contract, order)
-        if (
-            contract != active
-            or order.orderType not in {"STP", "LMT"}
-            or order.orderType in replacements
-        ):
-            return trade
-        replacements[order.orderType] = trade
-        if order.orderType in reject:
-            if delayed:
-                trade.orderStatus.status = ibi.OrderStatus.PendingSubmit
-            else:
-                reject_order(trade)
-        return trade
-
-    monkeypatch.setattr(broker, "placeOrder", install)
+    broker.delay_submissions = True
     await broker.fill(broker.submitted[-1], price=1.25)
+    broker.delay_submissions = False
+    replacements = {
+        t.order.orderType: t for t in broker.submitted if t.contract == active
+    }
     assert list(replacements) == ["STP", "LMT"]
     for role, trade in replacements.items():
-        assert trade.order.orderType == role
-        if delayed and role in reject:
-            assert runtime.book.rolls.for_signal("alpha") is not None
-            reject_order(trade)
-            broker.orderStatusEvent.emit(trade)
-            trade.statusEvent.emit(trade)
-            trade.cancelledEvent.emit(trade)
+        assert runtime.book.rolls.for_signal("alpha") is not None
+        if role in reject:
+            broker.reject(trade)
             broker.errorEvent.emit(trade.order.orderId, 201, "rejected", active)
-            await settle_events()
+        else:
+            broker.acknowledge(trade)
+    await settle_events()
     assert runtime.book.rolls.for_signal("alpha") is None
     await controller._extra_sync
     assert not runtime.book.safety.review_reason
@@ -1379,40 +1349,27 @@ async def test_group_exit_race(rolling, restart_group, state_saver, expiry, role
 
 
 @pytest.mark.parametrize("policy", ["ignore", "warn", "remove", "restore"])
-async def test_group_rejected_stop_does_not_change_other_exits(
-    rolling, policy, monkeypatch
-):
+async def test_group_rejected_stop_does_not_change_other_exits(rolling, policy):
     await _open_group(rolling)
     runtime, broker, controller, (old, active, _) = rolling
     controller.missing_brackets = policy
     controller.future_roller.roll()
     await settle_events()
-    place = broker.placeOrder
-
-    rejected = []
-
-    def reject_first(contract, order):
-        t = place(contract, order)
-        if (
-            not rejected
-            and contract == active
-            and order.orderType == "STP"
-            and order.totalQuantity == 5
-        ):
-            rejected.append(t)
-            t.orderStatus.status = ibi.OrderStatus.Cancelled
-            t.log.append(
-                ibi.TradeLogEntry(
-                    time=datetime.now(timezone.utc),
-                    status="Cancelled",
-                    errorCode=201,
-                    message="rejected",
-                )
-            )
-        return t
-
-    monkeypatch.setattr(broker, "placeOrder", reject_first)
+    broker.delay_submissions = True
     await broker.fill(_spreads(broker)[0], price=1.5)
+    broker.delay_submissions = False
+    batch = [
+        t
+        for t in broker.openTrades()
+        if t.contract == active and t.orderStatus.status == "PendingSubmit"
+    ]
+    assert len(batch) == 4
+    for trade in batch:
+        if trade.order.orderType == "STP" and trade.order.totalQuantity == 5:
+            broker.reject(trade)
+        else:
+            broker.acknowledge(trade)
+    await settle_events()
     await controller._extra_sync
     (beta,) = runtime.book.orders.active(signal_key="beta", role="STOP_LOSS")
     assert beta.signed_total_quantity == 2 and beta.trade.contract == active
@@ -2140,11 +2097,15 @@ async def test_two_series_share_one_scheduled_comparison(rolling, monkeypatch):
         return await read()
 
     monkeypatch.setattr(broker, "reqPositionsAsync", positions)
+    # Keep one BAG acknowledgement from invalidating the other snapshot.
+    broker.delay_submissions = True
     controller.future_roller.roll()
     controller.schedule_sync()
-    for _ in range(5):
-        await settle_events()
+    assert await wait_for_condition(lambda: len(_spreads(broker)) == 2)
     first, last = _spreads(broker)
+    broker.delay_submissions = False
+    broker.acknowledge(first)
+    broker.acknowledge(last)
     await broker.fill(first, price=1)
     await settle_events()
     assert controller.execution_in_progress and controller._scheduled
@@ -2174,42 +2135,6 @@ async def test_partial_then_second_exit_fill_stays_blocked(rolling, state_saver)
     assert runtime.book.targets.for_signal("alpha").target_quantity == 5
     assert stop.remaining() == 3
     _check_endpoints(rolling, state_saver, 4, 0)
-
-
-@pytest.mark.parametrize("reject", [True, False])
-async def test_immediate_bag_outcome(rolling, monkeypatch, reject):
-    await _open_group(rolling)
-    runtime, broker, controller, (old, active, _) = rolling
-    place = broker.placeOrder
-
-    def terminal(contract, order):
-        trade = place(contract, order)
-        if isinstance(contract, ibi.Bag):
-            trade.orderStatus.status = "Cancelled"
-            if reject:
-                trade.log.append(
-                    ibi.TradeLogEntry(
-                        time=datetime.now(timezone.utc),
-                        status="Cancelled",
-                        errorCode=201,
-                        message="rejected",
-                    )
-                )
-        return trade
-
-    monkeypatch.setattr(broker, "placeOrder", terminal)
-    controller.future_roller.roll()
-    await settle_events()
-    await settle_events()
-    state = runtime.book.rolls.for_signal("alpha")
-    assert state.stage is FutureRollStage.BLOCKED
-    assert len(_spreads(broker)) == 1
-    assert sum(len(g.replacements) for g in state.brackets.values()) == 4 * int(reject)
-    for key in ("alpha", "beta"):
-        assert runtime.book.positions.for_signal(key).contract == old
-        assert not runtime.book.orders.active(signal_key=key, contract=active)
-    if controller._extra_sync:
-        await controller._extra_sync
 
 
 @pytest.mark.parametrize("mismatch", [True, False])

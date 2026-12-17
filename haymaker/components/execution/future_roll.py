@@ -227,8 +227,6 @@ class FutureRollExecutor(ABC):
             self._block(state, f"Roll submission failed for {state.series_key!r}")
             return
         self._bind_roll(trade, state.series_key)
-        if self._fully_filled(trade):
-            self.onRollFilledEvent(trade, state.series_key)
 
     def _bind_roll(self, trade: ibi.Trade, series_key: str) -> None:
         self.book.bind_order_events(
@@ -688,7 +686,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 return
             current = self.book.rolls.for_series(state.series_key)
             if current and current.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
-                self._observe_bag(current)
+                self._wait(current)
 
     def _waiting(self, state: RollState) -> RollState:
         if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
@@ -1401,9 +1399,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 registered = self.book.orders.by_id(trade.order.orderId)
                 assert registered is not None
                 self._listen(registered, state)
-                if registered.fills or not self._held(p, contract):
-                    self._confirm_brackets(state)
-                    return
+
         self._confirm_brackets(state)
 
     def _confirm_brackets(self, state: RollState, *, verified: bool = False) -> None:
