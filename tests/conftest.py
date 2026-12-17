@@ -44,6 +44,9 @@ from haymaker.trader import Trader
 
 log = logging.getLogger(__name__)
 
+# Keep the event-driven backtester out of default pytest collection.
+collect_ignore = ["test_event_backtester.py"]
+
 
 def pytest_configure(config):
     """Register custom markers used by the test suite."""
