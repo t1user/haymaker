@@ -1,7 +1,7 @@
 import asyncio
 import importlib
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import ib_insync as ibi
@@ -285,23 +285,60 @@ def test_HistoricalDataStreamer_durationStr_with_daily_last_bar_date():
         assert streamer._last_bar_date == date(2026, 1, 26)
 
 
-def test_HistoricalDataStreamer_removes_invalid_bars_from_emitted_history():
-    """A rejected historical bar should not reappear in a later snapshot."""
+@pytest.mark.parametrize(
+    "timestamp,size",
+    [
+        (date(2026, 1, 26), "1 day"),
+        (datetime(2026, 1, 26, 10, 1, tzinfo=timezone(timedelta(hours=-6))), "1 min"),
+    ],
+)
+def test_rejected_completed_bar_can_return_in_history(timestamp, size, caplog):
     streamer = HistoricalDataStreamer(
-        ibi.Future(symbol="NQ", exchange="CME"),
+        ibi.Future(symbol="NQ", localSymbol="NQH6", conId=123, exchange="CME"),
         10000,
-        "1 min",
+        size,
         "TRADES",
     )
-    first = make_bar(datetime(2026, 1, 26, 10, 0))
-    invalid = make_bar(datetime(2026, 1, 26, 10, 1), price=math.nan)
-    latest = make_bar(datetime(2026, 1, 26, 10, 2))
-    emitted: list[list[ibi.BarData]] = []
+    invalid = make_bar(timestamp)
+    invalid.open = math.nan
+    invalid.low = -math.inf
+    invalid.average = math.inf
+    emitted = []
     streamer.dataEvent += emitted.append
+    with caplog.at_level("INFO", logger="haymaker.components.streamers"):
+        streamer.on_new_bar([])
+        streamer.on_new_bar([invalid])
+        assert not emitted
+        snapshot = [invalid, make_bar(timestamp + timedelta(days=1))]
+        streamer.on_new_bar(snapshot)
+    assert len(emitted) == 1 and emitted[0] is snapshot
+    assert snapshot[0] is invalid and math.isnan(invalid.open)
+    (record,) = caplog.records
+    assert record.levelname == "INFO"
+    for detail in (
+        "NQH6",
+        "conId=123",
+        f"barSizeSetting={size}",
+        "whatToShow=TRADES",
+        f"date={timestamp}",
+        "open=nan",
+        "low=-inf",
+        "average=inf",
+    ):
+        assert detail in record.getMessage()
 
-    streamer.on_new_bar([first, invalid, latest])
 
-    assert emitted == [[first, latest]]
+@pytest.mark.parametrize("size", [1000, 30000, 60000])
+def test_historical_update_checks_only_the_newest_bar(size, monkeypatch):
+    streamer = HistoricalDataStreamer(
+        ibi.Future(symbol="NQ", exchange="CME"), size, "1 min", "TRADES"
+    )
+    check = Mock(wraps=streamer._is_valid_bar)
+    monkeypatch.setattr(streamer, "_is_valid_bar", check)
+    latest = make_bar(date(2026, 1, 27))
+    history = [make_bar(date(2026, 1, 26))] * (size - 1) + [latest]
+    streamer.on_new_bar(history)
+    check.assert_called_once_with(latest)
 
 
 def test_HistoricalDataStreamer_accepts_finite_nonpositive_prices():
@@ -327,7 +364,8 @@ def test_HistoricalDataStreamer_ignores_unavailable_average_for_midpoint():
     )
     bar = make_bar(datetime(2026, 1, 26))
     bar.average = math.nan
-
+    assert streamer._is_valid_bar(bar)
+    bar.average = None
     assert streamer._is_valid_bar(bar)
 
 

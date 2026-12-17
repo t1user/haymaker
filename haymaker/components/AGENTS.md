@@ -294,6 +294,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   HistoricalDataStreamer reads its saved endpoint to shorten backfills. They
   share runtime-default market stores by bar size, data type and RTH policy.
   `datastore=False` disables only streamer lookup; the aggregator requires storage.
+- In the historical bar experiment validate only the newest completed bar.
+  Require finite OHLC and, for TRADES, average. Log all invalid fields at
+  INFO and skip that update. Advance the cursor even on rejection. Emit the
+  next valid snapshot unchanged. Earlier rejected bars can appear in later
+  calculations and storage. Keep the forming bar out and leave IB history intact.
 - Initial historical requests intentionally use `timeout=0`: a long backfill
   alone is not grounds for cancellation/restart. Keep subsequent stale-update
   monitoring separate.

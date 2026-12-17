@@ -123,8 +123,12 @@ class HistoricalDataStreamer(Streamer):
 
     Use this source when a strategy needs an initial bar history followed by
     updates from ``reqHistoricalDataAsync(keepUpToDate=True)``. It emits a
-    list of completed ``BarData`` objects only when a new valid completed bar
-    is available; the final work-in-progress bar is excluded.
+    list of completed ``BarData`` objects, excluding the forming bar.
+
+    This experiment checks only the newest completed bar. If a required
+    price is missing or nonfinite, the streamer logs the fields at INFO
+    and skips that update. A later snapshot can include the rejected bar
+    in calculations and storage. The streamer does not backfill it.
 
     Args:
         contract: Contract specification registered with the runtime.
@@ -277,17 +281,33 @@ class HistoricalDataStreamer(Streamer):
             log.debug(f"Empty emit for {self!s}: {e}")
 
     def on_new_bar(self, bars: list[ibi.BarData]) -> None:
-        """Emit a completed historical snapshot without invalid bars."""
-        if not bars or not self._is_valid_bar(bars[-1]):
-            return
-        self.dataEvent.emit([bar for bar in bars if self._is_valid_bar(bar)])
+        """Emit the supplied history unchanged when its newest bar is valid."""
+        if bars and self._is_valid_bar(bars[-1]):
+            self.dataEvent.emit(bars)
 
     def _is_valid_bar(self, bar: ibi.BarData) -> bool:
-        """Return whether a historical bar has finite applicable prices."""
-        prices = [bar.open, bar.high, bar.low, bar.close]
+        """Log all invalid prices together, preserving the broker timestamp."""
+        fields: tuple[str, ...] = ("open", "high", "low", "close")
         if self.whatToShow == "TRADES":
-            prices.append(bar.average)
-        return all(math.isfinite(price) for price in prices)
+            fields += ("average",)
+        invalid = []
+        for field_name in fields:
+            value = getattr(bar, field_name, None)
+            if value is None or not math.isfinite(value):
+                invalid.append(f"{field_name}={value!r}")
+        if not invalid:
+            return True
+        contract = self.contract
+        log.info(
+            "Rejected completed bar %s conId=%s barSizeSetting=%s whatToShow=%s date=%s %s",
+            contract.localSymbol or contract.symbol,
+            contract.conId,
+            self.barSizeSetting,
+            self.whatToShow,
+            bar.date,
+            ", ".join(invalid),
+        )
+        return False
 
     def onContractChanged(
         self, old_contract: ibi.Contract, new_contract: ibi.Contract
