@@ -639,9 +639,15 @@ the original entry Trade. Recovery stops if that Trade is unavailable.
 Repeated recovery does not duplicate stops. A surviving take-profit supplies its
 existing OCA group when the initial stop was never installed. An existing stop
 is left untouched, and a missing optional take-profit alone is not repaired.
+
 A partial stop-loss or take-profit fill reduces a satisfied target to the
 signed quantity still held. Book retains the original entry basis and any
-superseding decision. Check each sibling's remaining quantity with IB.
+superseding decision. A working GTC order can outlast the execution history
+available after reconnecting. Haymaker uses the fills saved in Book to
+calculate each exit's remaining quantity and checks it against IB's order
+status. Check each sibling separately. A partial fill alone does not confirm
+that IB reduced the other order.
+
 An unfinished roll handles its own exits. A full protective exit sets the
 target to zero and blocks re-entry in that direction for lock-aware processors.
 An older mismatch without new fill evidence still requires review.
@@ -920,6 +926,8 @@ regular hours. An unverified working order on either expiry blocks the roll.
 Once executions close the position, the executor requests cancellation of
 any live sibling even if the Filled status has yet to arrive. It verifies
 both outcomes and compares fresh positions on both expiries before release.
+If the connection drops during cancellation, the executor stops the batch
+and resumes from the saved roll and current broker orders after reconnecting.
 
 A confirmed rejection of a destination exit without fills leaves that leg missing.
 The executor continues with any other saved leg. Controller applies the

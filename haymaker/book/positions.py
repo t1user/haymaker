@@ -119,23 +119,43 @@ class SignalPosition:
 STOP_TYPES = frozenset({"STP", "STP LMT", "TRAIL", "FIX PEGGED"})
 
 
+def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
+    """Verify one exit against the holding and its accounted executions."""
+    # Trade.fills can omit earlier sessions. An execution can also arrive
+    # before orderStatus catches up. A lagging status must still describe
+    # the same submitted size.
+    status = info.trade.orderStatus
+    size = abs(state.filled_quantity)
+    lagging = (
+        status.remaining > size
+        and status.filled + status.remaining == info.trade.order.totalQuantity
+    )
+    return (
+        info.signal_key == state.signal_key
+        and info.position_id == state.position_id
+        and info.execution_model_name == state.execution_model_name
+        and info.trade.contract == state.contract
+        and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
+        and info.active
+        and info.signed_working_quantity == -state.filled_quantity
+        and (
+            status.filled == status.remaining == 0
+            or status.remaining == size
+            or lagging
+        )
+        and not (info.discrepancy or info.review_reason or info.execution_gap())
+    )
+
+
 def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
     """Check that the remaining exits share an OCA group and cover the holding."""
     groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
     if len({info.role for info in exits}) != len(exits):
         return False
     return len(groups) <= 1 and all(
-        info.signal_key == state.signal_key
-        and info.position_id == state.position_id
-        and info.execution_model_name == state.execution_model_name
-        and info.trade.contract == state.contract
-        and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
-        and info.trade.remaining() == abs(state.filled_quantity)
-        and info.signed_working_quantity == -state.filled_quantity
-        and info.trade.order.ocaGroup.strip()
+        info.trade.order.ocaGroup.strip()
         and info.trade.order.ocaType in {1, 2, 3}
-        and info.active
-        and not (info.discrepancy or info.review_reason or info.execution_gap())
+        and exit_covers_position(state, info)
         for info in exits
     )
 

@@ -38,6 +38,7 @@ from haymaker.components import (
 )
 from haymaker.controller import Controller
 from haymaker.controller.controller import SyncOutcome
+from haymaker.controller.sync_brackets import BracketSync
 
 
 @pytest.fixture
@@ -1170,19 +1171,24 @@ async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch
 
 @pytest.mark.parametrize("entry_path", [({}, {}, 1), ({}, {}, -1)], indirect=True)
 @pytest.mark.parametrize("index", [1, 2])
-@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("history", ["live", "offline", "previous_session"])
 async def test_partial_exit_restart(
-    entry_path, restart_entry, order_saver, state_saver, index, live
+    entry_path, restart_entry, order_saver, state_saver, index, history
 ):
-    runtime, broker, _, _ = entry_path
+    runtime, broker, model, _ = entry_path
+    model.oca_type = 2
     await broker.fill(broker.submitted[0])
     before = runtime.book.positions._for_signal("alpha")
     sibling = broker.submitted[3 - index]
+    assert sibling.order.ocaType == 2
+    await broker.fill(broker.submitted[index], 1, notify_events=history != "offline")
     sibling.order.totalQuantity = sibling.orderStatus.remaining = 2
-    await broker.fill(broker.submitted[index], 1, notify_events=live)
     order_saver.round_trip_bson()
     state_saver.round_trip_bson()
     fresh, session, controller, model = restart_entry(runtime, broker)
+    if history == "previous_session":
+        session.submitted[index].fills.clear()
+        controller.missing_brackets = "restore"
     assert await controller.run() is SyncOutcome.OK
     model.recover()
     assert await controller.sync() is SyncOutcome.OK
@@ -1193,4 +1199,79 @@ async def test_partial_exit_restart(
         == (2 if before.filled_quantity > 0 else -2)
     )
     assert state.protection == before.protection
+    assert len(session.submitted) == 3 and not session.cancellations
+    assert all(t.orderStatus.remaining == 2 for t in session.openTrades())
+
+
+@pytest.mark.parametrize(
+    "policy, sparse", [("remove", False), ("remove", True), ("ignore", False)]
+)
+async def test_partial_stop_after_sibling_cancel(
+    entry_path, restart_entry, policy, sparse
+):
+    """The next session still has a working GTC stop without the earlier fill."""
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0])
+    _, stop, profit = broker.submitted
+    assert stop.order.ocaType == 1 and stop.order.tif == "GTC"
+    await broker.fill(stop, 1)
+    broker.confirm_cancel(profit)
+    fresh, session, controller, model = restart_entry(runtime, broker)
+    controller.missing_brackets = policy
+    (stop,) = session.openTrades()
+    stop.fills.clear()
+    assert stop.orderStatus.remaining == 2
+    if sparse:
+        # openOrder creates a Trade before orderStatus supplies the quantities.
+        stop.orderStatus.filled = stop.orderStatus.remaining = 0
+    assert await controller.run() is SyncOutcome.OK
+    model.recover()
+    assert await controller.sync() is SyncOutcome.OK
+    assert fresh.book.orders.by_id(stop.order.orderId).signed_working_quantity == -2
+    assert not BracketSync(controller).exposed_positions
+    assert len(session.submitted) == 3 and not session.cancellations
+    assert not stop.fills
+
+    model.accept(
+        PositionTarget(
+            signal_key="alpha",
+            contract=stop.contract,
+            target_quantity=0,
+            intent=TargetIntent.CLOSE,
+        )
+    )
+    close = session.submitted[-1].order
+    assert close.action == "SELL" and close.totalQuantity == 2
+    assert close.ocaGroup == stop.order.ocaGroup and close.ocaType == 1
+
+
+async def test_partial_stop_before_status(entry_path):
+    runtime, broker, model, _ = entry_path
+    model.take_profit = None
+    await broker.fill(broker.submitted[0])
+    stop = broker.submitted[1]
+    filling = asyncio.create_task(broker.fill(stop, 1, defer_status=True))
+    await asyncio.sleep(0)
+    assert runtime.book.positions.for_signal("alpha").filled_quantity == 2
+    assert stop.orderStatus.remaining == 3
+    findings = BracketSync(runtime.controller)
+    await filling
+    assert not findings.missing_brackets
+
+
+@pytest.mark.parametrize("defect", ["oversized", "conflicting_status"])
+async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defect):
+    runtime, broker, model, _ = entry_path
+    model.oca_type = 2
+    await broker.fill(broker.submitted[0])
+    _, stop, profit = broker.submitted
+    await broker.fill(stop, 1)
+    if defect == "conflicting_status":
+        profit.order.totalQuantity = 2
+    assert profit.orderStatus.remaining == 3
+    fresh, session, controller, _ = restart_entry(runtime, broker)
+    controller.missing_brackets = "restore"
+    assert await controller.run() is SyncOutcome.FAILED
+    assert controller._trading_disabled
+    assert fresh.book.targets.for_signal("alpha").target_quantity == 2
     assert len(session.submitted) == 3 and not session.cancellations

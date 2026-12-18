@@ -1161,6 +1161,21 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             fillEvent=resume,
         )
 
+    def _after_broker_call(
+        self, state: RollState, broker_generation: int
+    ) -> RollState | None:
+        """A synchronous broker callback can suspend or advance this roll."""
+        if broker_generation != self.controller.broker_generation:
+            return None
+        current = self.book.rolls.for_series(state.series_key)
+        if (
+            current is None
+            or current.generation != state.generation
+            or current.stage != state.stage
+        ):
+            return None
+        return current
+
     def _continue_cancellation(self, state: RollState) -> None:
         if not self._unchanged(state):
             return
@@ -1177,13 +1192,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 self._listen(info, state)
                 if info.trade.orderStatus.status != "PendingCancel":
                     self.controller.cancel(info.trade)
-                current = self.book.rolls.for_series(state.series_key)
-                if (
-                    generation != self.controller.broker_generation
-                    or not current
-                    or current.generation != state.generation
-                    or current.stage != state.stage
-                ):
+                current = self._after_broker_call(state, generation)
+                if current is None:
                     return
                 state = current
                 if not self._unchanged(state):
@@ -1326,13 +1336,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         "roll_participant": index,
                     },
                 )
-                current = self.book.rolls.for_series(state.series_key)
-                if (
-                    generation != self.controller.broker_generation
-                    or not current
-                    or current.generation != state.generation
-                    or current.stage != state.stage
-                ):
+                current = self._after_broker_call(state, generation)
+                if current is None:
                     return
                 if (
                     not trade
@@ -1366,6 +1371,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         ):
             self._block(state, "Missing old cancellations")
             return
+        generation = self.controller.broker_generation
         waiting = False
         for member in state.participants:
             key = member.signal_key or ""
@@ -1408,6 +1414,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 self._listen(info, state)
             if outcome.cancel_id is not None:
                 self.controller.cancel(evidence[outcome.cancel_id].trade)
+                current = self._after_broker_call(state, generation)
+                if current is None or not self._safe(current):
+                    return
+                state = current
             waiting |= not outcome.ready
         if waiting:
             self._wait(state)

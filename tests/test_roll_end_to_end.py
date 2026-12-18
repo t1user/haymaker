@@ -1733,10 +1733,8 @@ async def test_roll_rejects_competing_broker_only_exit(rolling, phase):
     assert extra not in broker.cancellations
 
 
-@pytest.mark.parametrize("rejected", [False, True])
-async def test_full_roll_exit_cancels_sibling_before_fill_status(
-    rolling, monkeypatch, rejected
-):
+async def _pending_roll_exits(rolling, rejected):
+    """Acknowledge alpha's exits while beta still holds up the batch."""
     await _open_group(rolling)
     runtime, broker, controller, _ = rolling
     controller.future_roller.roll()
@@ -1755,6 +1753,15 @@ async def test_full_roll_exit_cancels_sibling_before_fill_status(
     broker.acknowledge(stop)
     broker.acknowledge(profit)
     await settle_events()
+    return state, stop, profit
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_full_roll_exit_cancels_sibling_before_fill_status(
+    rolling, monkeypatch, rejected
+):
+    runtime, broker, controller, _ = rolling
+    state, stop, profit = await _pending_roll_exits(rolling, rejected)
     requests = []
     cancel = controller.cancel
 
@@ -1777,6 +1784,36 @@ async def test_full_roll_exit_cancels_sibling_before_fill_status(
     else:
         assert result.stage is FutureRollStage.COMPLETE
         assert not controller._trading_disabled
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_roll_sibling_cancel_disconnect(rolling, monkeypatch, rejected):
+    """A synchronous disconnect stops cancellation and invalidates the timeout."""
+    import asyncio
+
+    runtime, broker, controller, _ = rolling
+    state, stop, profit = await _pending_roll_exits(rolling, rejected)
+    beta = state.brackets["beta"].replacements
+    for order_id in beta.values():
+        broker.acknowledge(runtime.book.orders.by_id(order_id).trade)
+    other_winner = runtime.book.orders.by_id(beta["TAKE_PROFIT"]).trade
+    requests = []
+    cancel = controller.cancel
+
+    def disconnect(trade):
+        requests.append(trade)
+        cancel(trade)
+        controller.suspend_broker_work()
+        monkeypatch.setattr(broker, "isConnected", lambda: False)
+
+    monkeypatch.setattr(controller, "cancel", disconnect)
+    await asyncio.gather(
+        broker.fill(stop, defer_status=True),
+        broker.fill(other_winner, defer_status=True),
+    )
+    assert requests == [profit]
+    assert state.generation not in controller.future_roller.executor._waits
+    assert runtime.book.rolls.for_series(state.series_key).stage is state.stage
 
 
 @pytest.mark.parametrize("policy", ["ignore", "warn", "restore", "remove"])

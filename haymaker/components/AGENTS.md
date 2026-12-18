@@ -161,7 +161,8 @@ a shared Portfolio or make execution models own contract allocation policy.
   `target_contract/target_protection_inputs`; target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
 - After a partial protective exit, converge on the remainder saved by Book.
-  Verify each surviving exit independently. Never infer a sibling resize.
+  Verify each surviving exit against normalized fills and available broker
+  status. A rebound Trade can lack earlier fills. Never infer a sibling resize.
 - Give each fresh OPEN its own position ID and accepted inputs. Release
   the unused identity on confirmed zero-fill cancellation or suppression.
   Keep the latest target, direction block and accounting cutoff. Rebind
@@ -259,6 +260,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Keep roll bracket construction and verification in `_roll_brackets.py`.
   Pass current evidence into these functions. Only the executor reads Book,
   binds listeners and acts on a request to cancel a sibling or block a roll.
+  Recheck the broker generation, roll generation and phase after every
+  cancellation or submission before continuing or starting a timeout.
 - Keep original terms, outstanding IDs, fresh OCA group and replacement IDs
   per signal in RollState. Bind PendingCancel without resending.
 - Save old exit terms before cancellation and remove outstanding IDs only with

@@ -11,7 +11,7 @@ import ib_insync as ibi
 
 from haymaker.book import OrderInfo, SignalPosition
 from haymaker.book.orders import EMERGENCY_CLOSE
-from haymaker.book.positions import STOP_TYPES, compatible_exits
+from haymaker.book.positions import STOP_TYPES, compatible_exits, exit_covers_position
 from haymaker.components.messages import StandardOrderRole
 
 if TYPE_CHECKING:
@@ -106,13 +106,8 @@ class BracketSync:
         """Require a stop covering this position's concrete exposure."""
         return any(
             info.role == StandardOrderRole.STOP_LOSS
-            and info.position_id == state.position_id
-            and info.execution_model_name == state.execution_model_name
-            and info.trade.contract == state.contract
-            and info.trade.order.action
-            == ("SELL" if state.filled_quantity > 0 else "BUY")
             and info.trade.order.orderType in STOP_TYPES
-            and info.trade.remaining() == abs(state.filled_quantity)
+            and exit_covers_position(state, info)
             for info in brackets
         )
 
@@ -130,7 +125,7 @@ class BracketSync:
     def _position_is_protected(self, contract: ibi.Contract, quantity: float) -> bool:
         action = "SELL" if quantity > 0 else "BUY"
         protected = sum(
-            trade.remaining()
+            self._stop_remaining(trade)
             for trade in self.controller.ib.openTrades()
             if trade.contract == contract
             and trade.isActive()
@@ -138,6 +133,15 @@ class BracketSync:
             and trade.order.orderType in STOP_TYPES
         )
         return protected >= abs(quantity)
+
+    def _stop_remaining(self, trade: ibi.Trade) -> float:
+        # openOrder can precede the first orderStatus. Book already has any
+        # executions accounted before reconnecting.
+        status = trade.orderStatus
+        if status.filled or status.remaining:
+            return status.remaining
+        info = self.controller.book.orders.match_trade(trade)
+        return abs(info.signed_working_quantity) if info else 0
 
     def report(self) -> None:
         for signal_key, info in self.obsolete_brackets:
