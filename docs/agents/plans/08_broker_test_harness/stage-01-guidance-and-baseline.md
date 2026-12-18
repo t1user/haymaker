@@ -88,3 +88,16 @@ Validation alone. Walk through an offline wrapper check, a question about an
 unobserved IB response and a proposed paper order. Only the wrapper check
 can proceed under this plan. Record baseline failures and distinguish local
 test infrastructure problems from application failures.
+
+## Baseline at `6743cf2`
+
+The only unrelated change was an untracked plan directory. The five files
+collected 432 cases and the wider selection collected 990. The entry points
+use disconnected IB instances, fake storage and the existing configuration
+guards. No case required a session. The sandbox denied a local socket pair
+write and the first asynchronous roll checkpoint timed out draining Book.
+All 432 passed outside the sandbox with the same offline command.
+
+Validation permits a disconnected wrapper comparison. An unobserved IB
+response stays unknown without evidence. A proposed paper order requires
+separate operator agreement that explicitly covers submission.

@@ -144,6 +144,24 @@ Use the [terminology reference](docs/source/terminology.rst) for domain names; n
 
 ## Validation
 
+Run tests offline by default. Ordinary tests and CI must never connect to
+IB Gateway or Trader Workstation (TWS), including local and paper sessions.
+Use synthetic data, the installed library without a socket and relevant
+recorded observations. A simulation shows how Haymaker responds. It cannot
+establish what IB sends.
+
+If a connection would materially help resolve an open question, explain to
+the operator what offline evidence leaves unanswered, the smallest useful
+experiment and possible effects on the session or account. Wait for explicit
+agreement on whether to proceed, who runs it, the intended session and the
+permitted actions. A running Gateway, a port, a test marker or previous
+access grants no permission. Permission to observe excludes placing, changing
+or cancelling orders, changing settings and interrupting another client.
+
+Keep connected investigations separate from routine tests. Record only the
+relevant observations, remove account identifiers and secrets, and reproduce
+the result offline when practical. Identify any remaining uncertainty.
+
 Use the project interpreter, `.venv/bin/python`. Run the narrowest meaningful
 tests first; for broad Python changes run the full suite. Report failing checks
 and distinguish pre-existing failures from regressions.
