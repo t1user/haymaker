@@ -52,7 +52,9 @@ class OrderSync:
             candidate = book.orders.by_perm_id(execution.permId)
             if candidate is None:
                 candidate = book.orders.by_id(execution.orderId)
-            if candidate is not None and fill_matches_trade(candidate.trade, fill):
+            if candidate is not None and fill_matches_trade(
+                candidate.trade, fill, accepted_perm_id=candidate.permId
+            ):
                 self._check_account(execution.acctNumber)
                 self._fills[candidate.orderId].append(fill)
 
@@ -137,7 +139,7 @@ class OrderSync:
             key = info.orderId
             fills = self._fills[key]
             for fill in (*info.trade.fills, *fills):
-                if fill_matches_trade(info.trade, fill):
+                if fill_matches_trade(info.trade, fill, accepted_perm_id=info.permId):
                     self._check_account(fill.execution.acctNumber)
             expected = max(info.observed_quantity(info.trade), self._expected[key])
             if expected > info.required_quantity:

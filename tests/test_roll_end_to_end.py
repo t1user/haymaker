@@ -2167,6 +2167,67 @@ async def test_roll_cache_check_preserves_superseding_adjustment(rolling, mismat
     assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
 
 
+@pytest.mark.parametrize("target", [0, -2])
+async def test_partial_entry_protected_before_new_target_during_write(
+    rolling, order_saver, monkeypatch, target
+):
+    runtime, broker, controller, (old, _, _) = rolling
+    book = runtime.book
+    controller.sync_resync_delay = 0
+    model = BracketExecutionModel("alpha", stop=FixedStop(2))
+    opening = PositionTarget(
+        signal_key="alpha",
+        contract=old,
+        target_quantity=2,
+        intent=TargetIntent.OPEN,
+        metadata={"atr": 5},
+    )
+    model.onData(opening)
+    (entry,) = broker.submitted
+    item = await broker.fill(entry, 1)
+    await broker.commission(entry, item)
+    entered, release = Event(), Event()
+    write = order_saver.replace_book
+
+    def pause(document, expected):
+        if document.get("partial_entry_finalized"):
+            entered.set()
+            assert release.wait(5)
+        write(document, expected)
+
+    monkeypatch.setattr(order_saver, "replace_book", pause)
+    book._writer.enable_async()
+    try:
+        broker.cancelOrder(entry.order)
+        try:
+            assert await wait_for_condition(entered.is_set)
+            assert not book.order_write_confirmed(entry.order.orderId)
+            assert book.signal_deferred("alpha")
+            model.onData(
+                PositionTarget(
+                    signal_key="alpha",
+                    contract=old,
+                    target_quantity=target,
+                    intent=TargetIntent.REVERSE if target else TargetIntent.CLOSE,
+                    metadata={"atr": 9},
+                )
+            )
+            assert book.targets.for_signal("alpha").target_quantity == target
+            assert broker.submitted == [entry]
+        finally:
+            release.set()
+            await controller._extra_sync
+            await settle_events()
+        assert not controller._trading_disabled
+        _, stop, close = broker.submitted
+        assert stop.order.orderType == "STP" and stop.order.auxPrice == 90
+        assert close.order.orderType == "MKT"
+        assert stop.order.totalQuantity == close.order.totalQuantity == 1
+        assert stop.order.ocaGroup and stop.order.ocaGroup == close.order.ocaGroup
+    finally:
+        await book.close()
+
+
 @pytest.mark.parametrize(
     "direction,case",
     [

@@ -243,6 +243,59 @@ async def test_real_ib_wrapper_fallback_cannot_account_foreign_execution(
     assert runtime.book.orders.by_id(1).execution_trade(current.fills).filled() == 0
 
 
+@pytest.mark.parametrize(
+    "event", ["execution", "fee", "apply_fill", "update_commission"]
+)
+def test_sparse_trade_cannot_override_resident_fill_identity(controller_runtime, event):
+    runtime, controller, _ = controller_runtime
+    current = trade(perm_id=101)
+    info = runtime.book.save_order(order_info(current))
+    sparse = trade(perm_id=0)
+    item = fill(sparse)
+    item.execution.permId = 202
+    item.execution.clientId = 8
+    if event == "execution":
+        controller.onExecDetailsEvent(sparse, item)
+    elif event == "fee":
+        controller.onCommissionReport(sparse, item, item.commissionReport)
+    elif event == "apply_fill":
+        assert not runtime.book.apply_fill(sparse, item)
+    else:
+        assert not runtime.book.update_commission(sparse, item, item.commissionReport)
+    assert info.trade is current
+    assert not info.fills and not info.pending_commissions
+    assert not runtime.book.positions.by_contract()
+
+
+async def test_status_permanent_id_precedes_cached_execution_fallback(
+    controller_runtime, order_saver
+):
+    runtime, controller, _ = controller_runtime
+    current = trade(perm_id=0)
+    current.order.clientId = 7
+    info = runtime.book.save_order(order_info(current))
+    wrapper = runtime.ib.wrapper
+    wrapper.trades[7, 1] = current
+    # No openOrder callback. The first permanent ID comes from orderStatus.
+    wrapper.orderStatus(1, "Submitted", 0, 2, 0, 101, 0, 0, 7, "")
+    wrapper.startReq(99)
+    for perm_id in (202, 101):
+        execution = fill(current, exec_id=str(perm_id)).execution
+        execution.permId = perm_id
+        execution.clientId = 8
+        wrapper.execDetails(99, current.contract, execution)
+    wrapper.execDetailsEnd(99)
+    OrderSync(runtime.ib, runtime.book).run()
+    assert [r.execution.permId for r in info.fills] == [101]
+    assert runtime.book.positions.filled_quantity(current.contract) == 1
+    assert runtime.book.orders.by_perm_id(101) is info
+    assert OrderInfo.decode(order_saver.read({})[0]).permId == 101
+    assert not controller._trading_disabled
+    wrapper.orderStatus(1, "Submitted", 0, 2, 0, 202, 0, 0, 7, "")
+    assert controller._trading_disabled
+    assert info.permId == 101
+
+
 def test_local_modify_log_persists_before_ib_acknowledgement(controller_runtime):
     runtime, _, _ = controller_runtime
     current = trade()
@@ -1432,3 +1485,39 @@ async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
             ("trade status", "Filled", 1001),
             ("filled", "Filled", 1001),
         ]
+
+
+@pytest.mark.parametrize("transmit", [True, False])
+async def test_local_cancellation_matches_ib(monkeypatch, transmit):
+    from signal_execution_harness import PositionBroker
+
+    ib = ibi.IB()
+    ib.wrapper.clientId = 0
+    monkeypatch.setattr(ib.client, "getReqId", lambda: 1)
+    monkeypatch.setattr(ib.client, "placeOrder", Mock())
+    monkeypatch.setattr(ib.client, "cancelOrder", Mock())
+    simulated = PositionBroker()
+    simulated.delay_cancellations = True
+    for broker in (ib, simulated):
+        current = broker.placeOrder(
+            trade().contract, ibi.MarketOrder("BUY", 1, transmit=transmit)
+        )
+        events = []
+        current.cancelEvent += lambda t: events.append("trade cancel")
+        current.statusEvent += lambda t: events.append("trade status")
+        broker.cancelOrderEvent += lambda t: events.append("ib cancel")
+        broker.orderStatusEvent += lambda t: events.append("ib status")
+        current.cancelledEvent += lambda t: events.append("cancelled")
+        broker.cancelOrder(current.order)
+        await asyncio.sleep(0)
+        expected = ["trade cancel", "trade status", "ib cancel", "ib status"]
+        if transmit:
+            assert current.orderStatus.status == "PendingCancel"
+            assert events == expected
+            if broker is ib:
+                ib.wrapper.orderStatus(1, "Cancelled", 0, 1, 0, 1001, 0, 0, 0, "")
+            else:
+                simulated.confirm_cancel(current)
+            expected.extend(["ib status", "trade status"])
+        assert current.orderStatus.status == "Cancelled"
+        assert events == [*expected, "cancelled"]

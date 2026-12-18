@@ -1508,10 +1508,13 @@ def test_execution_at_position_change_is_accounted(book, caplog):
     assert book.positions.filled_quantity(opening.contract) == 1
 
 
-def test_partial_entry_checkpoint_survives_restore(book, order_saver, state_saver):
+@pytest.mark.parametrize("superseded", [False, True])
+def test_partial_entry_checkpoint_survives_restore(
+    book, order_saver, state_saver, superseded
+):
     book.publish_identity(mode=ExecutionMode.SIGNAL)
     opening = trade()
-    when = datetime.now(timezone.utc)
+    when = datetime.now(timezone.utc).replace(microsecond=123456)
     pos = book.create_signal_position(
         "alpha", "brackets", opening.contract, target_quantity=2, target_created_at=when
     )
@@ -1526,6 +1529,13 @@ def test_partial_entry_checkpoint_survives_restore(book, order_saver, state_save
     opening.orderStatus.filled = 1
     book.rebind_trade(opening)
     assert info.pending_partial_entry
+    latest = when.replace(microsecond=123457) if superseded else when
+    if superseded:
+        book.update_signal_target(
+            replace(book.targets.for_signal("alpha"), target_created_at=latest)
+        )
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
     )
@@ -1540,7 +1550,20 @@ def test_partial_entry_checkpoint_survives_restore(book, order_saver, state_save
     assert final.orders.by_id(1).partial_entry_finalized
     assert not final.orders.outstanding_adjustments()
     assert final.protection.for_signal("alpha").entry_quantity == 1
-    assert final.targets.for_signal("alpha").target_quantity == 1
+    target = final.targets.for_signal("alpha")
+    assert target.target_created_at == latest
+    assert target.target_quantity == (2 if superseded else 1)
+
+
+def test_restore_status_permanent_id():
+    current = trade(perm_id=0)
+    current.orderStatus.permId = 101
+    restored = OrderInfo.decode(order_info(current).encode())
+    assert restored.permId == 101
+    assert restored.trade.order.permId == 101
+    current.order.permId = 202
+    with pytest.raises(ValueError, match="permId"):
+        OrderInfo.decode(order_info(current).encode())
 
 
 def test_mixed_clients_before_permanent_id(book):

@@ -642,9 +642,11 @@ is left untouched, and a missing optional take-profit alone is not repaired.
 A working partial entry keeps its original order and target. If IB confirms
 cancellation of the remainder, Controller compares the fills and held quantity
 with fresh broker positions. Book saves the signed quantity and weighted
-entry price, reducing the original target to the quantity held. A newer
-target keeps its own inputs. The model protects the holding before resuming
-a close, reversal or waiting roll. A closed position receives no new brackets.
+entry price, reducing the original target to the quantity held. Book preserves
+the decision timestamp to the microsecond across restarts. The model accepts
+newer targets while Book saves the entry. It waits for confirmation and
+installs protection before acting on a close, reversal or waiting roll.
+A closed position receives no new brackets.
 
 Missing entry evidence, ambiguous orders, unknown Contract ticks or a failed
 stop submission can prevent initial installation. If initial recovery fails
@@ -1255,7 +1257,8 @@ Broker identity
 ---------------
 
 Book keeps the first nonzero ``orderId`` and accepts the first nonzero
-``permId`` assigned by IB. A unique resident ``permId`` can identify a Trade
+``permId`` reported on the order or its status. A later callback that omits
+the permanent ID cannot erase it. A unique resident ``permId`` can identify a Trade
 whose local order ID is missing, including cached completed orders. Book
 rejects a changed nonzero order ID, conflicting permanent IDs or conflicting
 nonempty references. Under another username,
@@ -1282,12 +1285,9 @@ API callbacks match by broker IDs. A crash after submission but before the
 first durable write can lose attribution. Check broker evidence before retrying.
 Never resubmit solely because Book lacks a record.
 
-Execution identity uses matching permanent IDs when available, falling back to
-client/order IDs only when a permanent ID is absent. Foreign fills attached by IB
-after an order-number reset and empty execution placeholders are excluded from
-accounting and reporting and logged as errors. Reusing a stored order number for
-a different permanent order is rejected rather than overwriting its evidence,
-and a live identity conflict disables further submissions for investigation.
+Book logs and excludes foreign fills attached by IB after an order-number
+reset and empty execution placeholders. A live order identity conflict
+disables further submissions for investigation.
 Book never assigns a synthetic key to an unmatched zero-ID Trade.
 
 .. _account-reset:

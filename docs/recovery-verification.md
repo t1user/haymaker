@@ -57,6 +57,9 @@ session. Book must register the order before the first callback.
 For live fills, the broker appends each execution and emits execution details
 and the Trade fill event before status. The IB status, Trade status and
 terminal events run together. Explicit BAG legs can follow aggregate status.
+For local cancellation requests, IB emits the Trade cancel and status events
+before the IB cancel and status events. The test broker follows this sequence
+and can delay confirmation to allow fills during cancellation.
 Missing evidence tests use independent completed orders and execution history
 after disconnection. They verify one refresh and a stop on unresolved gaps.
 

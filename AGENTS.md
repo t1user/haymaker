@@ -272,7 +272,9 @@ and distinguish pre-existing failures from regressions.
   placeholders; never discard a real fill just because its commission is pending.
   Unknown zero-ID Trades are errors and must not be persisted under synthetic IDs.
   Match orders by the first nonzero orderId and accept the first nonzero
-  permId. A unique resident permId can restore an omitted orderId, including
+  permId reported on the Order or OrderStatus. Check incoming fills and fees
+  against the accepted permId even when a replacement Trade omits it.
+  A unique resident permId can restore an omitted orderId, including
   in cached history. Never renumber an order. Keep clientId as evidence only,
   preserving each source value. The configured API client ID selects the
   connection. Without both permanent IDs, fill matching uses equal nonzero
@@ -422,7 +424,8 @@ and distinguish pre-existing failures from regressions.
 - Reserve a cancelled partial signal OPEN until immediate reconciliation
   verifies its executions and fresh broker net. Save `partial_entry_finalized`
   with the held entry basis and any reduction of the original target. Match
-  `params["target_created_at"]` and preserve newer decisions. A pending fee
+  `params["target_created_at"]` at full precision. Save signal target times
+  as ISO strings because BSON dates truncate microseconds. A pending fee
   can keep the finalized order resident after its position closes.
 - After order/fill and position reconciliation, Controller invokes model-owned
   initial-protection recovery before missing-bracket remediation. Controller

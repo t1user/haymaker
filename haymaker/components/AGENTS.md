@@ -175,7 +175,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   concrete expiries independent.
 - Protect a full OPEN immediately. For a cancelled partial OPEN, wait for
   reconciliation and the saved entry basis before installing protection.
-  Protect the actual holding before resuming a newer target or waiting roll.
+  Accept newer targets while the entry write is pending. Check
+  `book.signal_deferred(signal_key)` before convergence, even after OPEN
+  eviction. Protect the actual holding before resuming a newer target or waiting roll.
   Stop-loss is critical;
   take-profit is optional. Regular closes join the protective orders' OCA group
   so IB cancels the other exits when one fills.

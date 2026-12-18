@@ -100,13 +100,24 @@ class PositionBroker(ibi.IB):
     def cancelOrder(
         self, order: ibi.Order, manualCancelOrderTime: str = ""
     ) -> ibi.Trade | None:
-        """Confirm cancellation and notify both broker and Trade listeners."""
+        """Emit IB's local cancellation events before any broker confirmation."""
         trade = next(t for t in self.submitted if t.order is order)
-        if trade.isActive():
+        if not trade.isDone():
             self.cancellations.append(trade)
-            trade.orderStatus.status = ibi.OrderStatus.PendingCancel
+            status = trade.orderStatus.status
+            local = status == ibi.OrderStatus.Inactive or (
+                status == ibi.OrderStatus.PendingSubmit and not order.transmit
+            )
+            trade.orderStatus.status = (
+                ibi.OrderStatus.Cancelled if local else ibi.OrderStatus.PendingCancel
+            )
+            trade.cancelEvent.emit(trade)
+            trade.statusEvent.emit(trade)
+            self.cancelOrderEvent.emit(trade)
             self.orderStatusEvent.emit(trade)
-            if not self.delay_cancellations:
+            if local:
+                trade.cancelledEvent.emit(trade)
+            elif not self.delay_cancellations:
                 self.confirm_cancel(trade)
         return trade
 

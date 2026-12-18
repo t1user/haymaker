@@ -965,11 +965,15 @@ class Book:
         else:
             self._deferred_signals.pop(order_id, None)
 
+    def signal_deferred(self, signal_key: str) -> bool:
+        """Check whether an adjustment callback still owns signal convergence."""
+        return signal_key in self._deferred_signals.values()
+
     def signal_quantity(self, signal_key: str) -> float:
         """Return the accepted quantity during pending work, else effective exposure."""
         target = self.targets.for_signal(signal_key)
         if target and (
-            signal_key in self._deferred_signals.values()
+            self.signal_deferred(signal_key)
             or self.orders.outstanding_adjustments(signal_key=signal_key)
             or self.rolls.for_signal(signal_key) is not None
         ):
@@ -1178,9 +1182,11 @@ class Book:
             ``False`` for a replayed execution.
         """
 
-        if not valid_trade_fill(trade, fill):
-            return False
         info = self.orders.match_trade(trade)
+        if not valid_trade_fill(
+            trade, fill, accepted_perm_id=info.permId if info else 0
+        ):
+            return False
         if info is None:
             raise KeyError(
                 f"No order record for orderId={trade.order.orderId} "
@@ -1426,7 +1432,9 @@ class Book:
             Whether the resident order gained new evidence.
         """
         info = self.orders.match_trade(trade)
-        if info is None or not valid_trade_fill(trade, fill):
+        if info is None or not valid_trade_fill(
+            trade, fill, accepted_perm_id=info.permId
+        ):
             return False
         if not isinstance(report, ibi.CommissionReport):
             raise TypeError("report must be an ib_insync.CommissionReport")

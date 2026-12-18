@@ -17,15 +17,22 @@ import pandas as pd
 log = logging.getLogger(__name__)
 
 
-def fill_matches_trade(trade: ibi.Trade, fill: ibi.Fill) -> bool:
-    """Match broker execution identity, preferring permanent IDs over local IDs."""
+def fill_matches_trade(
+    trade: ibi.Trade, fill: ibi.Fill, *, accepted_perm_id: int = 0
+) -> bool:
+    """Include Book's accepted permanent ID when the incoming Trade is sparse."""
     order, execution = trade.order, fill.execution
-    if order.permId and execution.permId:
-        return order.permId == execution.permId
+    perm_id = accepted_perm_id or order.permId or trade.orderStatus.permId
+    if order.permId not in (0, perm_id) or trade.orderStatus.permId not in (0, perm_id):
+        return False
+    if perm_id and execution.permId:
+        return perm_id == execution.permId
     return bool(order.orderId) and order.orderId == execution.orderId
 
 
-def valid_trade_fill(trade: ibi.Trade, fill: ibi.Fill) -> bool:
+def valid_trade_fill(
+    trade: ibi.Trade, fill: ibi.Fill, *, accepted_perm_id: int = 0
+) -> bool:
     """Exclude IB placeholders and foreign fills, retaining diagnostics in logs.
 
     IB can attach old executions to a new Trade after order numbering resets.
@@ -33,7 +40,7 @@ def valid_trade_fill(trade: ibi.Trade, fill: ibi.Fill) -> bool:
     """
     if not fill.execution.execId and not fill.execution.shares:
         reason = "empty execution"
-    elif not fill_matches_trade(trade, fill):
+    elif not fill_matches_trade(trade, fill, accepted_perm_id=accepted_perm_id):
         reason = "foreign execution"
     else:
         return True
@@ -42,7 +49,7 @@ def valid_trade_fill(trade: ibi.Trade, fill: ibi.Fill) -> bool:
         reason,
         trade.order.orderId,
         trade.order.clientId,
-        trade.order.permId,
+        accepted_perm_id or trade.order.permId or trade.orderStatus.permId,
         fill.execution,
     )
     return False

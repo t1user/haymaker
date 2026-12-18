@@ -137,6 +137,15 @@ class OrderIdentityError(ValueError):
     """Broker order identity conflicts with evidence already accepted by Book."""
 
 
+def _trade_perm_id(trade: ibi.Trade) -> int:
+    """IB can report the permanent ID in orderStatus before openOrder."""
+    perm_id = trade.order.permId
+    status_perm_id = trade.orderStatus.permId
+    if perm_id and status_perm_id and perm_id != status_perm_id:
+        raise OrderIdentityError("Order and order status disagree on permId")
+    return perm_id or status_perm_id
+
+
 def fill_direction(record: FillRecord) -> Literal[-1, 1]:
     """Resolve the broker side of a normalized execution, rejecting ambiguity."""
     if record.execution.side == "BOT":
@@ -643,22 +652,26 @@ class OrderInfo:
         self.trade_log += tuple(new_entries)
         self._captured_log_length = len(trade.log)
 
-    def _validate_identity(self, order: ibi.Order) -> None:
+    def _validate_identity(self, trade: ibi.Trade) -> None:
+        order = trade.order
+        perm_id = _trade_perm_id(trade)
         if order.orderId and order.orderId != self.orderId:
             raise OrderIdentityError(
-                f"Ambiguous broker permId={order.permId}: orderId changed "
+                f"Ambiguous broker permId={perm_id}: orderId changed "
                 f"from {self.orderId} to {order.orderId}"
             )
-        if self.permId and order.permId and self.permId != order.permId:
+        if self.permId and perm_id and self.permId != perm_id:
             raise OrderIdentityError(
                 "Broker orderId and permId identify different orders"
             )
         if self.orderRef and order.orderRef and self.orderRef != order.orderRef:
             raise OrderIdentityError(f"Conflicting orderRef for orderId={self.orderId}")
 
-    def _accept_identity(self, order: ibi.Order) -> None:
+    def _accept_identity(self, trade: ibi.Trade) -> None:
         """Fill sparse Order fields only after both broker IDs have been checked."""
-        self.permId = self.permId or order.permId
+        order = trade.order
+        perm_id = _trade_perm_id(trade)
+        self.permId = self.permId or perm_id
         self.orderRef = self.orderRef or order.orderRef
         if not order.orderId:
             order.orderId = self.orderId
@@ -767,7 +780,7 @@ class OrderInfo:
         """Update existing evidence in place in the copy, appending only new keys."""
         records = self._fill_records()
         for fill in extra_fills:
-            if valid_trade_fill(self.trade, fill):
+            if valid_trade_fill(self.trade, fill, accepted_perm_id=self.permId):
                 key = _execution_key(self.trade, fill)
                 records[key] = self._normalized_fill(self.trade, fill, records.get(key))
         return records
@@ -933,6 +946,7 @@ class OrderInfo:
             data["orderRef"],
         ):
             raise OrderIdentityError("Stored order identity disagrees with Trade")
+        info._accept_identity(trade)
         info.terminated = data["terminated"]
         info._awaiting_positions = any(r.flex for r in info.fills)
         # Do not resubmit all completed history after a cold start.
@@ -966,13 +980,13 @@ class OrderStore:
             raise ValueError("Cannot persist an order with orderId 0")
         previous = self.match_trade(info.trade)
         if previous is None:
-            info._validate_identity(info.trade.order)
+            info._validate_identity(info.trade)
             previous = self.by_id(info.orderId) or self.by_perm_id(info.permId)
         if previous is not None and previous is not info:
             raise OrderIdentityError(
                 "Cannot replace an existing order record; rebind its Trade"
             )
-        info._accept_identity(info.trade.order)
+        info._accept_identity(info.trade)
         info.required_quantity = max(
             info.required_quantity, info.observed_quantity(info.trade)
         )
@@ -1043,10 +1057,10 @@ class OrderStore:
         """
         order = trade.order
         local = self.by_id(order.orderId)
-        permanent = self.by_perm_id(order.permId)
+        permanent = self.by_perm_id(_trade_perm_id(trade))
         info = local or permanent
         if info is not None:
-            info._validate_identity(order)
+            info._validate_identity(trade)
             if (
                 info.contract_spec_key
                 and trade.contract.conId != info.trade.contract.conId
@@ -1067,7 +1081,7 @@ class OrderStore:
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         """Bind a verified Trade without changing the saved key or executions."""
         info.observe_trade(trade)
-        info._accept_identity(trade.order)
+        info._accept_identity(trade)
         # Recovered Trades can have shorter logs. Their newer evidence must not
         # lose MongoSaver's priority comparison against the prior document.
         info._persistence_priority = info.priority

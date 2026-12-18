@@ -1127,7 +1127,7 @@ def test_take_profit_exports():
 
 @pytest.mark.parametrize("paid", [False, True])
 async def test_partial_cancellation_restart_and_late_fee(
-    entry_path, restart_entry, paid
+    entry_path, restart_entry, paid, order_saver, state_saver
 ):
     runtime, broker, _, _ = entry_path
     entry = broker.submitted[0]
@@ -1136,8 +1136,11 @@ async def test_partial_cancellation_restart_and_late_fee(
         await broker.commission(entry, item)
     # Cancellation occurs while disconnected. Only completed history knows.
     entry.orderStatus.status = "ApiCancelled"
-    fresh, session, controller, _ = restart_entry(runtime, broker)
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
+    fresh, session, controller, model = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
+    model.recover()
     state = fresh.book.positions._for_signal("alpha")
     assert state.target_quantity == state.protection.entry_quantity == 1
     assert (fresh.book.orders.by_id(1) is None) == paid

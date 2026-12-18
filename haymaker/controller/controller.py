@@ -1102,11 +1102,16 @@ class Controller(Atom):
                 unknown
                 and not trade.order.orderId
                 and not execution.orderId
-                and not (trade.order.permId and execution.permId)
+                and not (
+                    (trade.order.permId or trade.orderStatus.permId)
+                    and execution.permId
+                )
                 and (execution.execId or execution.shares)
             ):
                 raise ValueError("Unexplained live execution orderId=0")
-            if not misc.valid_trade_fill(trade, fill):
+            if not misc.valid_trade_fill(
+                trade, fill, accepted_perm_id=info.permId if info else 0
+            ):
                 return
             self._verify_execution_account(trade, fill)
             if info is None and trade.order.orderId < 0:
@@ -1245,7 +1250,9 @@ class Controller(Atom):
         """Persist final commission evidence and optionally write a blotter row."""
 
         info = self.book.orders.match_trade(trade)
-        if info is None or not misc.valid_trade_fill(trade, fill):
+        if info is None or not misc.valid_trade_fill(
+            trade, fill, accepted_perm_id=info.permId
+        ):
             return
         self._verify_execution_account(trade, fill)
         try:

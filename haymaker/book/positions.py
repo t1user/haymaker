@@ -461,7 +461,10 @@ class SignalExecutionState:
                 else None
             ),
             "target_quantity": self.target_quantity,
-            "target_created_at": self.target_created_at,
+            # Match the OPEN params exactly. BSON dates discard submillisecond digits.
+            "target_created_at": (
+                self.target_created_at.isoformat() if self.target_created_at else None
+            ),
             "target_metadata": (
                 encode_metadata(self.target.metadata) if self.target else {}
             ),

@@ -118,6 +118,15 @@ class FakeMongoSaver(AbstractBaseSaver):
     def has_orders(self):
         return bool(self.store[self.collection])
 
+    def round_trip_bson(self) -> None:
+        """Reproduce Mongo date precision before restoring a keyed collection."""
+        from bson import BSON
+        from bson.codec_options import CodecOptions
+
+        assert self.query_key
+        for document in self.read():
+            self.save(BSON.encode(document).decode(CodecOptions(tz_aware=True)))
+
     def replace_book(self, document, expected):
         store = self.store[self.collection]
         key = document[self.query_key]

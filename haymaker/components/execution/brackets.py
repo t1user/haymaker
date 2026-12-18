@@ -703,8 +703,11 @@ class BracketExecutionModel(ExecutionModel):
         return values
 
     def _converge(self) -> None:
+        # A reconciled OPEN can leave Book before its callback installs protection.
+        # Accept newer targets, but let that callback resume convergence.
         if (
             self.book.safety.for_signal(self.signal_key)
+            or self.book.signal_deferred(self.signal_key)
             or self.book.rolls.for_signal(self.signal_key) is not None
         ):
             return
