@@ -18,7 +18,8 @@ from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
 from ...validators import finite_number, non_empty_string
 from ..messages import TargetIntent, PositionTarget, StandardOrderRole
-from .future_roll import FutureRollExecutor, _translate_exit_prices
+from ._exit_prices import _translate_exit_prices
+from .future_roll import FutureRollExecutor
 from .roll_policies import FutureRollPolicy
 from .models import ExecutionModel, _order_options
 

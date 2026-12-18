@@ -2,13 +2,13 @@
 
 ## Scope and dependencies
 
-This proposed refactor can follow the accounting fix independently of
+This refactor can follow the accounting fix independently of
 timestamp verification. It preserves current broker behavior. Today
 `BracketExecutionModel._build_leg` imports the private price translator
 from `future_roll.py`. Restoration and roll orders rely on the same rules
 for deciding which fields have meaning.
 
-## Proposed change
+## Implementation
 
 1. Move `_EXIT_PRICES`, `_exit_fields`, `_filter_exit_prices` and
    `_translate_exit_prices` from `haymaker/components/execution/future_roll.py`

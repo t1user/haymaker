@@ -500,11 +500,22 @@ async def test_waiting_roll_cannot_move_entry_without_initial_stop(
     assert runtime.book.positions.filled_quantity(old) == 2
 
 
+@pytest.mark.parametrize("spread, stop_price", [(1.32, 91.5), (-1.32, 89)])
 async def test_restore_rolled_brackets_on_cold_restart(
-    rolling, atom_runtime_factory, order_saver, state_saver, monkeypatch
+    spread,
+    stop_price,
+    rolling,
+    atom_runtime_factory,
+    order_saver,
+    state_saver,
+    monkeypatch,
 ):
     """Rebuild both translated exits after their original evidence has retired."""
     runtime, broker, controller, (old, active, _) = rolling
+
+    runtime.contract_registry.details[active] = ibi.ContractDetails(
+        contract=active, timeZoneId="UTC", minTick=0.5
+    )
 
     def compose():
         return BracketExecutionModel(
@@ -530,12 +541,12 @@ async def test_restore_rolled_brackets_on_cold_restart(
     controller.future_roller.roll()
     await settle_events()
     combo = broker.submitted[-1]
-    item = await broker.fill(combo, price=1.32)
+    item = await broker.fill(combo, price=spread)
     await broker.commission(combo, item)
-    assert runtime.book.protection.for_signal("alpha").price_adjustment == 1.32
+    assert runtime.book.protection.for_signal("alpha").price_adjustment == spread
     original = broker.openTrades()
-    assert original[0].order.auxPrice == 91.5
-    assert original[1].order.lmtPrice == 121.5
+    assert original[0].order.auxPrice == stop_price
+    assert original[1].order.lmtPrice == stop_price + 30
     assert len(original) == 2
     for exit_trade in original:
         assert exit_trade.contract == active

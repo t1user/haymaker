@@ -203,6 +203,8 @@ Router forwards it without taking ownership of Portfolio allocation policy.
   - `brackets.py`: signal execution bracket position execution and its
     user-configurable protective-order legs. Regular closes join the position's
     OCA group, keeping stop protection active until an exit fills.
+  - `_exit_prices.py` selects applicable exit fields and translates absolute
+    prices for bracket recovery and futures rolls.
   - `future_roll.py`: public contract and signal roll executors plus their
     typed customization boundary; Controller retains discovery and scheduling.
 - `haymaker/components/__init__.py`: registers public component modules and
