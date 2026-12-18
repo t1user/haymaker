@@ -39,6 +39,9 @@ class _Order:
     movements: tuple[tuple[int, int], ...]
     quantity: float
     perm_id: int
+    group: str
+    oca_type: int
+    original: float
     cancelled: bool = False
     executions: dict[str, _Execution] = field(default_factory=dict)
 
@@ -63,10 +66,12 @@ class PositionBroker(ibi.IB):
     def __init__(self) -> None:
         super().__init__()
         self.wrapper.clientId = 0
+        self.client.cancelOrder = lambda *args: None
         self.submitted: list[ibi.Trade] = []
         self.delay_submissions = False
         self.acknowledgements: list[ibi.Trade] = []
         self.delay_cancellations = False
+        self.hold_oca = False
         self.cancellations: list[ibi.Trade] = []
         self.references: list[str] = []
         self.quantities: dict[ibi.Contract, float] = {}
@@ -99,7 +104,13 @@ class PositionBroker(ibi.IB):
             self.register_contracts(contract)
             movements = ((contract.conId, side),)
         self._orders[order.orderId] = _Order(
-            side, movements, order.totalQuantity, order.permId or 1000 + order.orderId
+            side=side,
+            movements=movements,
+            quantity=order.totalQuantity,
+            perm_id=order.permId or 1000 + order.orderId,
+            group=order.ocaGroup,
+            oca_type=order.ocaType,
+            original=order.totalQuantity,
         )
         self._order_number = max(self._order_number, order.orderId)
         self.submitted.append(trade)
@@ -184,33 +195,24 @@ class PositionBroker(ibi.IB):
         self, order: ibi.Order, manualCancelOrderTime: str = ""
     ) -> ibi.Trade | None:
         """Emit IB's local cancellation events before any broker confirmation."""
-        trade = next(t for t in self.submitted if t.order is order)
-        if not trade.isDone():
-            self.cancellations.append(trade)
-            status = trade.orderStatus.status
-            local = status == ibi.OrderStatus.Inactive or (
-                status == ibi.OrderStatus.PendingSubmit and not order.transmit
-            )
-            trade.orderStatus.status = (
-                ibi.OrderStatus.Cancelled if local else ibi.OrderStatus.PendingCancel
-            )
-            trade.cancelEvent.emit(trade)
-            trade.statusEvent.emit(trade)
-            self.cancelOrderEvent.emit(trade)
-            self.orderStatusEvent.emit(trade)
-            if local:
-                self._orders[order.orderId].cancelled = True
-                trade.cancelledEvent.emit(trade)
-            elif not self.delay_cancellations:
-                self.confirm_cancel(trade)
+        key = self.wrapper.orderKey(order.clientId, order.orderId, order.permId)
+        trade = self.wrapper.trades.get(key)
+        if trade is None or trade.isDone():
+            return trade
+        self.cancellations.append(trade)
+        super().cancelOrder(order, manualCancelOrderTime)
+        if trade.isDone():
+            self._orders[order.orderId].cancelled = True
+        elif not self.delay_cancellations:
+            asyncio.get_running_loop().call_soon(self.confirm_cancel, trade)
         return trade
 
     def confirm_cancel(self, trade: ibi.Trade) -> None:
-        self._orders[trade.order.orderId].cancelled = True
-        trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        self.orderStatusEvent.emit(trade)
-        trade.statusEvent.emit(trade)
-        trade.cancelledEvent.emit(trade)
+        """Publish a cancellation, including an unsolicited broker outcome."""
+        order = self._orders[trade.order.orderId]
+        if order.remaining and not trade.isDone():
+            order.cancelled = True
+            self._status(trade, ibi.OrderStatus.Cancelled)
 
     def openTrades(self) -> list[ibi.Trade]:
         """Return only currently working broker trades."""
@@ -331,18 +333,47 @@ class PositionBroker(ibi.IB):
         elif trade.orderStatus.status == ibi.OrderStatus.PendingCancel:
             status = ibi.OrderStatus.PendingCancel
         self._status(trade, status)
-        if not order.remaining:
-            self._cancel_siblings(trade, notify_events=True)
+        if not order.remaining and not self.hold_oca:
+            for sibling in self.apply_oca(trade):
+                self.deliver_oca(sibling)
 
-    def _cancel_siblings(self, trade: ibi.Trade, *, notify_events: bool) -> None:
-        if trade.order.ocaGroup:
-            for other in self.openTrades():
-                if other is not trade and other.order.ocaGroup == trade.order.ocaGroup:
-                    if notify_events:
-                        self.cancelOrder(other.order)
-                    else:
-                        self._orders[other.order.orderId].cancelled = True
-                        other.orderStatus.status = ibi.OrderStatus.Cancelled
+    def apply_oca(self, winner: ibi.Trade) -> list[ibi.Trade]:
+        """Apply an explicit sibling outcome without any client notifications."""
+        source = self._orders[winner.order.orderId]
+        if not source.group or not source.filled:
+            return []
+        changed = []
+        for sibling in self.submitted:
+            order = self._orders[sibling.order.orderId]
+            if (
+                order is source
+                or order.group != source.group
+                or order.cancelled
+                or not order.remaining
+            ):
+                continue
+            if source.oca_type == 1 or not source.remaining:
+                order.cancelled = True
+            elif source.oca_type in (2, 3):
+                remaining, fraction = divmod(
+                    order.original * source.remaining, source.quantity
+                )
+                if fraction:
+                    raise ValueError("OCA reduction requires exact division")
+                order.quantity = order.filled + remaining
+            else:
+                raise ValueError("Unknown OCA type")
+            changed.append(sibling)
+        return changed
+
+    def deliver_oca(self, sibling: ibi.Trade) -> None:
+        """Publish a broker OCA outcome without a local cancellation request."""
+        order = self._orders[sibling.order.orderId]
+        if order.cancelled:
+            self.confirm_cancel(sibling)
+        else:
+            sibling.order.totalQuantity = order.quantity
+            self._status(sibling, ibi.OrderStatus.Submitted)
 
     async def fill_with_delayed_status(
         self, trade: ibi.Trade, quantity: float | None = None
@@ -376,7 +407,8 @@ class PositionBroker(ibi.IB):
             trade.orderStatus.avgFillPrice = order.average
             if not order.remaining:
                 trade.orderStatus.status = ibi.OrderStatus.Filled
-                self._cancel_siblings(trade, notify_events=False)
+                for sibling in self.apply_oca(trade):
+                    sibling.orderStatus.status = ibi.OrderStatus.Cancelled
         if settle:
             await settle_events()
         return fill

@@ -58,3 +58,19 @@ partial exits on both sides, no duplicate exits, safe manual closes, fills
 during pending cancellation and confirmation before roll release. Use
 `wait_for_condition` from `tests/helpers.py` with a bounded wait for the
 specific result. A fixed number of event loop turns cannot prove settlement.
+
+## Implementation notes
+
+Confirmed setup cancellations use `confirm_cancel` in the missing-exit,
+restoration, bracket option, transfer and surviving OCA cases. The manual
+split, unfilled cancellation and cancelled partial entry cases issue a
+request and wait. The pending restoration case now holds a real request.
+The roll races with surviving exits explicitly withhold broker OCA.
+Only Haymaker requests contribute to `cancellations`.
+
+Both signs and both exits in `test_partial_exit_restart` now use an exact
+type 2 reduction. Direct tests cover types 1 and 3 as well.
+`test_partial_exit_incompatible_sibling[oversized]` retains a real working
+size of three. In `[conflicting_status]` the broker reduces to two before
+the test injects a stale remaining quantity of three. Both currently
+require review. No cancellation race was removed.

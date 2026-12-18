@@ -85,3 +85,58 @@ async def test_spread_moves_both_endpoints_once(broker, future, action, sign, re
     for leg in reversed(legs) if reverse else legs:
         await broker.deliver_leg(trade, leg)
         assert broker.quantities == expected
+
+
+@pytest.mark.parametrize("quantity", [0, 1, 3])
+async def test_cancel_races_execution(broker, future, quantity):
+    from helpers import wait_for_condition
+
+    trade = broker.placeOrder(future, ibi.MarketOrder("BUY", 3))
+    broker.acknowledge(trade)
+    confirmed = []
+    trade.cancelledEvent += confirmed.append
+    broker.cancelOrder(trade.order)
+    assert trade.orderStatus.status == "PendingCancel"
+    assert broker.cancellations == [trade] and not confirmed
+    if quantity:
+        broker.execute(trade, quantity)
+    if quantity == 3:
+        # Let the queued confirmation race the still undelivered fill status.
+        broker.confirm_cancel(trade)
+        assert not trade.isDone()
+        broker.report_status(trade)
+    assert await wait_for_condition(trade.isDone)
+    assert trade.orderStatus.status == ("Filled" if quantity == 3 else "Cancelled")
+    assert trade.orderStatus.filled == quantity
+    assert trade.orderStatus.remaining == 3 - quantity
+    assert confirmed == ([] if quantity == 3 else [trade])
+    with pytest.raises(ValueError, match="remainder"):
+        await broker.fill(trade, 1)
+    assert broker.quantities.get(future, 0) == quantity
+
+
+@pytest.mark.parametrize("kind", [1, 2, 3])
+async def test_partial_oca_outcome_precedes_delivery(broker, future, kind):
+    terms = dict(ocaGroup="pair", ocaType=kind)
+    stop = broker.placeOrder(future, ibi.StopOrder("SELL", 3, 95, **terms))
+    other = broker.placeOrder(future, ibi.LimitOrder("SELL", 3, 105, **terms))
+    requests = []
+    broker.cancelOrderEvent += requests.append
+    other.cancelEvent += requests.append
+    await broker.fill(stop, 1)
+    assert broker.apply_oca(stop) == [other]
+    assert other.order.totalQuantity == other.orderStatus.remaining == 3
+    assert not other.isDone()
+    with pytest.raises(ValueError, match="remainder"):
+        await broker.fill(other, 3)
+    broker.deliver_oca(other)
+    assert not requests and not broker.cancellations
+    assert broker.quantities == {future: -1}
+    assert stop.order.totalQuantity == 3 and stop.orderStatus.remaining == 2
+    if kind == 1:
+        assert other.orderStatus.status == "Cancelled"
+    else:
+        assert other.order.totalQuantity == other.orderStatus.remaining == 2
+        await broker.fill(other)
+        assert broker.quantities == {future: -3}
+        assert stop.isDone() and not broker.cancellations

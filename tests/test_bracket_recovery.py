@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import ib_insync as ibi
 import pytest
+from helpers import wait_for_condition
 from signal_execution_harness import (
     PositionBroker,
     PositionSignalModel,
@@ -308,7 +309,7 @@ async def test_missing_stop_exit_cannot_reverse_exposure(
     """Either broker exit wins once; its OCA peer cannot reverse the account."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
-    broker.cancelOrder(broker.submitted[1].order)
+    broker.confirm_cancel(broker.submitted[1])
     fresh, replacement, controller, _ = restart_entry(runtime, broker, save_async=True)
     assert await controller.run() is SyncOutcome.FAILED
     assert controller._trading_disabled
@@ -351,14 +352,14 @@ async def test_partial_emergency_close_requires_review(
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     for exit_trade in broker.openTrades():
-        broker.cancelOrder(exit_trade.order)
+        broker.confirm_cancel(exit_trade)
     fresh, session, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.FAILED
     close = session.submitted[-1]
     item = await session.fill(close, 1)
     await session.commission(close, item)
     if cancel:
-        session.cancelOrder(close.order)
+        session.confirm_cancel(close)
     cold, next_session, restarted, model = restart_entry(fresh, session)
     assert await restarted.run() is SyncOutcome.FAILED
     assert cold.book.positions.for_signal("alpha").filled_quantity == 2
@@ -538,7 +539,7 @@ async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_s
     """Missing previously installed protection remains the configured policy's job."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
-    broker.cancelOrder(broker.submitted[1].order)
+    broker.confirm_cancel(broker.submitted[1])
     await settle_events()
     for item in broker.submitted[0].fills:
         await broker.commission(broker.submitted[0], item)
@@ -685,6 +686,8 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
     if outcome in {"cancel", "shortfall"}:
         if outcome == "cancel":
             replacement.cancelOrder(manual.order)
+            assert manual.orderStatus.status == "PendingCancel"
+            assert await wait_for_condition(manual.isDone)
         else:
             manual.orderStatus.status = ibi.OrderStatus.Filled
             replacement.orderStatusEvent.emit(manual)
@@ -779,10 +782,10 @@ async def test_restore_original_terms_after_eviction(
             old.trailStopPrice = 120
         if old.adjustedOrderType:
             old.orderType = old.adjustedOrderType
-        broker.cancelOrder(old)
+        broker.confirm_cancel(broker.submitted[1])
         assert not runtime.book.orders.by_id(2)
     if missing != "stop":
-        broker.cancelOrder(broker.submitted[2].order)
+        broker.confirm_cancel(broker.submitted[2])
         assert not runtime.book.orders.by_id(3)
     target = replace(
         runtime.book.targets.for_signal("alpha"),
@@ -859,10 +862,11 @@ async def test_restore_rechecks_ownership_and_evidence(
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
     if problem == "pending":
-        stop.orderStatus.status = ibi.OrderStatus.PendingCancel
-        runtime.controller.onOrderStatusEvent(stop)
-    else:
+        broker.delay_cancellations = True
         broker.cancelOrder(stop.order)
+        assert stop.orderStatus.status == "PendingCancel"
+    else:
+        broker.confirm_cancel(stop)
     if problem == "no_basis":
         state = runtime.book.positions._for_signal("alpha")
         runtime.book._update_signal_state(
@@ -873,7 +877,7 @@ async def test_restore_rechecks_ownership_and_evidence(
         info.position_id = "other"
         runtime.book.save_order(info)
     if problem == "suppressed_profit":
-        broker.cancelOrder(broker.submitted[2].order)
+        broker.confirm_cancel(broker.submitted[2])
     fresh, session, controller, _ = restart_entry(
         runtime, broker, with_profit=problem != "stop_only"
     )
@@ -908,7 +912,7 @@ async def test_restore_rechecks_ownership_and_evidence(
 async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, role):
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
-    broker.cancelOrder(broker.submitted[1 if role == "STOP_LOSS" else 2].order)
+    broker.confirm_cancel(broker.submitted[1 if role == "STOP_LOSS" else 2])
     fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
     controller.missing_brackets = "restore"
     try:
@@ -940,7 +944,7 @@ async def test_restore_interrupted_between_replacements(
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     for trade in broker.openTrades():
-        broker.cancelOrder(trade.order)
+        broker.confirm_cancel(trade)
     fresh, session, controller, _ = restart_entry(runtime, broker, save_async=True)
     controller.missing_brackets = "restore"
     abort = asyncio.Event()
@@ -996,6 +1000,7 @@ async def test_restart_after_unfilled_cancellation(entry_path, restart_entry):
     )
     runtime.controller.suspend_broker_work()
     broker.cancelOrder(first.order)
+    assert await wait_for_condition(first.isDone)
     fresh, replacement, controller, recovered = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     recovered.onStart({})
@@ -1089,7 +1094,7 @@ async def test_bracket_options(entry_path, expected, saved, monkeypatch):
         model.recover_protection()
     initial = broker.openTrades()
     for trade in initial:
-        broker.cancelOrder(trade.order)
+        broker.confirm_cancel(trade)
     broker.delay_submissions = True
     assert not model.restore_brackets()
     (stop,) = broker.openTrades()
@@ -1168,9 +1173,13 @@ async def test_partial_exit_restart(
     await broker.fill(broker.submitted[0])
     before = runtime.book.positions._for_signal("alpha")
     sibling = broker.submitted[3 - index]
-    assert sibling.order.ocaType == 2
-    await broker.fill(broker.submitted[index], 1, notify_events=history != "offline")
-    sibling.order.totalQuantity = sibling.orderStatus.remaining = 2
+    winner = broker.submitted[index]
+    assert winner.order.ocaGroup == sibling.order.ocaGroup != ""
+    assert winner.order.ocaType == sibling.order.ocaType == 2
+    await broker.fill(winner, 1, notify_events=history != "offline")
+    assert broker.apply_oca(winner) == [sibling]
+    broker.deliver_oca(sibling)
+    assert sibling.order.totalQuantity == sibling.orderStatus.remaining == 2
     order_saver.round_trip_bson()
     state_saver.round_trip_bson()
     fresh, session, controller, model = restart_entry(runtime, broker)
@@ -1203,7 +1212,9 @@ async def test_partial_stop_after_sibling_cancel(
     _, stop, profit = broker.submitted
     assert stop.order.ocaType == 1 and stop.order.tif == "GTC"
     await broker.fill(stop, 1)
-    broker.confirm_cancel(profit)
+    assert broker.apply_oca(stop) == [profit]
+    broker.deliver_oca(profit)
+    assert not broker.cancellations
     fresh, session, controller, model = restart_entry(runtime, broker)
     controller.missing_brackets = policy
     (stop,) = session.openTrades()
@@ -1254,7 +1265,13 @@ async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defe
     _, stop, profit = broker.submitted
     await broker.fill(stop, 1)
     if defect == "conflicting_status":
-        profit.order.totalQuantity = 2
+        assert broker.apply_oca(stop) == [profit]
+        broker.deliver_oca(profit)
+        assert profit.order.totalQuantity == 2
+        # Inject stale client evidence after a genuine reduction.
+        profit.orderStatus.remaining = 3
+    else:
+        assert profit.order.totalQuantity == 3
     assert profit.orderStatus.remaining == 3
     fresh, session, controller, _ = restart_entry(runtime, broker)
     controller.missing_brackets = "restore"

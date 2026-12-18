@@ -549,7 +549,8 @@ async def test_cancelled_open_gets_fresh_inputs(position, new_expiry):
         )
     signal.onData(observation(-1, atr=12))
     broker.cancelOrder(first.order)
-    await settle_events()
+    assert await wait_for_condition(lambda: len(broker.submitted) == 2)
+    assert first.isDone()
     second = broker.submitted[1]
     held = runtime.book.positions.for_signal("alpha")
     assert held.position_id and held.position_id != old
@@ -568,7 +569,7 @@ async def test_cancelled_open_to_flat_releases_identity(position):
     signal.onData(observation(1))
     signal.onData(observation(0))
     broker.cancelOrder(broker.submitted[0].order)
-    await settle_events()
+    assert await wait_for_condition(broker.submitted[0].isDone)
     held = runtime.book.positions.for_signal("alpha")
     assert held.position_id is held.contract is None
     assert not runtime.book.protection.for_signal("alpha").protection_inputs
@@ -579,13 +580,15 @@ async def test_cancelled_open_to_flat_releases_identity(position):
 async def test_close_copies_surviving_oca(position, cancel):
     runtime, broker, signal, model, pipe = position
     signal.signal_type = SignalType.STATE
+    default = model.oca_type
+    kind = model.oca_type = 1 if default != 1 else 3
     signal.onData(observation(1))
     await broker.fill(broker.submitted[0])
-    kind = 1 if model.oca_type != 1 else 3
+    model.oca_type = default
     for i, trade in enumerate(broker.submitted[1:], 1):
-        trade.order.ocaType = kind
+        assert trade.order.ocaType == kind
         if cancel in (i, "both"):
-            broker.cancelOrder(trade.order)
+            broker.confirm_cancel(trade)
     signal.onData(observation(0))
     close = broker.submitted[-1]
     assert len(broker.submitted) == 4
@@ -593,7 +596,9 @@ async def test_close_copies_surviving_oca(position, cancel):
     assert close.order.ocaGroup == (
         "" if cancel == "both" else broker.submitted[1].order.ocaGroup
     )
+    assert not broker.cancellations
     await broker.fill(close)
+    assert not broker.cancellations
     assert not broker.openTrades()
     assert broker.quantities[close.contract] == 0
 

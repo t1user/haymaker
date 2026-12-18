@@ -549,7 +549,7 @@ async def test_restore_rolled_brackets_on_cold_restart(
     assert len(original) == 2
     for exit_trade in original:
         assert exit_trade.contract == active
-        broker.cancelOrder(exit_trade.order)
+        broker.confirm_cancel(exit_trade)
         assert not runtime.book.orders.by_id(exit_trade.order.orderId)
     target = replace(
         runtime.book.targets.for_signal("alpha"),
@@ -681,7 +681,7 @@ async def test_transfer_existing_exits(rolling, roles, direction):
     await broker.fill(broker.submitted[0])
     for trade in broker.submitted[1:]:
         if runtime.book.orders.by_id(trade.order.orderId).role not in roles:
-            broker.cancelOrder(trade.order)
+            broker.confirm_cancel(trade)
     controller.future_roller.roll()
     await settle_events()
     spread = 1.25 * direction
@@ -1286,7 +1286,10 @@ async def test_group_cancelled_partial_requires_review(
     (combo,) = _spreads(broker)
     await broker.fill(combo, 1, price=1)
     broker.cancelOrder(combo.order)
-    await settle_events()
+    assert await wait_for_condition(
+        lambda: runtime.book.rolls.for_signal("alpha").stage is FutureRollStage.BLOCKED
+    )
+    assert combo.isDone()
     assert runtime.book.rolls.for_signal("alpha").stage is FutureRollStage.BLOCKED
     rolling = restart_group(rolling)
     assert await rolling[2].sync() is SyncOutcome.FAILED
@@ -1301,6 +1304,7 @@ async def test_group_exit_race(rolling, restart_group, state_saver, expiry, role
     await _open_group(rolling, (5 * sign, -2 * sign))
     runtime, broker, controller, (old, active, _) = rolling
     broker.delay_cancellations = expiry == "old"
+    broker.hold_oca = expiry == "old"
     controller.future_roller.roll()
     await settle_events()
     contract = old
@@ -1620,7 +1624,7 @@ async def test_roll_pending_cancellations(rolling, reverse):
     broker.confirm_cancel(second)
     for trade in broker.cancellations[2:]:
         broker.confirm_cancel(trade)
-    await settle_events()
+    assert await wait_for_condition(lambda: len(_spreads(broker)) == 1)
     await broker.fill(_spreads(broker)[0], price=1)
     await settle_events()
     assert runtime.book.rolls.for_signal("alpha") is None
@@ -1645,6 +1649,8 @@ async def test_roll_keeps_exits_of_participant_closed_while_waiting(
     close = broker.submitted[-1]
     controller.future_roller.roll()
     broker.delay_cancellations = True
+    # Inject a failure of broker OCA so the roll must handle the surviving exits.
+    broker.hold_oca = True
     await broker.fill(close)
     assert len(broker.cancellations) == (2 if outcome == "all_flat" else 4)
     for trade in broker.cancellations:
@@ -2317,7 +2323,10 @@ async def test_cancelled_partial_entry(rolling, direction, case):
     elif case == "mismatch":
         broker.quantities[old] = 2
     broker.cancelOrder(entry.order)
+    assert entry.orderStatus.status == "PendingCancel"
     assert runtime.book.orders.outstanding_adjustments()
+    assert await wait_for_condition(entry.isDone)
+    assert runtime.book.orders.by_id(1).terminal
     await controller._extra_sync
     await settle_events()
     if case == "mismatch":
