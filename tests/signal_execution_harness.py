@@ -62,6 +62,7 @@ class PositionBroker(ibi.IB):
 
     def __init__(self) -> None:
         super().__init__()
+        self.wrapper.clientId = 0
         self.submitted: list[ibi.Trade] = []
         self.delay_submissions = False
         self.acknowledgements: list[ibi.Trade] = []
@@ -102,6 +103,14 @@ class PositionBroker(ibi.IB):
         )
         self._order_number = max(self._order_number, order.orderId)
         self.submitted.append(trade)
+        self._cache_trade(trade)
+
+    def _cache_trade(self, trade: ibi.Trade) -> None:
+        order = trade.order
+        key = self.wrapper.orderKey(order.clientId, order.orderId, order.permId)
+        self.wrapper.trades[key] = trade
+        if order.permId:
+            self.wrapper.permId2Trade[order.permId] = trade
 
     def resize(self, trade: ibi.Trade, quantity: float) -> None:
         """Change the working size at the broker and publish the new terms."""
@@ -122,7 +131,6 @@ class PositionBroker(ibi.IB):
             orderStatus=ibi.OrderStatus(
                 orderId=order.orderId,
                 status=ibi.OrderStatus.PendingSubmit,
-                remaining=order.totalQuantity,
             ),
         )
         self.register_order(trade)
@@ -132,32 +140,45 @@ class PositionBroker(ibi.IB):
         return trade
 
     def _acknowledge_pending(self, trade: ibi.Trade) -> None:
-        if trade.orderStatus.status == ibi.OrderStatus.PendingSubmit:
+        if (
+            trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
+            and not self._orders[trade.order.orderId].executions
+        ):
             self.acknowledge(trade)
 
-    def _assign_perm_id(self, trade: ibi.Trade) -> None:
-        trade.order.permId = self._orders[trade.order.orderId].perm_id
-        trade.orderStatus.permId = trade.order.permId
-
-    def acknowledge(self, trade: ibi.Trade, status: str = "Submitted") -> None:
+    def acknowledge(
+        self, trade: ibi.Trade, status: str = "Submitted", *, status_only: bool = False
+    ) -> None:
         if trade.isDone():
             return
-        self._assign_perm_id(trade)
+        if not status_only:
+            trade.order.permId = self._orders[trade.order.orderId].perm_id
+            self._cache_trade(trade)
         self.acknowledgements.append(trade)
-        trade.orderStatus.status = status
-        self.orderStatusEvent.emit(trade)
-        trade.statusEvent.emit(trade)
+        self._status(trade, status)
+
+    def _status(self, trade: ibi.Trade, status: str) -> None:
+        order = self._orders[trade.order.orderId]
+        last = next(reversed(order.executions.values()), None)
+        self.wrapper.lastTime = datetime.now(timezone.utc)
+        self.wrapper.orderStatus(
+            trade.order.orderId,
+            status,
+            order.filled,
+            order.remaining,
+            order.average,
+            order.perm_id,
+            0,
+            last.price if last else 0,
+            trade.order.clientId,
+            "",
+        )
 
     def reject(self, trade: ibi.Trade) -> None:
-        trade.log.append(
-            ibi.TradeLogEntry(
-                time=datetime.now(timezone.utc),
-                status="Cancelled",
-                errorCode=201,
-                message="rejected",
-            )
-        )
-        self.confirm_cancel(trade)
+        """Let the installed wrapper deliver cancellation before the 201 message."""
+        self._orders[trade.order.orderId].cancelled = True
+        self.wrapper.lastTime = datetime.now(timezone.utc)
+        self.wrapper.error(trade.order.orderId, 201, "rejected", "")
 
     def cancelOrder(
         self, order: ibi.Order, manualCancelOrderTime: str = ""
@@ -193,12 +214,7 @@ class PositionBroker(ibi.IB):
 
     def openTrades(self) -> list[ibi.Trade]:
         """Return only currently working broker trades."""
-        return [
-            trade
-            for trade in self.submitted
-            if trade.isActive()
-            or trade.orderStatus.status == ibi.OrderStatus.PendingCancel
-        ]
+        return [trade for trade in self.submitted if not trade.isDone()]
 
     def trades(self) -> list[ibi.Trade]:
         """Return broker session history independently of the local Book."""
@@ -248,20 +264,19 @@ class PositionBroker(ibi.IB):
             )
             for trade in self.submitted
         ]
+        for trade in broker.submitted:
+            broker._cache_trade(trade)
         return broker
 
-    async def fill(
+    def _book_fill(
         self,
         trade: ibi.Trade,
         quantity: float | None = None,
         *,
-        settle: bool = True,
-        notify_events: bool = True,
-        defer_status: bool = False,
         price: float = 100,
         exec_id: str | None = None,
     ) -> ibi.Fill:
-        """Execute against broker capacity. Use settle=False before deferred work."""
+        """Apply one economic execution without touching the client."""
         order = self._orders[trade.order.orderId]
         if exec_id is not None:
             previous = order.executions.get(exec_id)
@@ -289,34 +304,79 @@ class PositionBroker(ibi.IB):
         order.executions[exec_id] = item
         for contract, delta in changes:
             self.quantities[contract] = self.quantities.get(contract, 0) + delta
-        self._assign_perm_id(trade)
-        fill = self._fill_record(trade, exec_id, item)
-        trade.fills.append(fill)
-        if notify_events:
-            # The live wrapper appends the execution before the status update.
-            self.execDetailsEvent.emit(trade, fill)
-            trade.fillEvent.emit(trade, fill)
-            if defer_status:
-                await settle_events()
-        trade.orderStatus.filled = order.filled
-        trade.orderStatus.remaining = order.remaining
-        complete = order.remaining == 0
-        if complete:
-            trade.orderStatus.status = ibi.OrderStatus.Filled
-        trade.orderStatus.avgFillPrice = order.average
-        if notify_events:
-            self.orderStatusEvent.emit(trade)
-            trade.statusEvent.emit(trade)
-            if complete:
-                trade.filledEvent.emit(trade)
-        if complete and trade.order.ocaGroup:
+        return self._fill_record(trade, exec_id, item)
+
+    def execute(
+        self,
+        trade: ibi.Trade,
+        quantity: float | None = None,
+        *,
+        price: float = 100,
+        exec_id: str | None = None,
+    ) -> ibi.Fill:
+        """Deliver live execution details, leaving the previous status visible."""
+        fill = self._book_fill(trade, quantity, price=price, exec_id=exec_id)
+        self.wrapper.lastTime = fill.time
+        self.wrapper.execDetails(-1, fill.contract, fill.execution)
+        return self.wrapper.fills[fill.execution.execId]
+
+    def report_status(self, trade: ibi.Trade) -> None:
+        """Deliver the cumulative update after one or more live executions."""
+        order = self._orders[trade.order.orderId]
+        if order.cancelled:
+            return
+        status = ibi.OrderStatus.Submitted
+        if not order.remaining:
+            status = ibi.OrderStatus.Filled
+        elif trade.orderStatus.status == ibi.OrderStatus.PendingCancel:
+            status = ibi.OrderStatus.PendingCancel
+        self._status(trade, status)
+        if not order.remaining:
+            self._cancel_siblings(trade, notify_events=True)
+
+    def _cancel_siblings(self, trade: ibi.Trade, *, notify_events: bool) -> None:
+        if trade.order.ocaGroup:
             for other in self.openTrades():
-                if other.order.ocaGroup == trade.order.ocaGroup:
+                if other is not trade and other.order.ocaGroup == trade.order.ocaGroup:
                     if notify_events:
                         self.cancelOrder(other.order)
                     else:
                         self._orders[other.order.orderId].cancelled = True
                         other.orderStatus.status = ibi.OrderStatus.Cancelled
+
+    async def fill_with_delayed_status(
+        self, trade: ibi.Trade, quantity: float | None = None
+    ) -> None:
+        """Let deferred listeners run between execution and the status callback."""
+        self.execute(trade, quantity)
+        await settle_events()
+        self.report_status(trade)
+        await settle_events()
+
+    async def fill(
+        self,
+        trade: ibi.Trade,
+        quantity: float | None = None,
+        *,
+        settle: bool = True,
+        notify_events: bool = True,
+        price: float = 100,
+    ) -> ibi.Fill:
+        """Deliver execution then status. Use settle=False before deferred work."""
+        if notify_events:
+            fill = self.execute(trade, quantity, price=price)
+            self.report_status(trade)
+        else:
+            fill = self._book_fill(trade, quantity, price=price)
+            trade.fills.append(fill)
+            order = self._orders[trade.order.orderId]
+            trade.order.permId = trade.orderStatus.permId = order.perm_id
+            trade.orderStatus.filled = order.filled
+            trade.orderStatus.remaining = order.remaining
+            trade.orderStatus.avgFillPrice = order.average
+            if not order.remaining:
+                trade.orderStatus.status = ibi.OrderStatus.Filled
+                self._cancel_siblings(trade, notify_events=False)
         if settle:
             await settle_events()
         return fill
@@ -371,9 +431,8 @@ class PositionBroker(ibi.IB):
 
     async def deliver_leg(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Deliver an explicit BAG leg after the aggregate without moving the ledger."""
-        trade.fills.append(fill)
-        self.execDetailsEvent.emit(trade, fill)
-        trade.fillEvent.emit(trade, fill)
+        self.wrapper.lastTime = fill.time
+        self.wrapper.execDetails(-1, fill.contract, fill.execution)
         await settle_events()
 
     async def commission(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
@@ -389,6 +448,7 @@ class PositionBroker(ibi.IB):
         fill.commissionReport.currency = report.currency
         fill.commissionReport.realizedPNL = report.realizedPNL
         self.commissionReportEvent.emit(trade, fill, report)
+        trade.commissionReportEvent.emit(trade, fill, report)
         await settle_events()
 
 

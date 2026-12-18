@@ -4,7 +4,6 @@ from runtime_helpers import replace_signal_state
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import ib_insync as ibi
@@ -916,7 +915,6 @@ async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, r
         assert await controller.sync() is SyncOutcome.OK
         trade = session.submitted[-1]
         session.reject(trade)
-        session.errorEvent.emit(trade.order.orderId, 201, "rejected", trade.contract)
         assert await controller.sync() is (
             SyncOutcome.FAILED if role == "STOP_LOSS" else SyncOutcome.OK
         )
@@ -1014,21 +1012,17 @@ async def test_initial_stop_rejection_requires_review(entry_path, restart_entry,
     assert broker.submitted[2].order.orderType == "LMT"
     assert runtime.book.orders.by_id(broker.submitted[2].order.orderId) is not None
     message = "rejected" if code == 201 else "YOUR ORDER IS NOT ACCEPTED"
-    stop.orderStatus.status = ibi.OrderStatus.Cancelled
-    stop.log.append(
-        ibi.TradeLogEntry(
-            time=datetime.now(timezone.utc),
-            status="Cancelled",
-            errorCode=code,
-            message=message,
-        )
-    )
-    broker.orderStatusEvent.emit(stop)
-    stop.statusEvent.emit(stop)
-    stop.cancelledEvent.emit(stop)
+    if code == 201:
+        broker.reject(stop)
+        assert stop.log[-1].errorCode == 201 and stop.isDone()
+    else:
+        broker.wrapper.error(stop.order.orderId, code, message, "")
+        assert not stop.isDone() and not any(line.errorCode for line in stop.log)
+        assert runtime.controller._trading_disabled
+        broker.confirm_cancel(stop)
     assert runtime.controller._trading_disabled
-    for _ in range(2):
-        broker.errorEvent.emit(stop.order.orderId, code, message, stop.contract)
+    # Deliberate duplicate callback to verify single-count reporting.
+    broker.errorEvent.emit(stop.order.orderId, code, message, stop.contract)
     assert runtime.book.orders.rejection_count("brackets") == 1
     info = runtime.book.orders.by_id(stop.order.orderId)
     assert info.position_id in info.review_reason
@@ -1044,16 +1038,11 @@ async def test_initial_stop_ordinary_cancellation(entry_path):
     runtime, broker, model, pipe = entry_path
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
-    stop.log.append(
-        ibi.TradeLogEntry(
-            time=datetime.now(timezone.utc),
-            status="Cancelled",
-            errorCode=202,
-            message="Order cancelled",
-        )
-    )
-    broker.cancelOrder(stop.order)
-    broker.errorEvent.emit(stop.order.orderId, 202, "Order cancelled", stop.contract)
+    broker.wrapper.error(stop.order.orderId, 202, "Order cancelled", "")
+    assert not stop.isDone() and not any(line.errorCode for line in stop.log)
+    broker.confirm_cancel(stop)
+    assert stop.isDone()
+    assert runtime.book.orders.rejection_count("brackets") == 0
     assert not runtime.controller._trading_disabled
     assert not runtime.book.safety.review_reason
     assert runtime.book.protection.for_signal("alpha").stop_installed
@@ -1249,12 +1238,11 @@ async def test_partial_stop_before_status(entry_path):
     model.take_profit = None
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
-    filling = asyncio.create_task(broker.fill(stop, 1, defer_status=True))
-    await asyncio.sleep(0)
+    broker.execute(stop, 1)
     assert runtime.book.positions.for_signal("alpha").filled_quantity == 2
     assert stop.orderStatus.remaining == 3
     findings = BracketSync(runtime.controller)
-    await filling
+    broker.report_status(stop)
     assert not findings.missing_brackets
 
 

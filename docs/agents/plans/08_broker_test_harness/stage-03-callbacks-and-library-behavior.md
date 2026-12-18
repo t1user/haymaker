@@ -54,3 +54,24 @@ acknowledgement, fill before acknowledgement, immediate accounting without
 terminal status and no additional quantity after a later status or fee.
 A missing fee must still delay complete reporting. Record any production
 dependency exposed by these checks under stage 07.
+
+## Implementation notes
+
+The simulator now feeds execution details, order status and rejection through
+the installed wrapper. `execute` can stop before status and
+`fill_with_delayed_status` retains the earlier delayed delivery scenarios.
+`notify_events=False` remains only for the historical setups due in stage 05.
+
+In `tests/test_broker_parity.py`, both original cancellation cases remain.
+The wrapper submission test now has two variants. The original openOrder
+path is `test_wrapper_pending_submission_and_acknowledgement[False]`.
+The other variant first learns the permanent ID on status. Both filter
+identical messages. Explicit repeated callbacks still exercise idempotence.
+
+Run `test_wrapper_rejection_events[201]` and `[202]` with the same two
+parameters of `test_initial_stop_rejection_requires_review` in
+`tests/test_bracket_recovery.py`. The library cancels on 201 before
+errorEvent. For 202 it emits only errorEvent. The rejection text alone
+triggers review. The test delivers cancellation separately, as does
+`test_initial_stop_ordinary_cancellation`. These replace fabricated log
+entries and keep the restart, single-count and ordinary cancellation checks.

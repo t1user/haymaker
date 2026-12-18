@@ -1,5 +1,6 @@
 """Independent real-Controller roll scenarios, driven only at the IB boundary."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -49,7 +50,7 @@ def day_preset(rolling, monkeypatch):
 
     def submit(contract, order):
         trade = place(contract, order)
-        apply_day_preset(broker, trade)
+        asyncio.get_running_loop().call_soon(apply_day_preset, broker, trade)
         return trade
 
     monkeypatch.setattr(broker, "placeOrder", submit)
@@ -74,8 +75,6 @@ async def test_daily_roll_defers_unavailable_state_without_persisting_block(
     elif unavailable == "startup":
         controller.suspend_broker_work()
     elif unavailable == "recovering":
-        import asyncio
-
         event = asyncio.Event()
         event.set()
         controller.set_sync_abort_event(event)
@@ -143,7 +142,7 @@ async def test_signal_roll_refreshes_after_pending_entry_or_close(
             broker.cancelOrder(pending.order)
             broker.delay_cancellations = False
             assert pending.orderStatus.status == "PendingCancel"
-        await broker.fill(pending, defer_status=True)
+        await broker.fill_with_delayed_status(pending)
     await settle_events()
     if close_first:
         assert not any(isinstance(t.contract, ibi.Bag) for t in broker.submitted)
@@ -461,14 +460,14 @@ async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
         await broker.fill(pending, notify_events=False)
         assert await controller.sync() is SyncOutcome.OK
     else:
-        await broker.fill(pending, 1, defer_status=True)
+        await broker.fill_with_delayed_status(pending, 1)
         controller.future_roller.recover()
         assert (
             runtime.book.rolls.for_series(key).stage
             is FutureRollStage.WAITING_FOR_ACTIVE_WORK
         )
         assert broker.submitted[-1] is pending
-        await broker.fill(pending, 1, defer_status=True)
+        await broker.fill_with_delayed_status(pending, 1)
     await settle_events()
     controller.future_roller.recover()
     assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
@@ -746,7 +745,6 @@ async def test_rejected_roll_exit(rolling, reject, policy):
         assert runtime.book.rolls.for_signal("alpha") is not None
         if role in reject:
             broker.reject(trade)
-            broker.errorEvent.emit(trade.order.orderId, 201, "rejected", active)
         else:
             broker.acknowledge(trade)
     await settle_events()
@@ -1770,7 +1768,10 @@ async def test_full_roll_exit_cancels_sibling_before_fill_status(
         return cancel(trade)
 
     monkeypatch.setattr(controller, "cancel", observe)
-    await broker.fill(stop, defer_status=True)
+    broker.execute(stop)
+    assert await wait_for_condition(lambda: bool(requests))
+    broker.report_status(stop)
+    await settle_events()
     assert requests == [(profit, "Submitted")]
     assert profit.orderStatus.status == "Cancelled"
     assert runtime.book.positions.blocked_direction("alpha") == 1
@@ -1789,8 +1790,6 @@ async def test_full_roll_exit_cancels_sibling_before_fill_status(
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_roll_sibling_cancel_disconnect(rolling, monkeypatch, rejected):
     """A synchronous disconnect stops cancellation and invalidates the timeout."""
-    import asyncio
-
     runtime, broker, controller, _ = rolling
     state, stop, profit = await _pending_roll_exits(rolling, rejected)
     beta = state.brackets["beta"].replacements
@@ -1807,10 +1806,12 @@ async def test_roll_sibling_cancel_disconnect(rolling, monkeypatch, rejected):
         monkeypatch.setattr(broker, "isConnected", lambda: False)
 
     monkeypatch.setattr(controller, "cancel", disconnect)
-    await asyncio.gather(
-        broker.fill(stop, defer_status=True),
-        broker.fill(other_winner, defer_status=True),
-    )
+    broker.execute(stop)
+    broker.execute(other_winner)
+    assert await wait_for_condition(lambda: bool(requests))
+    broker.report_status(stop)
+    broker.report_status(other_winner)
+    await settle_events()
     assert requests == [profit]
     assert state.generation not in controller.future_roller.executor._waits
     assert runtime.book.rolls.for_series(state.series_key).stage is state.stage
@@ -1825,15 +1826,7 @@ async def test_rejected_bag_restores_old_group(rolling, state_saver, policy):
     await settle_events()
     (combo,) = _spreads(broker)
     assert len(broker.cancellations) == 4
-    combo.log.append(
-        ibi.TradeLogEntry(
-            time=datetime.now(timezone.utc),
-            status="Cancelled",
-            errorCode=201,
-            message="rejected",
-        )
-    )
-    broker.confirm_cancel(combo)
+    broker.reject(combo)
     await settle_events()
     state = runtime.book.rolls.for_signal("alpha")
     assert state.stage is FutureRollStage.BLOCKED
@@ -1861,8 +1854,6 @@ async def test_rejected_bag_restores_old_group(rolling, state_saver, policy):
 async def test_roll_batch_waits_for_all_acknowledgements(
     rolling, monkeypatch, rejected
 ):
-    import asyncio
-
     await _open_group(rolling)
     runtime, broker, controller, (old, active, _) = rolling
     controller.future_roller.roll()
@@ -1980,7 +1971,7 @@ async def test_recover_batch(
     if interrupt == "bad_oca":
         batch[-1].order.ocaGroup = "unrelated"
     if interrupt == "oversized":
-        batch[-1].orderStatus.remaining += 1
+        batch[-1].orderStatus.remaining = batch[-1].order.totalQuantity + 1
         batch[-1].orderStatus.status = "Submitted"
     if interrupt in {"tif", "outsideRth"}:
         stop = batch[0].order
@@ -2095,8 +2086,6 @@ async def test_roll_cancel_disconnect_stops_loop(rolling, monkeypatch, restart_g
 
 
 async def test_two_series_share_one_scheduled_comparison(rolling, monkeypatch):
-    import asyncio
-
     runtime, broker, controller, chain = rolling
     second = [
         ibi.Future(

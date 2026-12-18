@@ -217,7 +217,7 @@ async def test_live_adjustment_split_fills(contract_execution, cancel):
         broker.delay_cancellations = True
         broker.cancelOrder(first.order)
         assert first.orderStatus.status == "PendingCancel"
-    await broker.fill(first, 1, defer_status=True)
+    await broker.fill_with_delayed_status(first, 1)
     assert runtime.book.positions.filled_quantity(first.contract) == 1
     assert runtime.book.orders.outstanding_adjustments(contract=first.contract)
     assert broker.submitted == [first] and not reached
@@ -228,7 +228,7 @@ async def test_live_adjustment_split_fills(contract_execution, cancel):
         assert not reached and len(broker.submitted) == 2
         assert broker.submitted[1].order.totalQuantity == 2
     else:
-        await broker.fill(first, 1, defer_status=True)
+        await broker.fill_with_delayed_status(first, 1)
         assert broker.submitted == [first]
         assert [t.target_quantity for t in reached] == [2]
 
@@ -291,3 +291,25 @@ async def test_pending_order_registered_before_acknowledgement(contract_executio
     assert broker.submitted == [entry]
     await broker.fill(entry)
     assert broker.submitted[1].order.totalQuantity == 1
+
+
+async def test_execution_before_acknowledgement(contract_execution):
+    runtime, broker, portfolio, model, _ = contract_execution
+    broker.delay_submissions = True
+    portfolio.onData(signal("alpha", 101, 2))
+    (trade,) = broker.submitted
+    record = runtime.book.orders.by_id(trade.order.orderId)
+    assert record.trade is trade and not record.permId
+    item = broker.execute(trade)
+    assert trade.orderStatus.status == "PendingSubmit"
+    assert runtime.book.positions.filled_quantity(trade.contract) == 2
+    assert broker.quantities == {trade.contract: 2}
+    assert [f.execution.execId for f in record.fills] == [item.execution.execId]
+    broker.report_status(trade)
+    assert trade.orderStatus.status == "Filled"
+    assert runtime.book.orders.by_id(trade.order.orderId) is record
+    assert runtime.book.orders.by_perm_id(item.execution.permId) is record
+    await broker.commission(trade, item)
+    assert runtime.book.orders.by_id(trade.order.orderId) is None
+    assert runtime.book.positions.filled_quantity(trade.contract) == 2
+    assert broker.submitted == [trade]

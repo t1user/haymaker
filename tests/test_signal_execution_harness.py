@@ -49,16 +49,16 @@ async def test_execution_identity_and_order_numbers(broker, future):
     first = broker.placeOrder(future, ibi.MarketOrder("BUY", 2))
     item = await broker.fill(first, 1)
     key = item.execution.execId
-    await broker.fill(first, 1, exec_id=key)
+    broker.execute(first, 1, exec_id=key)
     await broker.commission(first, item)
     assert first.fills == [item] and broker.quantities == {future: 1}
     broker.submitted.remove(first)
     second = broker.placeOrder(future, ibi.MarketOrder("BUY", 1))
     assert second.order.orderId > first.order.orderId
     with pytest.raises(ValueError, match="Conflicting"):
-        await broker.fill(second, 1, exec_id=key)
+        broker.execute(second, 1, exec_id=key)
     with pytest.raises(ValueError, match="Conflicting"):
-        await broker.fill(first, 1, price=99, exec_id=key)
+        broker.execute(first, 1, price=99, exec_id=key)
     assert broker.quantities == {future: 1} and not second.fills
     await broker.fill(first)
     assert broker.quantities == {future: 2}

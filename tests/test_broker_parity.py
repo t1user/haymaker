@@ -1426,7 +1426,8 @@ async def test_clock_offset_after_reset(controller_runtime, caplog):
     assert runtime.book.positions.filled_quantity(current.contract) == 1
 
 
-async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
+@pytest.mark.parametrize("status_only", [False, True])
+async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch, status_only):
     from signal_execution_harness import PositionBroker
 
     ib = ibi.IB()
@@ -1445,21 +1446,30 @@ async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
         )
         current = broker.placeOrder(contract, ibi.MarketOrder("BUY", 1))
         assert current.order.orderId == 1
+        assert current.orderStatus.remaining == 0
         assert events == [("new", "PendingSubmit", 0)]
         if broker is ib:
-            acknowledged = deepcopy(current.order)
-            acknowledged.permId = 1001
-            acknowledged.lmtPrice = 0
-            ib.wrapper.openOrder(
-                1, contract, acknowledged, ibi.OrderState(status="Submitted")
-            )
-            assert current.order.lmtPrice == 0
+            if not status_only:
+                acknowledged = deepcopy(current.order)
+                acknowledged.permId = 1001
+                acknowledged.lmtPrice = 0
+                ib.wrapper.openOrder(
+                    1, contract, acknowledged, ibi.OrderState(status="Submitted")
+                )
+                assert current.order.lmtPrice == 0
             ib.wrapper.orderStatus(1, "Submitted", 0, 1, 0, 1001, 0, 0, 0, "")
+        elif status_only:
+            simulated.acknowledge(current, status_only=True)
         else:
             assert await wait_for_condition(
                 lambda: current.orderStatus.status == "Submitted"
             )
-        assert events == [("new", "PendingSubmit", 0), ("status", "Submitted", 1001)]
+        order_perm = 0 if status_only else 1001
+        assert current.orderStatus.permId == 1001 and current.orderStatus.remaining == 1
+        assert events == [
+            ("new", "PendingSubmit", 0),
+            ("status", "Submitted", order_perm),
+        ]
         events.clear()
         broker.execDetailsEvent += lambda t, f: events.append(
             ("execution", t.orderStatus.status, len(t.fills))
@@ -1474,21 +1484,77 @@ async def test_wrapper_pending_submission_and_acknowledgement(monkeypatch):
             ("filled", t.orderStatus.status, t.order.permId)
         )
         if broker is ib:
-            ib.wrapper.execDetails(-1, contract, fill(current).execution)
-            ib.wrapper.orderStatus(1, "Filled", 1, 0, 5000, 1001, 0, 5000, 0, "")
+            execution = fill(current).execution
+            execution.permId = 1001
+            for _ in range(2):
+                ib.wrapper.execDetails(-1, contract, execution)
+            for _ in range(2):
+                ib.wrapper.orderStatus(1, "Filled", 1, 0, 5000, 1001, 0, 5000, 0, "")
         else:
-            await simulated.fill(current, price=5000)
+            item = simulated.execute(current, price=5000)
+            simulated.execute(current, 1, price=5000, exec_id=item.execution.execId)
+            simulated.report_status(current)
+            simulated.report_status(current)
         assert events == [
             ("execution", "Submitted", 1),
             ("fill", "Submitted", 1),
-            ("status", "Filled", 1001),
-            ("trade status", "Filled", 1001),
-            ("filled", "Filled", 1001),
+            ("status", "Filled", order_perm),
+            ("trade status", "Filled", order_perm),
+            ("filled", "Filled", order_perm),
         ]
+        assert not broker.openTrades()
 
 
-@pytest.mark.parametrize("transmit", [True, False])
-async def test_local_cancellation_matches_ib(monkeypatch, transmit):
+@pytest.mark.parametrize("code", [201, 202])
+async def test_wrapper_rejection_events(monkeypatch, code):
+    from signal_execution_harness import PositionBroker
+
+    ib = ibi.IB()
+    ib.wrapper.clientId = 0
+    monkeypatch.setattr(ib.client, "getReqId", lambda: 1)
+    monkeypatch.setattr(ib.client, "placeOrder", Mock())
+    simulated = PositionBroker()
+    for broker in (ib, simulated):
+        current = broker.placeOrder(trade().contract, ibi.MarketOrder("BUY", 1))
+        if broker is ib:
+            ib.wrapper.orderStatus(1, "Submitted", 0, 1, 0, 1001, 0, 0, 0, "")
+        else:
+            simulated.acknowledge(current)
+        events = []
+        broker.orderStatusEvent += lambda t: events.append(
+            ("status", t.log[-1].errorCode)
+        )
+        current.statusEvent += lambda t: events.append("trade status")
+        current.cancelledEvent += lambda t: events.append("cancelled")
+        broker.errorEvent += lambda key, number, *args: events.append(
+            ("error", key, number)
+        )
+        if broker is simulated and code == 201:
+            simulated.reject(current)
+        else:
+            broker.wrapper.error(1, code, "rejected", "")
+        if code == 201:
+            assert events == [
+                ("status", 201),
+                "trade status",
+                "cancelled",
+                ("error", 1, 201),
+            ]
+            assert current.orderStatus.status == "Cancelled"
+        else:
+            assert events == [("error", 1, 202)]
+            assert (
+                current.orderStatus.status == "Submitted"
+                and not current.log[-1].errorCode
+            )
+
+
+@pytest.mark.parametrize(
+    "transmit, inactive",
+    [(True, False), (False, False), (True, True)],
+    ids=["True", "False", "inactive"],
+)
+async def test_local_cancellation_matches_ib(monkeypatch, transmit, inactive):
     from signal_execution_harness import PositionBroker
 
     ib = ibi.IB()
@@ -1502,6 +1568,12 @@ async def test_local_cancellation_matches_ib(monkeypatch, transmit):
         current = broker.placeOrder(
             trade().contract, ibi.MarketOrder("BUY", 1, transmit=transmit)
         )
+        if inactive:
+            if broker is ib:
+                ib.wrapper.orderStatus(1, "Inactive", 0, 1, 0, 1001, 0, 0, 0, "")
+            else:
+                simulated.acknowledge(current, "Inactive")
+        assert broker.openTrades() == [current]
         events = []
         current.cancelEvent += lambda t: events.append("trade cancel")
         current.statusEvent += lambda t: events.append("trade status")
@@ -1511,7 +1583,8 @@ async def test_local_cancellation_matches_ib(monkeypatch, transmit):
         broker.cancelOrder(current.order)
         await asyncio.sleep(0)
         expected = ["trade cancel", "trade status", "ib cancel", "ib status"]
-        if transmit:
+        if transmit and not inactive:
+            assert broker.openTrades() == [current]
             assert current.orderStatus.status == "PendingCancel"
             assert events == expected
             if broker is ib:
@@ -1521,3 +1594,4 @@ async def test_local_cancellation_matches_ib(monkeypatch, transmit):
             expected.extend(["ib status", "trade status"])
         assert current.orderStatus.status == "Cancelled"
         assert events == [*expected, "cancelled"]
+        assert not broker.openTrades()
