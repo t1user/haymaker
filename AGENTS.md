@@ -363,10 +363,17 @@ and distinguish pre-existing failures from regressions.
   lookups by deduplication key and reject duplicate stored keys. Converted
   legacy execution IDs must be a subset and supply provenance only. Save the
   resulting absolute owner state in the same operation as the fills.
-  Log execution times at or before reset, correction or position changes
-  at INFO. A genuinely old unseen fill can move exposure. Time alone cannot
-  prove a correction included it. Reject
-  ambiguous order identities during restore and conversion.
+  Reject ambiguous order identities during restore and conversion.
+- Leave the execution timestamp fix to the planned `ib_async` migration.
+  [Version 3.0.0](https://ib-api-reloaded.github.io/ib_async/changelog.html)
+  parses `YYYYMMDD-HH:MM:SS` as UTC. Preserve `Execution.time` and `Fill.time`
+  without a local `ib_insync` workaround. If an execution timestamp falls
+  at or before a reset, correction or position change, Book logs at INFO.
+  Never reject a valid fill or disable trading on that basis alone.
+  A genuinely old unseen fill can move exposure. Time alone cannot prove
+  a correction included it. Check for timestamp skew when investigating
+  offline Flex audit differences. See the
+  [execution timestamp tests](docs/recovery-verification.md#execution-timestamps).
 - Both execution modes store signed `Position` values on their execution owners.
   Query `book.positions.filled_quantity(contract)` or `by_contract()` for physical
   net exposure. Only unfinished signal rolls substitute participant baselines

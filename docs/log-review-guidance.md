@@ -46,7 +46,7 @@ Bundled destinations are:
 | --- | --- | --- |
 | Live `haymaker` | `haymakerLog` | Framework lifecycle, reconciliation, backfill and execution |
 | Live `strategy` | `strategies.log` | Strategy/component output, including data updates when logged |
-| Live `broker` | `broker.log` | Raw IB events; requires `logging.log_broker: true` |
+| Live `broker` | `broker.log` | Decoded IB events when `logging.log_broker: true` |
 | Dataloader `haymaker` | `dataloaderLog_YYYYMMDD_HHMM` | Historical requests, pacing and persistence |
 
 Live defaults rotate at midnight, producing files such as
@@ -67,6 +67,9 @@ Custom logging configuration can change names, formats, levels and destinations.
   identifiers. Raw broker `ERROR` labels include informational status messages;
   interpret the code and resulting behavior. Use the
   [IB message guide](source/ib_message_codes.rst).
+- For an apparent fill delay, compare the live execution and receipt times.
+  See the [Gateway timestamp tests](recovery-verification.md#execution-timestamps)
+  before inferring latency or changing timezone settings.
 - For accounting or roll questions, logs may need corroboration from Book's
   persisted order/fill and state evidence. Distinguish repeated callbacks from
   repeated broker executions or persisted transactions.

@@ -47,6 +47,60 @@ A separate synthetic offline audit query over 10,001 orders used
 `audit_execution_time` and examined one key and one document for one
 matching execution. This index belongs on the offline copy.
 
+## Execution timestamps
+
+For live fills, `Execution.time` is the decoded broker time and `Fill.time`
+is the local UTC receipt time. For `reqExecutions` responses, `ib_insync`
+copies `Execution.time` into `Fill.time`. Matching times in history therefore
+provide no independent check. Book stores both values. The offline Flex
+audit selects its window using the decoded `fills.execution_time`.
+
+### Gateway comparison
+
+On 2026-12-17, a paper Gateway returned the same ES execution under three
+timestamp settings. The test matched the execution by `execId` and captured
+the timestamp before `ib_insync` 0.9.86 decoded it. The host used
+`Europe/Warsaw` and `IB.TimezoneTWS` was unset.
+
+| Gateway setting | Raw history timestamp | Decoded UTC on December 17 |
+| --- | --- | --- |
+| Instrument timezone | `20261216 20:44:36 US/Central` | `02:44:36` |
+| UTC format | `20261217-02:44:36` | `01:44:36` |
+| Operator timezone | `20261217 03:44:36 Europe/Warsaw` | `02:44:36` |
+
+The parser drops the UTC meaning of the hyphenated form. With no timezone
+attached, the decoder interprets it in the host timezone. Offline replay
+of that string produced `01:44:36` on Warsaw, `02:44:36` on UTC and
+`07:44:36` on New York hosts, all expressed in UTC. The explicitly zoned
+strings decoded to `02:44:36 UTC` on all three. In a separate replay,
+interpreting only the hyphenated form as UTC gave the correct result for
+all nine combinations. Setting `IB.TimezoneTWS` to UTC also affects other
+timezone-free inputs. Avoid a blanket override or a fixed hour adjustment.
+
+### Live callbacks and recovery
+
+Across 1,481 distinct executions logged with Submitted or PreSubmitted
+status between June 17 and December 17, 2026, the decoded time lagged
+receipt by about two hours during Warsaw summer time and one hour during
+standard time. In 827 cases, receipt followed order submission by less
+than five seconds, yet the decoded execution preceded submission by more
+than 3,500 seconds.
+
+The ES callback above recorded `01:44:36 UTC` and arrived
+at `02:44:37.808 UTC` with Instrument timezone already selected.
+Requesting its history with that same setting returned the correct time.
+
+The original log lacks the raw live timestamp. To establish the live
+cause, capture the timestamp before decoding a live `execDetails` callback
+and compare it with the raw history response for the same `execId` under
+unchanged settings. A history-only test cannot settle this question.
+
+In both execution modes, rejecting fills by timestamp alone discarded a
+valid post-reset fill with a skewed clock. Book now logs the comparison
+at INFO and accounts otherwise valid executions once. A genuinely old
+execution first seen after reset can also change the holding. Compare
+the broker position and execution evidence when investigating a mismatch.
+
 ## Recovery coverage
 
 The test broker returns a local `PendingSubmit` Trade with its order ID.
