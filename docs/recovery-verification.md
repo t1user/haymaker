@@ -55,6 +55,13 @@ copies `Execution.time` into `Fill.time`. Matching times in history therefore
 provide no independent check. Book stores both values. The offline Flex
 audit selects its window using the decoded `fills.execution_time`.
 
+Compare the decoded execution time with the report time and audit window
+before concluding that an execution was lost or its price differed. In a
+window extending one hour either side of the report time, a blank-reference
+fill dated one hour early falls on the inclusive lower bound and yields
+`conflicting_economics`. Two hours early, the same fill falls outside the
+window and yields `report_only_unknown`.
+
 ### Gateway comparison
 
 On 2026-12-17, a paper Gateway returned the same ES execution under three

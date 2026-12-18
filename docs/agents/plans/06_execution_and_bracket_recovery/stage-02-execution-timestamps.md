@@ -16,7 +16,7 @@ differed by an hour, but its raw timestamp was unavailable. History
 copies the decoded execution time into `Fill.time`. Only live fills have
 an independent receipt time there.
 
-## Proposed work and validation
+## Implementation and validation
 
 - In `tests/test_flex_audit.py`, use the existing synthetic archived fill
   and blank reference. Keep the report, execution ID, price and quantity

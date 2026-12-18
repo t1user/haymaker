@@ -83,13 +83,13 @@ class Archive:
         return next(iter(self.find(query, projection).limit(1)), None)
 
 
-def archived(order_id=81586, reference="", executed=True):
+def archived(order_id=81586, reference="", executed=True, *, execution_time=TIME):
     current = trade(order_id=order_id, con_id=987, side="SELL", quantity=2)
     current.order.orderRef = reference
     current.contract.symbol = "NQ"
     current.contract.currency = "USD"
     item = fill(current, exec_id=ROW["ExecID"], quantity=2)
-    item.execution.time = TIME
+    item.execution.time = execution_time
     item.execution.acctNumber = ACCOUNT
     item.execution.price = 45810.25
     item.commissionReport.commission = 4.02
@@ -123,6 +123,15 @@ def run(tmp_path, orders, *changes, repeated=False, **options):
         result
     )
     return items, result
+
+
+@pytest.mark.parametrize(
+    "hours, expected", [(1, "conflicting_economics"), (2, "report_only_unknown")]
+)
+def test_archived_execution_clock_skew(tmp_path, hours, expected):
+    order = archived(execution_time=TIME - timedelta(hours=hours))
+    _, result = run(tmp_path, [order], {"OrderReference": ""})
+    assert result["counts"] == {expected: 1}
 
 
 def test_nq_long_lived_execution_and_repeated_report(tmp_path):
