@@ -160,6 +160,8 @@ a shared Portfolio or make execution models own contract allocation policy.
   position_id. Hold `contract/protection_inputs` separately from pending
   `target_contract/target_protection_inputs`; target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
+- After a partial protective exit, converge on the remainder saved by Book.
+  Verify each surviving exit independently. Never infer a sibling resize.
 - Give each fresh OPEN its own position ID and accepted inputs. Release
   the unused identity on confirmed zero-fill cancellation or suppression.
   Keep the latest target, direction block and accounting cutoff. Rebind

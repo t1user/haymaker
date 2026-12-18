@@ -1237,8 +1237,15 @@ class Book:
                 )
             return
         if info.signal_key:
+            roll_exit = False
+            if info.role in {"STOP_LOSS", "TAKE_PROFIT"}:
+                roll = self.rolls.for_signal(info.signal_key)
+                group = roll.brackets.get(info.signal_key) if roll else None
+                roll_exit = group is not None and info.orderId in group.order_ids()
             for record in sorted(records, key=lambda item: item.time):
-                self.positions._put_signal(self.positions._after_fill(info, record))
+                self.positions._put_signal(
+                    self.positions._after_fill(info, record, roll_exit=roll_exit)
+                )
         elif info.contract_spec_key:
             delta = sum(
                 fill_direction(record) * record.execution.shares for record in records

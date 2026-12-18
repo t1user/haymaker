@@ -639,6 +639,13 @@ the original entry Trade. Recovery stops if that Trade is unavailable.
 Repeated recovery does not duplicate stops. A surviving take-profit supplies its
 existing OCA group when the initial stop was never installed. An existing stop
 is left untouched, and a missing optional take-profit alone is not repaired.
+A partial stop-loss or take-profit fill reduces a satisfied target to the
+signed quantity still held. Book retains the original entry basis and any
+superseding decision. Check each sibling's remaining quantity with IB.
+An unfinished roll handles its own exits. A full protective exit sets the
+target to zero and blocks re-entry in that direction for lock-aware processors.
+An older mismatch without new fill evidence still requires review.
+
 A working partial entry keeps its original order and target. If IB confirms
 cancellation of the remainder, Controller compares the fills and held quantity
 with fresh broker positions. Book saves the signed quantity and weighted

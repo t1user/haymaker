@@ -10,7 +10,7 @@ one held unit and a working stop for one. The accepted target still says
 two. On restart, `BracketExecutionModel._converge` rejects the implied
 same-side resize. The same failure occurs on shorts and take-profits.
 
-## Proposed change
+## Implementation
 
 1. In `haymaker/book/positions.py`, use the pre-fill state in
    `SignalExecutionState.with_fill`. For a STOP_LOSS or TAKE_PROFIT, reduce

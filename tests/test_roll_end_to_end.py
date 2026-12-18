@@ -695,6 +695,10 @@ async def test_transfer_existing_exits(rolling, roles, direction):
         else:
             assert trade.order.lmtPrice == 100 + direction * 20 + spread
     assert len(broker.references) == len(set(broker.references)) == 4 + len(roles)
+    if len(exits) == 1:
+        await broker.fill(exits[0], 1)
+        target = runtime.book.targets.for_signal("alpha")
+        assert target.contract == active and target.target_quantity == direction
 
 
 @pytest.mark.parametrize("reject", [("STP",), ("LMT",), ("STP", "LMT")])

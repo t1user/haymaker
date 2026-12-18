@@ -428,6 +428,10 @@ and distinguish pre-existing failures from regressions.
   roll orders work, not merely because a roll plan exists. Applied opt-in
   corrections align quantity and target; flattening clears position recovery
   inputs but preserves the direction block. Serialize full sync cycles.
+- On a partial protective exit, reduce a satisfied target with its holding
+  in the fill operation. Preserve other decisions and skip exits captured
+  by unfinished rolls. A full protective exit clears the target and blocks
+  the exited direction.
 - Reserve a cancelled partial signal OPEN until immediate reconciliation
   verifies its executions and fresh broker net. Save `partial_entry_finalized`
   with the held entry basis and any reduction of the original target. Match

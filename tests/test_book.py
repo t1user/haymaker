@@ -1582,3 +1582,48 @@ def test_mixed_clients_before_permanent_id(book):
     assert book.mutation_number == before
     with pytest.raises(ValueError, match="permId"):
         book.rebind_trade(trade(perm_id=102))
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("decision", [4, 0, -4, 5])
+def test_partial_stop_batch(book, sign, decision):
+    exit_trade = trade(side="SELL" if sign > 0 else "BUY", quantity=4)
+    book._update_signal_state(
+        signal_execution_state(
+            signal_key="alpha",
+            execution_model_name="brackets",
+            contract=exit_trade.contract,
+            filled_quantity=4 * sign,
+            position_id="position-1",
+            target_contract=exit_trade.contract,
+            target_quantity=decision * sign,
+            target_created_at=datetime.now(timezone.utc),
+            target_metadata={"a": 1},
+            protection_inputs={"atr": 10},
+        )
+    )
+    info = order_info(exit_trade, role="STOP_LOSS")
+    book.save_order(info)
+    before = book.positions._for_signal("alpha")
+    fills = [fill(exit_trade, exec_id=str(i)) for i in range(4)]
+    mutation = book.mutation_number
+    assert book.apply_fill(exit_trade, fills[0])
+    assert not book.apply_fill(exit_trade, fills[0])
+    assert book.mutation_number == mutation + 1
+    assert (
+        book.positions._for_signal("alpha").target_quantity
+        == (3 if decision == 4 else decision) * sign
+    )
+    assert book.recover_terminal_executions(info, fills[:3])
+    assert book.mutation_number == mutation + 2
+    state = book.positions._for_signal("alpha")
+    assert state.target == replace(
+        before.target, target_quantity=(1 if decision == 4 else decision) * sign
+    )
+    assert state.position == replace(
+        before.position, filled_quantity=sign, updated_at=state.position.updated_at
+    )
+    assert state.protection == before.protection and state.blocked_direction is None
+    book.apply_fill(exit_trade, fills[3])
+    flat = book.positions._for_signal("alpha")
+    assert flat.blocked_direction == sign and flat.target_quantity == 0

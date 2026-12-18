@@ -52,7 +52,7 @@ async def entry_path(atom_runtime_factory, request):
         minTick=0.25, is_open=Mock(return_value=True)
     )
     signal = PositionSignalModel("alpha", contract, SignalType.EVENT)
-    defaults, options = getattr(request, "param", ({}, {}))
+    defaults, options, *direction = getattr(request, "param", ({}, {}))
     runtime.order_defaults = OrderDefaults(stop=defaults, take_profit=defaults)
     model = BracketExecutionModel(
         "alpha",
@@ -65,7 +65,7 @@ async def entry_path(atom_runtime_factory, request):
     pipe = Pipe(
         signal, BinarySignalProcessor(), PortfolioWrapper(FixedSizeAllocator(3)), model
     )
-    signal.onData(observation(1))
+    signal.onData(observation(direction[0] if direction else 1))
     return runtime, broker, model, pipe
 
 
@@ -1166,3 +1166,31 @@ async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch
     assert send.call_args.args[1].orderType == "STP"
     assert runtime.controller._trading_disabled
     assert len(broker.submitted) == 1
+
+
+@pytest.mark.parametrize("entry_path", [({}, {}, 1), ({}, {}, -1)], indirect=True)
+@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize("live", [True, False])
+async def test_partial_exit_restart(
+    entry_path, restart_entry, order_saver, state_saver, index, live
+):
+    runtime, broker, _, _ = entry_path
+    await broker.fill(broker.submitted[0])
+    before = runtime.book.positions._for_signal("alpha")
+    sibling = broker.submitted[3 - index]
+    sibling.order.totalQuantity = sibling.orderStatus.remaining = 2
+    await broker.fill(broker.submitted[index], 1, notify_events=live)
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
+    fresh, session, controller, model = restart_entry(runtime, broker)
+    assert await controller.run() is SyncOutcome.OK
+    model.recover()
+    assert await controller.sync() is SyncOutcome.OK
+    state = fresh.book.positions._for_signal("alpha")
+    assert (
+        state.target_quantity
+        == state.filled_quantity
+        == (2 if before.filled_quantity > 0 else -2)
+    )
+    assert state.protection == before.protection
+    assert len(session.submitted) == 3 and not session.cancellations

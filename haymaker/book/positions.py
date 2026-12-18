@@ -369,12 +369,15 @@ class SignalExecutionState:
             else MappingProxyType({})
         )
 
-    def with_fill(self, info: OrderInfo, record: FillRecord) -> SignalExecutionState:
+    def with_fill(
+        self, info: OrderInfo, record: FillRecord, *, roll_exit: bool
+    ) -> SignalExecutionState:
         """Apply a new execution already deduplicated by its order."""
         old_quantity = self.filled_quantity
         quantity = old_quantity + record.execution.shares * fill_direction(record)
         blocked = self.blocked_direction
-        protective_exit = quantity == 0 and info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+        protective = info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+        protective_exit = quantity == 0 and protective
         emergency_exit = quantity == 0 and info.role == EMERGENCY_CLOSE
         clear_target = (
             protective_exit
@@ -394,6 +397,19 @@ class SignalExecutionState:
                 target_quantity=0,
                 target_created_at=self.target_created_at,
             )
+        elif (
+            protective
+            and not roll_exit
+            and old_quantity * quantity > 0
+            and abs(quantity) < abs(old_quantity)
+            and self.position_id is not None
+            and info.position_id == self.position_id
+            and info.execution_model_name == self.execution_model_name
+            and target is not None
+            and target.contract == self.contract
+            and target.target_quantity == old_quantity
+        ):
+            target = replace(target, target_quantity=quantity)
         position = replace(
             self.position,
             contract=None if emergency_exit else info.trade.contract,
@@ -661,7 +677,9 @@ class PositionStore:
         state = self._signals.get(signal_key)
         return state.blocked_direction if state is not None else None
 
-    def _after_fill(self, info: OrderInfo, record: FillRecord) -> SignalExecutionState:
+    def _after_fill(
+        self, info: OrderInfo, record: FillRecord, *, roll_exit: bool
+    ) -> SignalExecutionState:
         assert info.signal_key is not None
         state = self._signals.get(info.signal_key)
         if state is None:
@@ -676,7 +694,7 @@ class PositionStore:
                     signal_key=info.signal_key, position_id=info.position_id
                 ),
             )
-        return state.with_fill(info, record)
+        return state.with_fill(info, record, roll_exit=roll_exit)
 
     def _new_position(
         self,
