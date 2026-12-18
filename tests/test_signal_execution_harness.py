@@ -22,9 +22,9 @@ async def test_partial_stop_retains_capacity(broker, future, direction):
     await broker.fill(broker.placeOrder(future, ibi.MarketOrder(entry, 3)))
     stop = broker.placeOrder(future, ibi.StopOrder(exit_, 3, 100))
     await broker.fill(stop, 1, price=103)
-    session = broker.restarted()
+    session = broker.restarted(cached_fills=[])
     (stop,) = session.openTrades()
-    stop.fills.clear()
+    assert not stop.fills
     stop.log.clear()
     stop.orderStatus = ibi.OrderStatus(status="Submitted", filled=0, remaining=3)
     events = []
@@ -52,7 +52,8 @@ async def test_execution_identity_and_order_numbers(broker, future):
     broker.execute(first, 1, exec_id=key)
     await broker.commission(first, item)
     assert first.fills == [item] and broker.quantities == {future: 1}
-    broker.submitted.remove(first)
+    broker.set_cached_trades([])
+    assert not broker.trades() and broker.submitted == [first]
     second = broker.placeOrder(future, ibi.MarketOrder("BUY", 1))
     assert second.order.orderId > first.order.orderId
     with pytest.raises(ValueError, match="Conflicting"):
@@ -60,6 +61,7 @@ async def test_execution_identity_and_order_numbers(broker, future):
     with pytest.raises(ValueError, match="Conflicting"):
         broker.execute(first, 1, price=99, exec_id=key)
     assert broker.quantities == {future: 1} and not second.fills
+    broker.cache_trade(first)
     await broker.fill(first)
     assert broker.quantities == {future: 2}
 
@@ -140,3 +142,46 @@ async def test_partial_oca_outcome_precedes_delivery(broker, future, kind):
         await broker.fill(other)
         assert broker.quantities == {future: -3}
         assert stop.isDone() and not broker.cancellations
+
+
+async def test_offline_execution_is_independent_of_session_evidence(broker, future):
+    order = broker.placeOrder(future, ibi.MarketOrder("BUY", 3))
+    broker.acknowledge(order)
+    seen = []
+    order.fillEvent += lambda t, f: seen.append(f)
+    broker.execDetailsEvent += lambda t, f: seen.append(f)
+    missed = broker.offline_fill(order, 1)
+    broker.offline_commission(missed)
+    assert broker.quantities == {future: 1}
+    assert order.orderStatus.remaining == 3 and not order.fills and not broker.fills()
+    assert not missed.commissionReport.execId and not seen
+
+    session = broker.restarted(cached_fills=[])
+    (working,) = session.openTrades()
+    assert working is not order and working.order is not order.order
+    assert working.orderStatus.remaining == 2 and not working.log
+    assert not working.fills and not session.fills()
+    assert not await session.reqCompletedOrdersAsync(False)
+    session.execDetailsEvent += lambda t, f: seen.append(f)
+    fees = []
+    session.commissionReportEvent += lambda t, f, r: fees.append(r.execId)
+    (received,) = await session.reqExecutionsAsync()
+    assert received.execution == missed.execution
+    assert session.fills() == working.fills == [received]
+    assert fees == [missed.execution.execId] and not seen
+    assert received.commissionReport.commission == 1.25
+
+    last = await session.fill(working)
+    assert seen == [last] and last.execution.execId != missed.execution.execId
+    assert not order.fills and order.orderStatus.remaining == 3
+    assert session.quantities == {future: 3}
+    session.reconnect(cached_fills=[])
+    assert not session.trades() and not session.fills()
+    (completed,) = await session.reqCompletedOrdersAsync(False)
+    assert completed.isDone() and not completed.fills
+    session.completed_orders = []
+    assert not await session.reqCompletedOrdersAsync(False)
+    session.execution_history = [last]
+    assert [f.execution for f in await session.reqExecutionsAsync()] == [last.execution]
+    assert len(session.fills()) == len(session.submitted) == 1
+    assert session.quantities == {future: 3}

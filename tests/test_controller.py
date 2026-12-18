@@ -754,7 +754,9 @@ async def test_exec_details_applies_fill_once(controller_runtime):
 
 
 @pytest.mark.asyncio
-async def test_offline_zero_order_id_fill_rebinds_by_perm_id(controller_runtime):
+async def test_offline_zero_order_id_fill_rebinds_by_perm_id(
+    controller_runtime, order_saver, state_saver
+):
     runtime, controller, _ = controller_runtime
     runtime.book._update_signal_state(
         signal_execution_state(
@@ -780,10 +782,24 @@ async def test_offline_zero_order_id_fill_rebinds_by_perm_id(controller_runtime)
         ),
     )
 
-    controller.onExecDetailsEvent(rebound, fill(rebound))
-
-    assert rebound.order.orderId == original.order.orderId
-    assert runtime.book.positions._for_signal("alpha").filled_quantity == 1
+    item = fill(rebound)
+    expected = deepcopy(item.execution)
+    controller.onExecDetailsEvent(rebound, item)
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    for book in (runtime.book, restored):
+        owner = book.orders.by_id(original.order.orderId)
+        assert owner is book.orders.by_perm_id(original.order.permId)
+        assert owner.signal_key == "alpha"
+        assert not book.apply_fill(rebound, item)
+        assert book.positions.for_signal("alpha").filled_quantity == 1
+        (record,) = owner.fills
+        assert record.execution.orderId == expected.orderId == 0
+        assert record.execution.execId == expected.execId
+        assert record.execution.permId == expected.permId
 
 
 @pytest.mark.asyncio

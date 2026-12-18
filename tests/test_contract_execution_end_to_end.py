@@ -1,8 +1,6 @@
 """Independent contract_execution Portfolio-to-broker concrete-target scenarios."""
 
 from collections.abc import Iterable
-from dataclasses import replace
-from unittest.mock import AsyncMock
 from datetime import datetime, timezone
 
 import ib_insync as ibi
@@ -233,46 +231,46 @@ async def test_live_adjustment_split_fills(contract_execution, cancel):
         assert [t.target_quantity for t in reached] == [2]
 
 
-@pytest.mark.parametrize("available", [True, False])
-async def test_offline_adjustment_history(contract_execution, monkeypatch, available):
+@pytest.mark.parametrize(
+    "available, suspended",
+    [(True, False), (False, False), (True, True)],
+    ids=["True", "False", "suspended"],
+)
+async def test_offline_adjustment_history(
+    contract_execution, monkeypatch, available, suspended
+):
     runtime, broker, portfolio, model, _ = contract_execution
     portfolio.onData(signal("alpha", 101, 2))
     (first,) = broker.submitted
     await settle_events()
     portfolio.onData(signal("alpha", 101, 3))
-    offline = broker.restarted()
-    terminal = offline.submitted[0]
-    item = await offline.fill(terminal, notify_events=False)
-    history = []
-
-    async def refresh():
-        if available:
-            history.append(item)
-        return history
-
+    if suspended:
+        runtime.controller.suspend_broker_work()
+    item = broker.offline_fill(first)
+    assert first.orderStatus.status == "Submitted" and not first.fills
+    assert broker.quantities == {first.contract: 2}
+    assert runtime.book.positions.filled_quantity(first.contract) == 0
+    broker.reconnect(cached_fills=[])
+    assert not broker.trades() and not broker.fills()
+    broker.execution_history = [item] if available else []
     monkeypatch.setattr(broker, "isConnected", lambda: True)
-    broker.quantities = offline.quantities
-    monkeypatch.setattr(broker, "openTrades", lambda: [])
-    monkeypatch.setattr(broker, "trades", lambda: [])
-    monkeypatch.setattr(broker, "fills", lambda: history)
-    monkeypatch.setattr(
-        broker,
-        "reqCompletedOrdersAsync",
-        AsyncMock(return_value=[replace(terminal, fills=[])]),
-    )
-    monkeypatch.setattr(broker, "reqExecutionsAsync", AsyncMock(side_effect=refresh))
     runtime.controller.sync_resync_delay = 0
     outcome = await runtime.controller.sync()
     await settle_events()
-    broker.reqExecutionsAsync.assert_awaited_once()
+    assert broker.history_requests == 1
     if not available:
         assert not outcome and runtime.controller._trading_disabled
         assert runtime.book.orders.by_id(first.order.orderId).execution_gap()
-        assert broker.submitted == [first]
+        assert len(broker.submitted) == 1
         return
     assert outcome
+    if suspended:
+        model.recover()
     assert runtime.book.positions.filled_quantity(first.contract) == 2
     assert len(broker.submitted) == 2 and broker.submitted[1].order.totalQuantity == 1
+    assert await runtime.controller.sync()
+    assert broker.history_requests == 1 and len(broker.submitted) == 2
+    assert runtime.book.positions.filled_quantity(first.contract) == 2
 
 
 async def test_pending_order_registered_before_acknowledgement(contract_execution):

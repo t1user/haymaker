@@ -260,7 +260,7 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
     fresh = atom_runtime_factory(ib=replacement, book_=recovered)
     controller = Controller(trader=fresh.trader)
     fresh.bind_controller(controller)
-    for trade in replacement.submitted:
+    for trade in replacement.trades():
         recovered.rebind_trade(trade)
     resumed = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
     assert recovered.targets.for_signal("alpha") == decision

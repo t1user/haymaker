@@ -862,12 +862,19 @@ def test_target_state_rejects_stale_target(book):
 
 def test_trade_rebinding_matches_perm_id(book):
     original = trade(order_id=7, perm_id=900)
-    book.save_order(order_info(original))
+    owner = book.save_order(order_info(original))
     rebound = trade(order_id=0, perm_id=900)
+    item = fill(rebound, exec_id="rebound")
 
     assert book.rebind_trade(rebound) is None
-    assert rebound.order.orderId == 7
-    assert book.orders.by_id(7).trade is rebound
+    assert book.orders.by_id(7) is book.orders.by_perm_id(900) is owner
+    assert owner.trade is rebound
+    assert book.apply_fill(rebound, item)
+    assert not book.apply_fill(rebound, item)
+    assert book.positions.filled_quantity(original.contract) == 1
+    assert [(f.execution.orderId, f.execution.execId) for f in owner.fills] == [
+        (0, "rebound")
+    ]
 
 
 def test_portfolio_state_is_copied_and_read_only(book):
@@ -1558,8 +1565,9 @@ def test_partial_entry_checkpoint_survives_restore(
 def test_restore_status_permanent_id():
     current = trade(perm_id=0)
     current.orderStatus.permId = 101
-    restored = OrderInfo.decode(order_info(current).encode())
-    assert restored.permId == 101
+    encoded = order_info(current).encode()
+    restored = OrderInfo.decode(encoded)
+    assert restored.permId == restored.encode()["permId"] == 101
     assert restored.trade.order.permId == 101
     current.order.permId = 202
     with pytest.raises(ValueError, match="permId"):

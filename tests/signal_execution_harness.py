@@ -7,7 +7,6 @@ projection methods, and use the real Trader and Controller.
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
@@ -39,11 +38,14 @@ class _Order:
     movements: tuple[tuple[int, int], ...]
     quantity: float
     perm_id: int
-    group: str
-    oca_type: int
-    original: float
-    cancelled: bool = False
+    contract: ibi.Contract
+    terms: dict[str, str | int | float]
+    status: str
     executions: dict[str, _Execution] = field(default_factory=dict)
+
+    @property
+    def cancelled(self) -> bool:
+        return self.status in (ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled)
 
     @property
     def filled(self) -> float:
@@ -76,6 +78,9 @@ class PositionBroker(ibi.IB):
         self.references: list[str] = []
         self.quantities: dict[ibi.Contract, float] = {}
         self._orders: dict[int, _Order] = {}
+        self._paid: set[str] = set()
+        self.completed_orders: list[ibi.Trade] | None = None
+        self.execution_history: list[ibi.Fill] | None = None
         self._order_number = 0
         self._execution_number = 0
         self.position_requests = 0
@@ -108,15 +113,20 @@ class PositionBroker(ibi.IB):
             movements=movements,
             quantity=order.totalQuantity,
             perm_id=order.permId or 1000 + order.orderId,
-            group=order.ocaGroup,
-            oca_type=order.ocaType,
-            original=order.totalQuantity,
+            contract=contract,
+            terms={
+                key: value
+                for key, value in ibi.util.dataclassNonDefaults(order).items()
+                if isinstance(value, (str, int, float))
+            },
+            status=trade.orderStatus.status,
         )
         self._order_number = max(self._order_number, order.orderId)
         self.submitted.append(trade)
-        self._cache_trade(trade)
+        self.cache_trade(trade)
 
-    def _cache_trade(self, trade: ibi.Trade) -> None:
+    def cache_trade(self, trade: ibi.Trade) -> None:
+        """Expose a Trade to session queries without replaying callbacks."""
         order = trade.order
         key = self.wrapper.orderKey(order.clientId, order.orderId, order.permId)
         self.wrapper.trades[key] = trade
@@ -152,8 +162,9 @@ class PositionBroker(ibi.IB):
 
     def _acknowledge_pending(self, trade: ibi.Trade) -> None:
         if (
-            trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
-            and not self._orders[trade.order.orderId].executions
+            trade in self.wrapper.trades.values()
+            and self._orders[trade.order.orderId].status
+            == ibi.OrderStatus.PendingSubmit
         ):
             self.acknowledge(trade)
 
@@ -164,7 +175,8 @@ class PositionBroker(ibi.IB):
             return
         if not status_only:
             trade.order.permId = self._orders[trade.order.orderId].perm_id
-            self._cache_trade(trade)
+            self.cache_trade(trade)
+        self._orders[trade.order.orderId].status = status
         self.acknowledgements.append(trade)
         self._status(trade, status)
 
@@ -187,7 +199,7 @@ class PositionBroker(ibi.IB):
 
     def reject(self, trade: ibi.Trade) -> None:
         """Let the installed wrapper deliver cancellation before the 201 message."""
-        self._orders[trade.order.orderId].cancelled = True
+        self._orders[trade.order.orderId].status = ibi.OrderStatus.Cancelled
         self.wrapper.lastTime = datetime.now(timezone.utc)
         self.wrapper.error(trade.order.orderId, 201, "rejected", "")
 
@@ -201,9 +213,10 @@ class PositionBroker(ibi.IB):
             return trade
         self.cancellations.append(trade)
         super().cancelOrder(order, manualCancelOrderTime)
-        if trade.isDone():
-            self._orders[order.orderId].cancelled = True
-        elif not self.delay_cancellations:
+        facts = self._orders[order.orderId]
+        if facts.remaining and not facts.cancelled:
+            facts.status = trade.orderStatus.status
+        if not trade.isDone() and not self.delay_cancellations:
             asyncio.get_running_loop().call_soon(self.confirm_cancel, trade)
         return trade
 
@@ -211,29 +224,57 @@ class PositionBroker(ibi.IB):
         """Publish a cancellation, including an unsolicited broker outcome."""
         order = self._orders[trade.order.orderId]
         if order.remaining and not trade.isDone():
-            order.cancelled = True
+            order.status = ibi.OrderStatus.Cancelled
             self._status(trade, ibi.OrderStatus.Cancelled)
 
-    def openTrades(self) -> list[ibi.Trade]:
-        """Return only currently working broker trades."""
-        return [trade for trade in self.submitted if not trade.isDone()]
+    def record_trade(self, order_id: int) -> ibi.Trade:
+        """Build detached evidence using the submitted terms and broker outcome."""
+        order = self._orders[order_id]
+        pending = order.status == ibi.OrderStatus.PendingSubmit
+        terms = ibi.Order(**order.terms)
+        terms.totalQuantity = order.quantity
+        terms.permId = 0 if pending else order.perm_id
+        status = ibi.OrderStatus(
+            orderId=order_id,
+            status=order.status,
+            permId=terms.permId,
+            filled=order.filled,
+            remaining=0 if pending else order.remaining,
+            avgFillPrice=order.average,
+        )
+        return ibi.Trade(order.contract, terms, status)
 
-    def trades(self) -> list[ibi.Trade]:
-        """Return broker session history independently of the local Book."""
-        return list(self.submitted)
-
-    def fills(self) -> list[ibi.Fill]:
-        """Return execution history available to offline-fill reconciliation."""
-        return [fill for trade in self.submitted for fill in trade.fills]
+    def execution_records(self) -> list[ibi.Fill]:
+        """Build fresh economic records independently of the wrapper cache."""
+        return [
+            self._fill_record(key, exec_id, item)
+            for key, order in self._orders.items()
+            for exec_id, item in order.executions.items()
+        ]
 
     async def reqCompletedOrdersAsync(self, apiOnly: bool) -> list[ibi.Trade]:
-        """Expose terminal evidence separately from session Trades."""
-        return [trade for trade in self.submitted if trade.isDone()]
+        if self.completed_orders is not None:
+            return self.completed_orders
+        return [
+            self.record_trade(key)
+            for key, order in self._orders.items()
+            if order.status in ibi.OrderStatus.DoneStates
+        ]
 
     async def reqExecutionsAsync(self, execFilter=None) -> list[ibi.Fill]:
-        """Default to the executions already cached by the fake broker."""
+        """Use the disconnected wrapper to cache history without live callbacks."""
         self.history_requests += 1
-        return self.fills()
+        rows = self.execution_history
+        if rows is None:
+            rows = self.execution_records()
+        request = self.history_requests
+        result = self.wrapper.startReq(request)
+        for row in rows:
+            self.wrapper.execDetails(request, row.contract, replace(row.execution))
+            if row.commissionReport.execId:
+                self.wrapper.commissionReport(replace(row.commissionReport))
+        self.wrapper.execDetailsEnd(request)
+        return await result
 
     async def reqPositionsAsync(self) -> list[ibi.Position]:
         """Provide the authoritative broker snapshot without a network request."""
@@ -248,27 +289,57 @@ class PositionBroker(ibi.IB):
             if quantity
         ]
 
-    def restarted(self) -> PositionBroker:
-        """Rebuild broker data without retaining any old Trade event callbacks."""
+    def set_cached_trades(self, trades: list[ibi.Trade]) -> None:
+        """Choose the visible working and terminal Trades independently of sends."""
+        self.wrapper.trades.clear()
+        self.wrapper.permId2Trade.clear()
+        for trade in trades:
+            self.cache_trade(trade)
+
+    def reconnect(self, *, cached_fills: list[ibi.Fill] | None = None) -> None:
+        """Rebuild the client cache over the running broker without event replay."""
+        self.wrapper.fills.clear()
+        # Submission history counts sends even when the new client sees no Trade.
+        self.submitted = [self.record_trade(key) for key in self._orders]
+        self.set_cached_trades([t for t in self.submitted if not t.isDone()])
+        for fill in self.execution_records() if cached_fills is None else cached_fills:
+            if fill.execution.execId in self.wrapper.fills:
+                continue
+            self.wrapper.fills[fill.execution.execId] = fill
+            owner = self.wrapper.permId2Trade.get(fill.execution.permId)
+            if owner:
+                owner.fills.append(fill)
+
+    def restarted(
+        self, *, cached_fills: list[ibi.Fill] | None = None
+    ) -> PositionBroker:
+        """Create a fresh IB client over retained order and position facts."""
         broker = PositionBroker()
-        broker.quantities = deepcopy(self.quantities)
-        broker._orders = deepcopy(self._orders)
+        broker._orders = {
+            key: replace(order, executions=order.executions.copy())
+            for key, order in self._orders.items()
+        }
+        broker._paid = self._paid.copy()
         broker._order_number = self._order_number
         broker._execution_number = self._execution_number
-        broker.contracts = deepcopy(self.contracts)
-        broker.submitted = [
-            ibi.Trade(
-                contract=deepcopy(trade.contract),
-                order=deepcopy(trade.order),
-                orderStatus=deepcopy(trade.orderStatus),
-                fills=deepcopy(trade.fills),
-                log=deepcopy(trade.log),
-            )
-            for trade in self.submitted
-        ]
-        for trade in broker.submitted:
-            broker._cache_trade(trade)
+        broker.contracts = self.contracts.copy()
+        broker.quantities = self.quantities.copy()
+        broker.reconnect(cached_fills=cached_fills)
         return broker
+
+    def offline_fill(
+        self, trade: ibi.Trade, quantity: float | None = None, *, price: float = 100
+    ) -> ibi.Fill:
+        """Execute while disconnected. Neither the old Trade nor its cache changes."""
+        item = self._book_fill(trade, quantity, price=price)
+        if not self._orders[trade.order.orderId].remaining and not self.hold_oca:
+            self.apply_oca(trade)
+        return item
+
+    def offline_cancel(self, trade: ibi.Trade, status: str = "Cancelled") -> None:
+        order = self._orders[trade.order.orderId]
+        if order.remaining:
+            order.status = status
 
     def _book_fill(
         self,
@@ -287,7 +358,7 @@ class PositionBroker(ibi.IB):
                 previous.price,
             ):
                 raise ValueError("Conflicting execution")
-            return self._fill_record(trade, exec_id, previous)
+            return self._fill_record(trade.order.orderId, exec_id, previous)
         quantity = order.remaining if quantity is None else quantity
         if order.cancelled or not 0 < quantity <= order.remaining:
             raise ValueError("Fill must belong to an active order's remainder")
@@ -304,9 +375,13 @@ class PositionBroker(ibi.IB):
             quantity, price, datetime.now(timezone.utc), cumulative, average
         )
         order.executions[exec_id] = item
+        if not order.remaining:
+            order.status = ibi.OrderStatus.Filled
+        elif order.status == ibi.OrderStatus.PendingSubmit:
+            order.status = ibi.OrderStatus.Submitted
         for contract, delta in changes:
             self.quantities[contract] = self.quantities.get(contract, 0) + delta
-        return self._fill_record(trade, exec_id, item)
+        return self._fill_record(trade.order.orderId, exec_id, item)
 
     def execute(
         self,
@@ -327,12 +402,7 @@ class PositionBroker(ibi.IB):
         order = self._orders[trade.order.orderId]
         if order.cancelled:
             return
-        status = ibi.OrderStatus.Submitted
-        if not order.remaining:
-            status = ibi.OrderStatus.Filled
-        elif trade.orderStatus.status == ibi.OrderStatus.PendingCancel:
-            status = ibi.OrderStatus.PendingCancel
-        self._status(trade, status)
+        self._status(trade, order.status)
         if not order.remaining and not self.hold_oca:
             for sibling in self.apply_oca(trade):
                 self.deliver_oca(sibling)
@@ -340,23 +410,25 @@ class PositionBroker(ibi.IB):
     def apply_oca(self, winner: ibi.Trade) -> list[ibi.Trade]:
         """Apply an explicit sibling outcome without any client notifications."""
         source = self._orders[winner.order.orderId]
-        if not source.group or not source.filled:
+        group = source.terms.get("ocaGroup")
+        kind = source.terms.get("ocaType")
+        if not group or not source.filled:
             return []
         changed = []
         for sibling in self.submitted:
             order = self._orders[sibling.order.orderId]
             if (
                 order is source
-                or order.group != source.group
+                or order.terms.get("ocaGroup") != group
                 or order.cancelled
                 or not order.remaining
             ):
                 continue
-            if source.oca_type == 1 or not source.remaining:
-                order.cancelled = True
-            elif source.oca_type in (2, 3):
+            if kind == 1 or not source.remaining:
+                order.status = ibi.OrderStatus.Cancelled
+            elif kind in (2, 3):
                 remaining, fraction = divmod(
-                    order.original * source.remaining, source.quantity
+                    order.terms["totalQuantity"] * source.remaining, source.quantity
                 )
                 if fraction:
                     raise ValueError("OCA reduction requires exact division")
@@ -390,37 +462,21 @@ class PositionBroker(ibi.IB):
         quantity: float | None = None,
         *,
         settle: bool = True,
-        notify_events: bool = True,
         price: float = 100,
     ) -> ibi.Fill:
         """Deliver execution then status. Use settle=False before deferred work."""
-        if notify_events:
-            fill = self.execute(trade, quantity, price=price)
-            self.report_status(trade)
-        else:
-            fill = self._book_fill(trade, quantity, price=price)
-            trade.fills.append(fill)
-            order = self._orders[trade.order.orderId]
-            trade.order.permId = trade.orderStatus.permId = order.perm_id
-            trade.orderStatus.filled = order.filled
-            trade.orderStatus.remaining = order.remaining
-            trade.orderStatus.avgFillPrice = order.average
-            if not order.remaining:
-                trade.orderStatus.status = ibi.OrderStatus.Filled
-                for sibling in self.apply_oca(trade):
-                    sibling.orderStatus.status = ibi.OrderStatus.Cancelled
+        fill = self.execute(trade, quantity, price=price)
+        self.report_status(trade)
         if settle:
             await settle_events()
         return fill
 
-    def _fill_record(
-        self, trade: ibi.Trade, exec_id: str, item: _Execution
-    ) -> ibi.Fill:
-        order = self._orders[trade.order.orderId]
+    def _fill_record(self, order_id: int, exec_id: str, item: _Execution) -> ibi.Fill:
+        order = self._orders[order_id]
         execution = ibi.Execution(
             acctNumber="test",
             execId=exec_id,
-            orderId=trade.order.orderId,
+            orderId=order_id,
             permId=order.perm_id,
             time=item.time,
             side="BOT" if order.side > 0 else "SLD",
@@ -429,7 +485,8 @@ class PositionBroker(ibi.IB):
             cumQty=item.cumulative,
             avgPrice=item.average,
         )
-        return ibi.Fill(trade.contract, execution, ibi.CommissionReport(), item.time)
+        report = self._fee(exec_id) if exec_id in self._paid else ibi.CommissionReport()
+        return ibi.Fill(order.contract, execution, report, item.time)
 
     def leg_evidence(
         self, spread: ibi.Fill, old_price: float
@@ -467,14 +524,20 @@ class PositionBroker(ibi.IB):
         self.wrapper.execDetails(-1, fill.contract, fill.execution)
         await settle_events()
 
+    @staticmethod
+    def _fee(exec_id: str) -> ibi.CommissionReport:
+        return ibi.CommissionReport(
+            execId=exec_id, commission=1.25, currency="USD", realizedPNL=0
+        )
+
+    def offline_commission(self, fill: ibi.Fill) -> None:
+        """Include a fee in later history without notifying the old client."""
+        self._paid.add(fill.execution.execId)
+
     async def commission(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Deliver a delayed commission without changing broker quantity."""
-        report = ibi.CommissionReport(
-            execId=fill.execution.execId,
-            commission=1.25,
-            currency="USD",
-            realizedPNL=0,
-        )
+        self.offline_commission(fill)
+        report = self._fee(fill.execution.execId)
         fill.commissionReport.execId = report.execId
         fill.commissionReport.commission = report.commission
         fill.commissionReport.currency = report.currency

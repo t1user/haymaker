@@ -134,7 +134,8 @@ async def test_signal_roll_refreshes_after_pending_entry_or_close(
     )
     if delivery == "history":
         controller._broker_ready = False
-        await broker.fill(pending, notify_events=False)
+        broker.offline_fill(pending)
+        broker.reconnect()
         assert await controller.sync() is SyncOutcome.OK
     else:
         if delivery == "pending_cancel":
@@ -457,7 +458,8 @@ async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
         broker.cancelOrder(pending.order)
     elif delivery == "history":
         controller._broker_ready = False
-        await broker.fill(pending, notify_events=False)
+        broker.offline_fill(pending)
+        broker.reconnect()
         assert await controller.sync() is SyncOutcome.OK
     else:
         await broker.fill_with_delayed_status(pending, 1)
@@ -491,11 +493,12 @@ async def test_waiting_roll_cannot_move_entry_without_initial_stop(
     await broker.fill(entry, 1)
     controller.future_roller.roll()
     await settle_events()
-    await broker.fill(entry, 1, notify_events=False)
+    broker.offline_fill(entry, 1)
+    broker.reconnect()
     monkeypatch.setattr(controller, "trade", lambda *args, **kwargs: None)
     controller.sync_resync_delay = 0
     assert await controller.sync() is SyncOutcome.FAILED
-    assert broker.submitted == [entry]
+    assert [t.order.orderId for t in broker.submitted] == [entry.order.orderId]
     assert runtime.book.positions.filled_quantity(old) == 2
 
 
@@ -1024,9 +1027,9 @@ async def test_roll_freeze_waits_for_durable_terms(
 
 @pytest.fixture
 def restart_group(atom_runtime_factory, order_saver, state_saver, monkeypatch):
-    def restart(rolling):
+    def restart(rolling, *, cached_fills=None):
         runtime, broker, _, chain = rolling
-        session = broker.restarted()
+        session = broker.restarted(cached_fills=cached_fills)
         monkeypatch.setattr(session, "isConnected", lambda: True)
         book = Book(
             order_saver=order_saver,
@@ -1217,7 +1220,7 @@ async def test_group_transfer_restarts_at_saved_cursor(
 @pytest.mark.parametrize("aggregate", [True, False])
 @pytest.mark.parametrize("direction", [1, -1])
 async def test_group_recover_missing_leg(
-    rolling, aggregate, direction, monkeypatch, restart_group, state_saver
+    rolling, aggregate, direction, restart_group, state_saver
 ):
     from unittest.mock import Mock
     from haymaker.blotter import Blotter
@@ -1232,13 +1235,12 @@ async def test_group_recover_missing_leg(
     controller.future_roller.roll()
     await settle_events()
     (combo,) = _spreads(broker)
-    spread = await broker.fill(
-        combo, price=1.5 * direction, settle=False, notify_events=aggregate
-    )
+    if aggregate:
+        spread = await broker.fill(combo, price=1.5 * direction, settle=False)
+    else:
+        spread = broker.offline_fill(combo, price=1.5 * direction)
     controller.suspend_broker_work()
     first, second = broker.leg_evidence(spread, 100)
-    if not aggregate:
-        combo.fills.clear()
     await broker.deliver_leg(combo, first)
     broker.execDetailsEvent.emit(combo, first)
     assert runtime.book.positions.by_contract() == {old: 4, active: -1}
@@ -1246,20 +1248,15 @@ async def test_group_recover_missing_leg(
     assert read_positions(state_saver) == {old.conId: 4, active.conId: -1}
     assert runtime.book.orders.by_id(combo.order.orderId).execution_gap()
     assert len(broker.submitted) == 13
-    rolling = restart_group(rolling)
+    history = [spread, first] if aggregate else [first]
+    rolling = restart_group(rolling, cached_fills=history)
     fresh, session, restarted, _ = rolling
     (combo,) = _spreads(session)
     restarted.position_mismatch_policy = "correct"
     fresh.book.blotter = Blotter(save_immediately=False, saver=Mock())
-
-    async def refresh():
-        assert fresh.book.positions.by_contract() == {old: 4, active: -1}
-        assert len(session.submitted) == 13
-        session.history_requests += 1
-        combo.fills.append(second)
-        return session.fills()
-
-    monkeypatch.setattr(session, "reqExecutionsAsync", refresh)
+    assert fresh.book.positions.by_contract() == {old: 4, active: -1}
+    assert len(session.submitted) == 13
+    session.execution_history = [*history, second]
     assert await restarted.sync() is SyncOutcome.OK
     assert session.history_requests == 1
     await settle_events()
@@ -1930,7 +1927,7 @@ async def test_restart_pending_cancel(rolling, restart_group, state_saver, missi
         t for t in session.openTrades() if t.orderStatus.status == "PendingCancel"
     ]
     if missing:
-        session.submitted.remove(pending)
+        session.set_cached_trades([t for t in session.trades() if t is not pending])
     result = await restarted.sync()
     await settle_events()
     assert not _spreads(session) and not session.cancellations
@@ -1974,6 +1971,9 @@ async def test_recover_batch(
     controller.suspend_broker_work()
     batch = [t for t in broker.openTrades() if t.orderStatus.status == "PendingSubmit"]
     assert len(batch) == (1 if interrupt == "uncertain" else 4)
+    rolling = restart_group(rolling)
+    fresh, session, restarted, _ = rolling
+    batch = [t for t in session.openTrades() if t.orderStatus.status == "PendingSubmit"]
     if interrupt == "bad_oca":
         batch[-1].order.ocaGroup = "unrelated"
     if interrupt == "oversized":
@@ -1985,8 +1985,6 @@ async def test_recover_batch(
         setattr(stop, interrupt, "DAY" if interrupt == "tif" else False)
         for trade in batch:
             trade.orderStatus.status = "Submitted"
-    rolling = restart_group(rolling)
-    fresh, session, restarted, _ = rolling
     result = await restarted.sync()
     if interrupt == "waiting":
         assert result is SyncOutcome.OK
@@ -2020,7 +2018,10 @@ async def test_old_expiry_recovery_after_disconnect(
     await settle_events()
     controller.suspend_broker_work()
     (combo,) = _spreads(broker)
-    combo.orderStatus.status = "Cancelled"
+    broker.offline_cancel(combo)
+    rolling = restart_group(rolling)
+    fresh, session, restarted, (old, active, _) = rolling
+    (combo,) = _spreads(session)
     if outcome != "cancel":
         combo.log.append(
             ibi.TradeLogEntry(
@@ -2030,8 +2031,7 @@ async def test_old_expiry_recovery_after_disconnect(
                 message="rejected",
             )
         )
-    rolling = restart_group(rolling)
-    fresh, session, restarted, (old, active, _) = rolling
+    session.cache_trade(combo)
     session.delay_submissions = outcome in {"timeout", "fill"}
     await restarted.sync()
     await settle_events()

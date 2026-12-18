@@ -80,7 +80,15 @@ async def account_before_suspension(runtime, broker):
 def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
     """Restore a fresh graph, using executions rather than completed Trade history."""
 
-    def restart(runtime, broker, *, save_async=False, stop=None, with_profit=True):
+    def restart(
+        runtime,
+        broker,
+        *,
+        save_async=False,
+        stop=None,
+        with_profit=True,
+        cached_fills=None,
+    ):
         """Detach all old model callbacks and restore the actual saved documents."""
         runtime.controller.suspend_broker_work()
         book = Book(
@@ -89,9 +97,8 @@ def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
             save_async=save_async,
             restore=True,
         )
-        replacement = broker.restarted()
+        replacement = broker.restarted(cached_fills=cached_fills)
         monkeypatch.setattr(replacement, "isConnected", lambda: True)
-        monkeypatch.setattr(replacement, "trades", lambda: [])
         fresh = atom_runtime_factory(
             ib=replacement, book_=book, contract_registry=runtime.contract_registry
         )
@@ -112,18 +119,25 @@ def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
 
 @pytest.mark.parametrize("live_first_fill", [False, True])
 async def test_offline_entry_recovers_weighted_price_before_remediation(
-    entry_path, restart_entry, monkeypatch, live_first_fill
+    entry_path, restart_entry, order_saver, state_saver, live_first_fill
 ):
     """Offline executions, persisted partial fills and repeated recovery share one path."""
     runtime, broker, _, _ = entry_path
     entry = broker.submitted[0]
-    await broker.fill(entry, 2, price=100, notify_events=live_first_fill)
-    last = await broker.fill(entry, 1, price=103, notify_events=False)
-    assert len(broker.submitted) == 1
-    fresh, replacement, controller, model = restart_entry(runtime, broker)
     if live_first_fill:
-        # Earlier fills can have aged out of broker history but remain in Book.
-        monkeypatch.setattr(replacement, "fills", lambda: [last, last])
+        await broker.fill(entry, 2, price=100)
+    else:
+        broker.offline_fill(entry, 2, price=100)
+    last = broker.offline_fill(entry, 1, price=103)
+    assert len(broker.submitted) == 1
+    assert len(entry.fills) == int(live_first_fill)
+    assert broker.quantities[entry.contract] == 3
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
+    # Earlier fills may have aged out of history but remain in Book.
+    fresh, replacement, controller, model = restart_entry(
+        runtime, broker, cached_fills=[last, last] if live_first_fill else None
+    )
     assert await controller.run() is SyncOutcome.OK
     assert fresh.book.positions._for_signal("alpha").filled_quantity == 3
     assert len(replacement.submitted) == 3
@@ -193,8 +207,7 @@ async def test_manual_close_stays_flat_until_new_target_after_restart(
     if cancel_before_restart:
         await broker.fill(manual)
     else:
-        execution = await broker.fill(manual, notify_events=False)
-        runtime.controller.onExecDetailsEvent(manual, execution)
+        broker.execute(manual)
     fresh, replacement, controller, recovered_model = restart_entry(runtime, broker)
     if not confirm_cancellation and not cancel_before_restart:
         monkeypatch.setattr(replacement, "cancelOrder", Mock(return_value=None))
@@ -251,9 +264,7 @@ async def test_terminal_commissions_recovered_from_history_without_callbacks(
     await broker.fill(trade, 1)
     await broker.fill(trade, 2)
     for fill in trade.fills:
-        fill.commissionReport.execId = fill.execution.execId
-        fill.commissionReport.commission = 1.25
-        fill.commissionReport.currency = "USD"
+        broker.offline_commission(fill)
     fresh, _, controller, _ = restart_entry(runtime, broker)
     blotter = Blotter(save_immediately=False, saver=Mock())
     fresh.book.blotter = blotter
@@ -269,24 +280,29 @@ async def test_terminal_commissions_recovered_from_history_without_callbacks(
 
 @pytest.mark.parametrize("source", ["saved", "cache", "session", "both", "neither"])
 async def test_terminal_fill_recovery_uses_available_evidence(
-    entry_path, restart_entry, order_saver, monkeypatch, source
+    entry_path, restart_entry, order_saver, source
 ):
     runtime, broker, _, _ = entry_path
     opening = broker.submitted[0]
-    execution = await broker.fill(opening, 3, notify_events=False)
-    execution.commissionReport.execId = execution.execution.execId
-    execution.commissionReport.commission = 1.25
-    runtime.controller.onOrderStatusEvent(opening)
+    execution = broker.offline_fill(opening, 3)
+    broker.offline_commission(execution)
+    # Seed detached diagnostics from a previous session with no normalized fill.
+    terminal = broker.record_trade(opening.order.orderId)
+    (paid,) = broker.execution_records()
+    if source in {"saved", "both"}:
+        terminal.fills.append(paid)
+    runtime.controller.onOrderStatusEvent(terminal)
     document = order_saver.read({"orderId": opening.order.orderId})[0]
     assert not document["fills"]
-    if source in {"cache", "session", "neither"}:
-        document["trade"]["Trade"].pop("fills")
-
-    fresh, replacement, controller, _ = restart_entry(runtime, broker)
-    if source in {"saved", "session", "neither"}:
-        monkeypatch.setattr(replacement, "fills", lambda: [])
+    cache = [paid] if source in {"cache", "both"} else []
+    fresh, replacement, controller, _ = restart_entry(
+        runtime, broker, cached_fills=cache
+    )
+    replacement.execution_history = []
     if source == "session":
-        monkeypatch.setattr(replacement, "trades", lambda: replacement.submitted)
+        cached = replacement.submitted[0]
+        cached.fills.append(paid)
+        replacement.cache_trade(cached)
     if source == "neither":
         assert await controller.run() is SyncOutcome.FAILED
         assert not fresh.book.orders.by_id(opening.order.orderId).fills
@@ -379,11 +395,12 @@ async def test_inadequate_stop_is_removed_and_position_closed(
     stop = broker.submitted[1]
     if defect == "quantity":
         broker.resize(stop, 1)
-    elif defect == "side":
-        stop.order.action = "BUY"
-    else:
-        stop.contract = ibi.Future("NQ", conId=102, exchange="CME")
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
+    stop = replacement.submitted[1]
+    if defect == "side":
+        stop.order.action = "BUY"
+    elif defect == "contract":
+        stop.contract = ibi.Future("NQ", conId=102, exchange="CME")
     assert await controller.run() is SyncOutcome.FAILED
     assert replacement.submitted[1].isDone()
     close = replacement.submitted[-1]
@@ -480,7 +497,7 @@ async def test_partial_entry_recovers_binding_but_not_brackets(
 ):
     """A still-working entry gets protection only when its final fill arrives."""
     runtime, broker, _, _ = entry_path
-    await broker.fill(broker.submitted[0], 1, notify_events=False)
+    broker.offline_fill(broker.submitted[0], 1)
     # Its live open Trade carries the offline partial execution on reconnect.
     fresh, replacement, controller, model = restart_entry(runtime, broker)
     trade = replacement.submitted[0]
@@ -510,7 +527,7 @@ async def test_closed_position_is_not_protected_again(entry_path, restart_entry)
         signal_key="alpha",
         position_id=state.position_id,
     )
-    await broker.fill(close, notify_events=False)
+    broker.offline_fill(close)
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     assert fresh.book.positions._for_signal("alpha").filled_quantity == 0
@@ -656,7 +673,7 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
     assert runtime.book.targets.for_signal("alpha").target_quantity == 3
     assert runtime.book.orders.by_id(-1).params["original_quantity"] == 3
     if outcome == "offline":
-        await broker.fill(manual, notify_events=False)
+        broker.offline_fill(manual)
     fresh, replacement, controller, recovered = restart_entry(runtime, broker)
     controller.position_mismatch_policy = "correct"
     assert await controller.run() is SyncOutcome.OK
@@ -1129,7 +1146,7 @@ async def test_partial_cancellation_restart_and_late_fee(
     if paid:
         await broker.commission(entry, item)
     # Cancellation occurs while disconnected. Only completed history knows.
-    entry.orderStatus.status = "ApiCancelled"
+    broker.offline_cancel(entry, "ApiCancelled")
     order_saver.round_trip_bson()
     state_saver.round_trip_bson()
     fresh, session, controller, model = restart_entry(runtime, broker)
@@ -1145,7 +1162,7 @@ async def test_partial_cancellation_restart_and_late_fee(
     assert await again.run() is SyncOutcome.OK
     if not paid:
         assert restored.book.orders.by_id(1).partial_entry_finalized
-        await final.commission(final.submitted[0], final.submitted[0].fills[0])
+        await final.commission(final.submitted[0], item)
     assert not restored.book.positions.by_contract()
     assert not restored.book.orders.outstanding_adjustments()
     assert len(final.submitted) == 3
@@ -1176,15 +1193,21 @@ async def test_partial_exit_restart(
     winner = broker.submitted[index]
     assert winner.order.ocaGroup == sibling.order.ocaGroup != ""
     assert winner.order.ocaType == sibling.order.ocaType == 2
-    await broker.fill(winner, 1, notify_events=history != "offline")
+    if history == "offline":
+        broker.offline_fill(winner, 1)
+    else:
+        await broker.fill(winner, 1)
     assert broker.apply_oca(winner) == [sibling]
-    broker.deliver_oca(sibling)
-    assert sibling.order.totalQuantity == sibling.orderStatus.remaining == 2
+    if history != "offline":
+        broker.deliver_oca(sibling)
+        assert sibling.order.totalQuantity == sibling.orderStatus.remaining == 2
     order_saver.round_trip_bson()
     state_saver.round_trip_bson()
-    fresh, session, controller, model = restart_entry(runtime, broker)
+    fresh, session, controller, model = restart_entry(
+        runtime, broker, cached_fills=[] if history == "previous_session" else None
+    )
     if history == "previous_session":
-        session.submitted[index].fills.clear()
+        assert not session.submitted[index].fills
         controller.missing_brackets = "restore"
     assert await controller.run() is SyncOutcome.OK
     model.recover()
@@ -1215,10 +1238,10 @@ async def test_partial_stop_after_sibling_cancel(
     assert broker.apply_oca(stop) == [profit]
     broker.deliver_oca(profit)
     assert not broker.cancellations
-    fresh, session, controller, model = restart_entry(runtime, broker)
+    fresh, session, controller, model = restart_entry(runtime, broker, cached_fills=[])
     controller.missing_brackets = policy
     (stop,) = session.openTrades()
-    stop.fills.clear()
+    assert not stop.fills
     assert stop.orderStatus.remaining == 2
     if sparse:
         # openOrder creates a Trade before orderStatus supplies the quantities.
@@ -1242,6 +1265,11 @@ async def test_partial_stop_after_sibling_cancel(
     close = session.submitted[-1].order
     assert close.action == "SELL" and close.totalQuantity == 2
     assert close.ocaGroup == stop.order.ocaGroup and close.ocaType == 1
+    last = await session.fill(stop)
+    assert (last.execution.shares, last.execution.cumQty) == (2, 3)
+    assert not session.openTrades() and not session.positions()
+    assert not session.cancellations and len(session.submitted) == 4
+    assert fresh.book.positions.filled_quantity(stop.contract) == 0
 
 
 async def test_partial_stop_before_status(entry_path):
@@ -1268,12 +1296,14 @@ async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defe
         assert broker.apply_oca(stop) == [profit]
         broker.deliver_oca(profit)
         assert profit.order.totalQuantity == 2
-        # Inject stale client evidence after a genuine reduction.
-        profit.orderStatus.remaining = 3
     else:
         assert profit.order.totalQuantity == 3
-    assert profit.orderStatus.remaining == 3
     fresh, session, controller, _ = restart_entry(runtime, broker)
+    profit = session.submitted[2]
+    if defect == "conflicting_status":
+        # Inject stale client evidence after a genuine reduction.
+        profit.orderStatus.remaining = 3
+    assert profit.orderStatus.remaining == 3
     controller.missing_brackets = "restore"
     assert await controller.run() is SyncOutcome.FAILED
     assert controller._trading_disabled

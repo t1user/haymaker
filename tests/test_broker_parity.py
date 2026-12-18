@@ -638,8 +638,6 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     if completed:
         sync.resolve_completed_trades([terminal])
     assert sync.done == [terminal]
-    assert terminal.order.orderId == 81586
-    assert terminal.order.orderRef == "saved"
     assert sync.recovered_fills
     assert book.orders.by_id(81586) is None
     restored = Book(
@@ -649,6 +647,7 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     assert restored.orders.by_id(81586) is None
     info = OrderInfo.decode(order_saver.read({"orderId": 81586})[0])
     assert info.terminated
+    assert info.orderId == 81586 and info.permId == original.order.permId
     assert info.orderRef == "saved"
     assert [record.execution for record in info.fills] == [expected]
     assert restored.positions.filled_quantity(original.contract) == 1
@@ -706,11 +705,13 @@ async def test_fee_first_survives_restart_without_implying_quantity(
     assert not info.fills and not runtime.book.positions.by_contract()
     assert info.pending_commissions["exec-1"].commission_report.commission == 0
     current = info.trade
-    current.orderStatus.status = ibi.OrderStatus.Filled
     if recover:
+        current.orderStatus.status = ibi.OrderStatus.Filled
         runtime.book.recover_terminal_executions(info, [item])
     else:
         runtime.ib.execDetailsEvent.emit(current, item)
+        current.orderStatus.status = ibi.OrderStatus.Filled
+        runtime.ib.orderStatusEvent.emit(current)
     assert not info.pending_commissions
     assert runtime.book.positions.filled_quantity(current.contract) == 1
     saved = OrderInfo.decode(order_saver.read({})[0])
@@ -1307,6 +1308,9 @@ async def test_sparse_completed_client(controller_runtime, monkeypatch, cached, 
     assert await controller.sync() is SyncOutcome.OK
     assert runtime.ib.reqCompletedOrdersAsync.await_count == int(not cached)
     assert info.clientId == 7 and info.trade.order.clientId == 0
+    assert runtime.book.orders.by_id(saved.order.orderId) is info
+    assert runtime.book.orders.by_perm_id(saved.order.permId) is info
+    assert [f.execution for f in info.fills] == [item.execution]
     assert info.required_quantity == 1
     assert runtime.book.positions.filled_quantity(saved.contract) == 1
     assert len(info.fills) == 1
@@ -1595,3 +1599,24 @@ async def test_local_cancellation_matches_ib(monkeypatch, transmit, inactive):
         assert current.orderStatus.status == "Cancelled"
         assert events == [*expected, "cancelled"]
         assert not broker.openTrades()
+
+
+async def test_wrapper_execution_request_updates_cache_without_live_events(monkeypatch):
+    ib = ibi.IB()
+    ib.wrapper.clientId = 0
+    monkeypatch.setattr(ib.client, "getReqId", lambda: 1)
+    monkeypatch.setattr(ib.client, "placeOrder", Mock())
+    current = ib.placeOrder(trade().contract, ibi.MarketOrder("BUY", 2))
+    item = fill(current)
+    events = []
+    ib.execDetailsEvent += lambda t, f: events.append(f)
+    current.fillEvent += lambda t, f: events.append(f)
+    for request in (2, 3):
+        result = ib.wrapper.startReq(request)
+        ib.wrapper.execDetails(request, item.contract, item.execution)
+        ib.wrapper.execDetailsEnd(request)
+        (received,) = await result
+        assert received.execution == item.execution
+        assert received.time == item.execution.time
+        assert current.fills == ib.fills() == [received]
+        assert not events

@@ -57,3 +57,29 @@ and migration tests. Demonstrate the following outcomes.
   each owner once, share one execution refresh for known gaps and preserve
   unresolved evidence if history falls short. Keep the early fee during
   history recovery distinct from normal live delivery.
+
+## Implementation notes
+
+The disconnected `test_wrapper_execution_request_updates_cache_without_live_events`
+checks that historical executions update the Trade and execution cache once
+without emitting live fills. The broker uses these wrapper calls for history.
+It keeps scalar order terms, signed movements, original executions and fee
+availability across sessions. A fresh client initially sees working Trades
+and the selected execution cache. Completed orders and execution responses
+are independent. No caller uses `notify_events` or patches history to copy
+offline activity into a live Trade.
+
+The original available and unavailable cases in `test_offline_adjustment_history`
+still run. The added suspended case resumes the model after reconciliation.
+All variants of `test_partial_stop_after_sibling_cancel` now execute the
+remaining two contracts after restart. The stop wins against the closing
+order and leaves both Book and broker flat. The reversal restart rebinds
+only visible Trades.
+
+`test_trade_rebinding_matches_perm_id`,
+`test_offline_zero_order_id_fill_rebinds_by_perm_id` and both cases of
+`test_nq_zero_id_recovery_keeps_execution_ids` now verify ownership by
+resident or saved identifiers and original execution evidence. This replaces
+checks for mutation of an incoming Order. `test_restore_status_permanent_id`
+still checks the codec field. Both early fee paths remain. The live path
+delivers execution before status and the historical path uses saved evidence.
