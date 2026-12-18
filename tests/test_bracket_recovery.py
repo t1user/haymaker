@@ -189,7 +189,7 @@ async def test_manual_close_stays_flat_until_new_target_after_restart(
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=3),
     )
     runtime.controller.verify_broker_account(tuple(broker.positions()))
-    broker.submitted.append(manual)
+    broker.register_order(manual)
     if cancel_before_restart:
         await broker.fill(manual)
     else:
@@ -378,7 +378,7 @@ async def test_inadequate_stop_is_removed_and_position_closed(
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
     if defect == "quantity":
-        stop.order.totalQuantity = stop.orderStatus.remaining = 1
+        broker.resize(stop, 1)
     elif defect == "side":
         stop.order.action = "BUY"
     else:
@@ -401,8 +401,7 @@ async def test_incompatible_exit_cancellation_boundary(
     """Wait for broker cancellation, re-read fills, and never close on timeout."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
-    broker.submitted[1].order.totalQuantity = 1
-    broker.submitted[1].orderStatus.remaining = 1
+    broker.resize(broker.submitted[1], 1)
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     controller.broker_request_timeout = 0.05
     cancel = replacement.cancelOrder
@@ -650,7 +649,7 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
         order=ibi.MarketOrder("SELL", 3, orderId=-1, permId=9999),
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=3),
     )
-    broker.submitted.append(manual)
+    broker.register_order(manual)
     first = await broker.fill(manual, 2)
     broker.execDetailsEvent.emit(manual, first)
     assert runtime.book.positions.filled_quantity(entry.contract) == 1

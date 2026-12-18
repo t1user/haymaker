@@ -187,7 +187,7 @@ async def test_manual_close_reserves_only_one_expiry(contract_execution, monkeyp
         order=ibi.MarketOrder("SELL", 5, orderId=-1, permId=9999),
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=5),
     )
-    broker.submitted.append(manual)
+    broker.register_order(manual)
     await broker.fill(manual, 3)
     assert runtime.book.positions.filled_quantity(first.contract) == 2
     assert runtime.book.targets.for_contract(first.contract).target_quantity == 5

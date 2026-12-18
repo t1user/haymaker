@@ -63,3 +63,12 @@ the following checks with no Controller where possible.
 4. Deliver both legs of a completed spread in either order. The independent
    positions stay constant after the aggregate movement. Preserve unrelated
    quantities on both expiries.
+
+## Implementation notes
+
+The ledger uses signed endpoint ratios, effective size and original execution
+facts keyed by ID. The manual closes and the seeded stops in bounded recovery
+now use `register_order`. The two inadequate stop setups use `resize`.
+The incompatible regular close deliberately corrupts client terms. Stage 04
+handles the partial exit's OCA change and stage 07 distinguishes conflicting
+status from an oversized roll exit. No existing scenario was dropped.

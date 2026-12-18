@@ -81,7 +81,7 @@ async def test_fixed_restore_and_clean_sync(
         book.save_order(
             order_info(stop, role="STOP_LOSS", signal_key=signal, position_id=signal)
         )
-        broker.submitted.append(stop)
+        broker.register_order(stop)
         broker.quantities[stop.contract] = 1
     indexed = IndexedOrders(order_saver.read({"terminated": False}))
     decode = Mock(wraps=OrderInfo.decode)
@@ -335,7 +335,7 @@ async def test_flex_restart_before_final_ack(
         await book.close()
     assert info.terminated
     broker = PositionBroker()
-    broker.submitted = [before.orders.by_id(81114).trade]
+    broker.register_order(before.orders.by_id(81114).trade)
     broker.quantities = {info.trade.contract: -5}
     monkeypatch.setattr(broker, "isConnected", lambda: True)
     fresh = atom_runtime_factory(ib=broker, book_=before)
