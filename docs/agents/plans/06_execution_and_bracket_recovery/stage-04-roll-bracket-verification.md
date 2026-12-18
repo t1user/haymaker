@@ -2,12 +2,12 @@
 
 ## Scope and dependencies
 
-This proposed refactor builds on stage 3 and uses stage 1's partial exit
+This refactor builds on stage 3 and uses stage 1's partial exit
 tests. It can ship separately. Keep one `SignalFutureRollExecutor` in
 charge of checkpoints, listeners and reconnects. Extract only calculations
 that can run on supplied evidence.
 
-## Proposed change
+## Implementation
 
 1. In `haymaker/components/execution/`, add a private `_roll_brackets.py`.
    Move order construction from `_expected_order` and `_replacement_order`

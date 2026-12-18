@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, ClassVar
 import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
-from ... import misc
 from ...book.orders import OrderIdentityError
 from ...book.positions import STOP_TYPES, compatible_exits
 from ...book.rolls import ProtectionTerms, RollBrackets
@@ -31,7 +30,13 @@ from ...book import (
 )
 from ...validators import finite_number, non_empty_string
 from ..messages import StandardOrderRole
-from ._exit_prices import _exit_fields, _filter_exit_prices, _translate_exit_prices
+from ._roll_brackets import (
+    _check_group,
+    _expected_order,
+    _holding_matches,
+    _same_terms,
+    _zero_rejection,
+)
 
 if TYPE_CHECKING:
     from ...book import Book
@@ -953,18 +958,20 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
     def _held(self, member: RollParticipant, contract: ibi.Contract) -> bool:
         key = member.signal_key or ""
-        position = self.book.positions.for_signal(key)
-        if (
-            not position
-            or position.filled_quantity != member.filled_quantity
-            or self.book.orders.outstanding_adjustments(signal_key=key)
-        ):
-            return False
-        return not member.filled_quantity or (
-            position.contract == contract
-            and position.position_id == member.position_id
-            and position.execution_model_name == member.execution_model_name
+        return _holding_matches(
+            member,
+            contract,
+            self.book.positions.for_signal(key),
+            bool(self.book.orders.outstanding_adjustments(signal_key=key)),
         )
+
+    def _destination_tick(self, state: RollState, group: RollBrackets) -> float | None:
+        if group.restoring or not group.terms:
+            return None
+        details = self.controller.contract_registry.get_details(state.new_contract)
+        if not details or finite_number(details.minTick, "tick") <= 0:
+            raise ValueError("Missing destination tick or spread")
+        return details.minTick
 
     def _broker_orders_known(self, state: RollState) -> bool:
         """A position comparison cannot detect an extra working exit."""
@@ -1092,23 +1099,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._saving.pop(state.generation, None)
             raise
 
-    @staticmethod
-    def _same_terms(order: ibi.Order, expected: ibi.Order) -> bool:
-        return all(
-            getattr(order, name) == getattr(expected, name)
-            for name in (
-                "action",
-                "orderType",
-                "totalQuantity",
-                "tif",
-                "outsideRth",
-                "ocaGroup",
-                "ocaType",
-                "adjustedOrderType",
-                *_exit_fields(expected.orderType, expected.adjustedOrderType),
-            )
-        )
-
     def _unchanged(self, state: RollState) -> bool:
         if not self._safe(state) or not self._broker_orders_known(state):
             return False
@@ -1132,7 +1122,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 if (
                     not info
                     or not state._matches_old_exit(info)
-                    or not self._same_terms(info.trade.order, term.order)
+                    or not _same_terms(info.trade.order, term.order)
                     or info.trade.orderStatus.status
                     not in (
                         {"Submitted", "PreSubmitted", "PendingCancel"}
@@ -1224,9 +1214,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _observe_bag(self, state: RollState) -> None:
         info = self._roll_info(state)
         if info and info.terminal and info.rejected:
-            if self._zero_rejection(info) and not (
-                state.old_movement or state.new_movement
-            ):
+            if _zero_rejection(info) and not (state.old_movement or state.new_movement):
                 self.controller.verify_roll_positions(state, self._restore)
             else:
                 self._block(state, "Rejected BAG has conflicting execution evidence")
@@ -1237,27 +1225,11 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         else:
             self._recover_roll_order(state)
 
-    @staticmethod
-    def _zero_rejection(info: OrderInfo) -> bool:
-        return (
-            info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
-            and info.rejected
-            and not (
-                info.fills
-                or info.trade.fills
-                or info.required_quantity
-                or info.trade.orderStatus.filled
-                or info.execution_gap()
-                or info.review_reason
-                or info.discrepancy
-            )
-        )
-
     def _zero_rejection_for(self, state: RollState) -> bool:
         info = self._roll_info(state)
         return bool(
             info
-            and self._zero_rejection(info)
+            and _zero_rejection(info)
             and not state.old_movement
             and not state.new_movement
         )
@@ -1307,36 +1279,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
         )
 
-    def _expected_order(
-        self, state: RollState, group: RollBrackets, term: ProtectionTerms
-    ) -> ibi.Order:
-        if group.restoring:
-            options = ibi.util.dataclassNonDefaults(term.order)
-            _filter_exit_prices(options)
-            return ibi.Order(
-                **{
-                    **options,
-                    "orderId": 0,
-                    "permId": 0,
-                    "clientId": 0,
-                    "orderRef": "",
-                    "parentId": 0,
-                    "parentPermId": 0,
-                    "ocaGroup": group.oca_group,
-                    "transmit": True,
-                }
-            )
-        details = self.controller.contract_registry.get_details(state.new_contract)
-        if (
-            not details
-            or finite_number(details.minTick, "tick") <= 0
-            or state.reference_price is None
-        ):
-            raise ValueError("Missing destination tick or spread")
-        return self._replacement_order(
-            term, state.reference_price, group.oca_group, details.minTick
-        )
-
     def _send_brackets(self, state: RollState) -> None:
         """Only the live checkpoint continuation may submit this batch."""
         restoring = state.stage is FutureRollStage.RESTORING
@@ -1365,7 +1307,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         state, "Holding or order changed during roll bracket submission"
                     )
                     return
-                order = self._expected_order(state, group, term)
+                order = _expected_order(
+                    group,
+                    term,
+                    state.reference_price,
+                    self._destination_tick(state, group),
+                )
                 trade = self.controller.trade(
                     contract,
                     order,
@@ -1441,10 +1388,27 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             ):
                 self._block(state, f"Competing roll exits for {key}")
                 return
-            outcome = self._check_group(state, key, group)
-            if outcome is None:
+            evidence = {
+                order_id: info
+                for order_id in group.replacements.values()
+                if (info := self.book.orders.by_id(order_id)) is not None
+            }
+            outcome = _check_group(
+                state,
+                group,
+                self.book.positions.for_signal(key),
+                bool(self.book.orders.outstanding_adjustments(signal_key=key)),
+                evidence,
+                self._destination_tick(state, group),
+            )
+            if outcome.reason:
+                self._block(state, outcome.reason)
                 return
-            waiting |= not outcome
+            for info in evidence.values():
+                self._listen(info, state)
+            if outcome.cancel_id is not None:
+                self.controller.cancel(evidence[outcome.cancel_id].trade)
+            waiting |= not outcome.ready
         if waiting:
             self._wait(state)
         elif not verified:
@@ -1460,113 +1424,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._block(state, reason)
         else:
             self._complete(state)
-
-    def _check_group(
-        self, state: RollState, key: str, group: RollBrackets
-    ) -> bool | None:
-        """Return readiness, or None after blocking for review."""
-        contract = state.old_contract if group.restoring else state.new_contract
-        position = self.book.positions.for_signal(key)
-        size = abs(group.participant.filled_quantity)
-        orders = []
-        for role, term in group.terms.items():
-            info = self.book.orders.by_id(group.replacements.get(role, 0))
-            if (
-                not info
-                or not state._matches(info, role)
-                or info.execution_gap()
-                or info.review_reason
-                or info.discrepancy
-                or not self._same_terms(
-                    info.trade.order, self._expected_order(state, group, term)
-                )
-            ):
-                self._block(state, f"Unverified {role} for {key}")
-                return None
-            self._listen(info, state)
-            orders.append(info)
-        filled = [info for info in orders if info.fills]
-        if filled:
-            if (
-                len(filled) != 1
-                or (filled[0].terminal and not group.filled)
-                or not position
-                or position.filled_quantity
-                or position.contract != contract
-                or sum(f.execution.shares for f in filled[0].fills) != size
-            ):
-                remaining = {i.orderId: i.trade.remaining() for i in orders}
-                self._block(
-                    state,
-                    f"Partial or conflicting exit for {key}, check excess working quantities {remaining}",
-                )
-                return None
-        elif not self._held(group.participant, contract):
-            self._block(state, f"Holding changed for {key}")
-            return None
-        # Execution accounting precedes Filled. Cancel the sibling now, but
-        # keep the roll until the winner's status also confirms completion.
-        ready = not filled or group.filled
-        for info in orders:
-            if info.fills:
-                continue
-            status = info.trade.orderStatus.status
-            if self._zero_rejection(info) and not group.restoring:
-                continue
-            if (
-                filled
-                and status in {"Cancelled", "ApiCancelled"}
-                and not info.required_quantity
-            ):
-                continue
-            if status in {"PendingCancel", "PendingSubmit"}:
-                ready = False
-            elif (
-                status not in {"Submitted", "PreSubmitted"}
-                or info.trade.orderStatus.remaining != size
-                or info.trade.remaining() != size
-            ):
-                self._block(state, f"Unconfirmed {info.role} for {key}")
-                return None
-            if filled and status != "PendingCancel":
-                self.controller.cancel(info.trade)
-                ready = False
-        return ready
-
-    @staticmethod
-    def _replacement_order(
-        info: ProtectionTerms,
-        roll_price: float,
-        oca_group: str,
-        tick: float,
-    ) -> ibi.Order:
-        options = ibi.util.dataclassNonDefaults(info.order)
-        for key in (
-            "orderId",
-            "permId",
-            "softDollarTier",
-            "clientId",
-            "orderRef",
-            "transmit",
-            "parentId",
-            "parentPermId",
-        ):
-            options.pop(key, None)
-        options["ocaGroup"] = oca_group
-        if info.order.ocaType:
-            options["ocaType"] = info.order.ocaType
-        if options.get("orderType") == "FIX PEGGED":
-            options["orderType"] = "TRAIL"
-            options["auxPrice"] = misc.round_tick(
-                (
-                    info.params.get("trail_multiple")
-                    or info.params.get("adjusted_multiple")
-                )
-                * info.params["sl_points"],
-                info.params["min_tick"],
-            )
-        _translate_exit_prices(options, roll_price, tick)
-        return ibi.Order(**options)
 
 
 __all__ = [

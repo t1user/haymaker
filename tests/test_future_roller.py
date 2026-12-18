@@ -3,7 +3,7 @@
 from __future__ import annotations
 from runtime_helpers import replace_signal_state
 from runtime_helpers import signal_execution_state
-from test_book import shared_bag
+from test_book import order_info, shared_bag
 
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
@@ -13,6 +13,12 @@ from typing import Any
 import ib_insync as ibi
 import pytest
 
+from haymaker.components.execution._roll_brackets import (
+    _replacement_order,
+    _same_terms,
+    _check_group,
+    _expected_order,
+)
 from haymaker.enums import ExecutionMode
 from haymaker.book.rolls import ProtectionTerms, RollBrackets
 from haymaker.book import (
@@ -21,6 +27,7 @@ from haymaker.book import (
     OrderInfo,
     RollParticipant,
     RollState,
+    SignalPosition,
     ContractTarget,
 )
 from haymaker.components import (
@@ -1364,7 +1371,7 @@ def test_roll_translates_only_absolute_exit_prices(
     terms = ProtectionTerms(
         original, {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25}
     )
-    new = SignalFutureRollExecutor._replacement_order(terms, spread, "new", 0.25)
+    new = _replacement_order(terms, spread, "new", 0.25)
     assert new.action == side and new.totalQuantity == 2
     assert new.orderId == new.permId == new.parentId == new.parentPermId == 0
     assert new.transmit and not new.orderRef
@@ -1381,10 +1388,7 @@ def test_unused_limit_normalized_on_acknowledgement(kind):
     source = ibi.Order(orderType=kind, lmtPrice=0, auxPrice=10)
     if kind == "TRAIL":
         source.trailStopPrice = 97.5
-    executor = SignalFutureRollExecutor
-    expected = executor._replacement_order(
-        ProtectionTerms(source, {}), 2, "group", 0.25
-    )
+    expected = _replacement_order(ProtectionTerms(source, {}), 2, "group", 0.25)
     assert expected.lmtPrice == ibi.util.UNSET_DOUBLE
     if kind == "TRAIL":
         assert expected.trailStopPrice == 99.5 and expected.auxPrice == 10
@@ -1399,10 +1403,10 @@ def test_unused_limit_normalized_on_acknowledgement(kind):
         ibi.OrderState(status="Submitted"),
     )
     assert actual.lmtPrice == 0
-    assert executor._same_terms(actual, expected)
-    assert not executor._same_terms(replace(actual, auxPrice=11), expected)
+    assert _same_terms(actual, expected)
+    assert not _same_terms(replace(actual, auxPrice=11), expected)
     if kind == "TRAIL":
-        assert not executor._same_terms(replace(actual, trailStopPrice=100), expected)
+        assert not _same_terms(replace(actual, trailStopPrice=100), expected)
 
 
 def test_restart_registered_profit_without_stop(
@@ -1550,3 +1554,68 @@ def test_destination_cache_mismatch_defers_roll(book):
     assert controller.sync_requested and controller.broker_ready
     assert controller.broker_generation == 0
     assert not book.rolls.all() and not controller.trades
+
+
+@pytest.mark.parametrize("restoring", [False, True])
+def test_detached_bracket_decision(restoring):
+    member = RollParticipant(
+        signal_key="alpha",
+        execution_model_name="brackets",
+        position_id="position-1",
+        filled_quantity=2,
+    )
+    term = ProtectionTerms(ibi.StopOrder("SELL", 2, 95, orderId=1, ocaType=2), {})
+    group = RollBrackets(
+        member,
+        "generation",
+        {"STOP_LOSS": term},
+        (),
+        replacements={"STOP_LOSS": 2},
+        restoring=restoring,
+        transferred=not restoring,
+    )
+    state = RollState(
+        series_key="NG",
+        mode=ExecutionMode.SIGNAL,
+        executor_name="roller",
+        old_contract=future(1, "NG1"),
+        new_contract=future(2, "NG2"),
+        participants=(member,),
+        generation=group.generation,
+        brackets={"alpha": group},
+        reference_price=1,
+    )
+    contract = state.old_contract if restoring else state.new_contract
+    position = SignalPosition(
+        signal_key="alpha",
+        execution_model_name="brackets",
+        contract=contract,
+        filled_quantity=2,
+        position_id="position-1",
+    )
+    order = _expected_order(group, term, 1, 0.25)
+    assert order.auxPrice == (95 if restoring else 96)
+    assert order.orderId == 0 and order.ocaType == 2 and term.order.orderId == 1
+    order.orderId = 2
+    status = ibi.OrderStatus(orderId=2, status="PendingSubmit", remaining=2)
+    trade = ibi.Trade(contract, order, status)
+    info = order_info(trade, role="STOP_LOSS", params=state._order_params())
+    evidence = {2: info}
+
+    def check():
+        return _check_group(state, group, position, False, evidence, 0.25)
+
+    pending = check()
+    assert not pending.ready and not pending.reason and pending.cancel_id is None
+    status.status = "Submitted"
+    assert check().ready
+    status.status = "Cancelled"
+    trade.log.append(
+        ibi.TradeLogEntry(datetime.now(timezone.utc), "Cancelled", "Rejected", 201)
+    )
+    if restoring:
+        assert check().reason == "Unconfirmed STOP_LOSS for alpha"
+    else:
+        assert check().ready
+    evidence.clear()
+    assert check().reason == "Unverified STOP_LOSS for alpha"

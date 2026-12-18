@@ -205,6 +205,8 @@ Router forwards it without taking ownership of Portfolio allocation policy.
     OCA group, keeping stop protection active until an exit fills.
   - `_exit_prices.py` selects applicable exit fields and translates absolute
     prices for bracket recovery and futures rolls.
+  - `_roll_brackets.py` builds expected orders and checks supplied holding and
+    order evidence. The executor owns subscriptions and broker actions.
   - `future_roll.py`: public contract and signal roll executors plus their
     typed customization boundary; Controller retains discovery and scheduling.
 - `haymaker/components/__init__.py`: registers public component modules and
