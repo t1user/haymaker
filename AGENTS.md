@@ -289,10 +289,13 @@ and distinguish pre-existing failures from regressions.
   placeholders; never discard a real fill just because its commission is pending.
   Unknown zero-ID Trades are errors and must not be persisted under synthetic IDs.
   Match orders by the first nonzero orderId and accept the first nonzero
-  permId reported on the Order or OrderStatus. Check incoming fills and fees
+  permId reported on the Order or OrderStatus. Keep both accepted IDs and the
+  submitted instruction on OrderInfo. Leave incoming broker fields unchanged.
+  Check incoming fills and fees
   against the accepted permId even when a replacement Trade omits it.
   A unique resident permId can restore an omitted orderId, including
-  in cached history. Never renumber an order. Keep clientId as evidence only,
+  in cached history. This identifies the Book record. Broker operations require
+  the order ID on the actual Order. Keep clientId as evidence only,
   preserving each source value. The configured API client ID selects the
   connection. Without both permanent IDs, fill matching uses equal nonzero
   order IDs and cannot distinguish collisions across clients. Check accounts

@@ -650,6 +650,15 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     assert info.terminated
     assert info.orderId == 81586 and info.permId == original.order.permId
     assert info.orderRef == "saved"
+    assert (
+        (terminal.order.orderId, terminal.order.totalQuantity, terminal.order.orderRef)
+        == (
+            info.trade.order.orderId,
+            info.trade.order.totalQuantity,
+            info.trade.order.orderRef,
+        )
+        == (0, 0, "")
+    )
     assert [record.execution for record in info.fills] == [expected]
     assert restored.positions.filled_quantity(original.contract) == 1
 

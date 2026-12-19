@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar
 import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
-from ...book.orders import OrderIdentityError
+from ...book.orders import OrderIdentityError, _trade_order_id
 from ...book.positions import STOP_TYPES, compatible_exits
 from ...book.rolls import ProtectionTerms, RollBrackets
 from ...async_wrappers import create_background_task
@@ -248,11 +248,15 @@ class FutureRollExecutor(ABC):
         info = self.book.orders.by_id(state.roll_order_id)
         return info if info and state._matches(info, StandardOrderRole.ROLL) else None
 
+    def _roll_event_order_id(self, trade: ibi.Trade) -> int:
+        info = self.book.orders.match_trade(trade)
+        return info.orderId if info else _trade_order_id(trade)
+
     @staticmethod
     def _fully_filled(trade: ibi.Trade) -> bool:
-        return (
-            trade.orderStatus.status == ibi.OrderStatus.Filled
-            or trade.filled() >= trade.order.totalQuantity
+        return trade.orderStatus.status == ibi.OrderStatus.Filled or (
+            trade.order.totalQuantity > 0
+            and trade.filled() >= trade.order.totalQuantity
         )
 
     def _recover_roll_order(self, state: RollState) -> bool:
@@ -271,7 +275,9 @@ class FutureRollExecutor(ABC):
     def onRollFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         """Advance after IB reports a complete roll Fill."""
 
-        self._defer(self._finish_roll_fill, trade.order.orderId, series_key)
+        self._defer(
+            self._finish_roll_fill, self._roll_event_order_id(trade), series_key
+        )
 
     def _finish_roll_fill(self, order_id: int, series_key: str) -> None:
         state = self.book.rolls.for_series(series_key)
@@ -307,7 +313,7 @@ class FutureRollExecutor(ABC):
         state = self.book.rolls.for_series(series_key)
         if state is None or state.stage is not FutureRollStage.ROLL_ORDER_ACTIVE:
             return
-        if state.roll_order_id != trade.order.orderId:
+        if state.roll_order_id != self._roll_event_order_id(trade):
             return
         if self._fully_filled(trade):
             self.onRollFilledEvent(trade, series_key)
@@ -1150,7 +1156,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         def resume(trade: ibi.Trade, *args: object) -> None:
             if (
                 generation == self.controller.broker_generation
-                and trade.order.orderId == info.orderId
+                and self.book.orders.by_id(info.orderId) is info
+                and trade is info.trade
             ):
                 self._defer(self._resume, state)
 
@@ -1218,7 +1225,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
 
     def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         state = self.book.rolls.for_series(series_key)
-        if state and state.roll_order_id == trade.order.orderId:
+        if state and state.roll_order_id == self._roll_event_order_id(trade):
             self._defer(self._resume, state)
 
     def _observe_bag(self, state: RollState) -> None:

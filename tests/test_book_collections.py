@@ -388,6 +388,9 @@ def test_sparse_cancellation_preserves_observed_execution(book, order_saver):
     sparse.orderStatus.status = "Cancelled"
     book.rebind_trade(sparse)
     info = book.orders.by_id(1)
+    assert info.execution_gap()
+    assert not book.positions.by_contract()
+    book.recover_terminal_executions(info)
     assert info.pending_partial_entry
     book.finalize_partial_entry(info, Mock())
     assert book.positions.filled_quantity(original.contract) == 1

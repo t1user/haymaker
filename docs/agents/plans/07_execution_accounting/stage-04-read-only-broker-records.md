@@ -40,6 +40,10 @@ Keep genuinely missed fills available to explicit reconciliation. Collect
 the outgoing Trade's candidate fills before replacement during recovery.
 If a live rebind would discard an unseen fill, retain that source for
 reconciliation before replacing it. Never retire through a known gap.
+Keep references to those outgoing fills until explicit reconciliation imports
+them. Keep the outgoing Trade in the existing diagnostic field until the
+normalized write can replace it. The resident key identifies fallback
+executions across permanent ID assignment and rebinding.
 Replace `_captured_status` copies and full object comparisons used for
 accounting with explicit changes to Book facts and existing writer revisions.
 Preserve the latest required write check. Repeated unchanged syncs must not

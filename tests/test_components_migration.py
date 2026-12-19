@@ -694,8 +694,12 @@ def test_duplicate_identities_do_not_overwrite_evidence(collision):
     trade = decode_tree(duplicate["trade"])
     if collision != "orderId":
         trade.order.orderId = 90
+        trade.orderStatus.orderId = 90
+        trade.fills[0].execution.orderId = 90
     if collision != "permId":
         trade.order.permId = 900
+        trade.orderStatus.permId = 900
+        trade.fills[0].execution.permId = 900
     if collision != "fill":
         trade.fills[0].execution.execId = "another-fill"
     duplicate["trade"] = tree(trade)

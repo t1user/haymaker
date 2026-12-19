@@ -1574,27 +1574,35 @@ def test_partial_entry_checkpoint_survives_restore(
 
 
 def test_restore_status_permanent_id():
+    from bson import BSON
+    from bson.codec_options import CodecOptions
+
     current = trade(perm_id=0)
     current.orderStatus.permId = 101
     encoded = order_info(current).encode()
-    restored = OrderInfo.decode(encoded)
+    document = BSON.encode(encoded).decode(codec_options=CodecOptions(tz_aware=True))
+    restored = OrderInfo.decode(document)
     assert restored.permId == restored.encode()["permId"] == 101
-    assert restored.trade.order.permId == 101
+    assert current.order.permId == restored.trade.order.permId == 0
+    assert restored.trade.orderStatus.permId == 101
     current.order.permId = 202
     with pytest.raises(ValueError, match="permId"):
         OrderInfo.decode(order_info(current).encode())
 
 
-def test_mixed_clients_before_permanent_id(book):
+@pytest.mark.parametrize("exec_id", ["exec-1", ""])
+def test_mixed_clients_before_permanent_id(book, exec_id):
     opening = trade(perm_id=0)
     opening.order.clientId = 7
     info = book.save_order(order_info(opening))
-    item = fill(opening)
+    item = fill(opening, exec_id=exec_id)
     item.execution.clientId = 3
     assert book.apply_fill(opening, item)
     rebound = trade(perm_id=101)
     book.rebind_trade(rebound)
     assert (info.orderId, info.clientId, info.permId) == (1, 7, 101)
+    assert not book.apply_fill(rebound, item)
+    assert len(info.fills) == 1
     before = book.mutation_number
     rebound.order.clientId = 9
     book.rebind_trade(rebound, during_sync=True)

@@ -24,6 +24,7 @@ from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import (
     OrderAttribution,
     OrderIdentityError,
+    _trade_order_id,
     submitted_quantity,
 )
 from haymaker.validators import finite_number, ib_contract, qualified_contract
@@ -930,9 +931,7 @@ class Controller(Atom):
         reference = uuid4().hex
         order.orderRef = reference
         trade = self.trader.trade(contract, order)
-        if not trade.order.orderRef:
-            trade.order.orderRef = reference
-        elif trade.order.orderRef != reference:
+        if trade.order.orderRef and trade.order.orderRef != reference:
             self.disable_trading("Broker returned a conflicting orderRef")
             raise OrderIdentityError("Broker returned a conflicting orderRef")
         self.register_order(
@@ -995,8 +994,8 @@ class Controller(Atom):
         log.debug(
             "%s orderId=%s permId=%s registered for %s",
             trade.order.orderType,
-            trade.order.orderId,
-            trade.order.permId,
+            info.orderId,
+            info.permId,
             trade.contract.localSymbol or trade.contract.symbol,
         )
         return info
@@ -1023,6 +1022,10 @@ class Controller(Atom):
     def cancel(self, trade: ibi.Trade) -> ibi.Trade | None:
         """Cancel one live Trade through the broker gateway."""
 
+        if not trade.order.orderId:
+            log.warning("Broker Trade has no order ID for cancellation")
+            return None
+        self.book.orders.match_trade(trade)
         return self.trader.cancel(trade)
 
     def modify(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
@@ -1065,32 +1068,37 @@ class Controller(Atom):
         """Report a broker order that lacks immediate Book registration."""
 
         await asyncio.sleep(0)
-        if not trade.order.orderId:
-            try:
+        try:
+            order_id = _trade_order_id(trade)
+            if not order_id:
                 self.onOrderStatusEvent(trade)
-            except Exception as exc:
-                # Eventkit only routes exceptions raised before a listener yields.
-                self._log_event_error(self.ib.newOrderEvent, exc)
-            return
-        if trade.order.orderId < 0:
-            return
-        if self.book.orders.by_id(trade.order.orderId) is None:
-            log.critical(
-                "Unknown broker trade: %s %s",
-                trade.order,
-                trade.contract.symbol,
-            )
+            elif order_id > 0 and self.book.orders.match_trade(trade) is None:
+                log.critical(
+                    "Unknown broker trade: %s %s", trade.order, trade.contract.symbol
+                )
+        except Exception as exc:
+            # Eventkit only routes exceptions raised before a listener yields.
+            self._log_event_error(self.ib.newOrderEvent, exc)
 
     def onOrderStatusEvent(self, trade: ibi.Trade) -> None:
         """Persist status changes and rebind current live Trade objects."""
         try:
-            unknown = self.book.rebind_trade(trade)
+            info = self.book.orders.match_trade(trade)
+            if info is not None:
+                if trade.order.account and self._broker_account not in (
+                    None,
+                    trade.order.account,
+                ):
+                    raise OrderIdentityError(
+                        f"Conflicting account for orderId={info.orderId}"
+                    )
+                self.book._rebind_known_trade(info, trade)
         except OrderIdentityError as exc:
             self.disable_trading(str(exc))
             self.book.require_execution_review(str(exc), trade)
             return
-        if unknown is not None:
-            if not trade.order.orderId:
+        if info is None:
+            if not _trade_order_id(trade):
                 log.error(
                     "Cannot persist unknown orderId=0 trade: clientId=%s permId=%s status=%s",
                     trade.order.clientId,
@@ -1100,14 +1108,14 @@ class Controller(Atom):
                 return
             log.debug(
                 "Unattributed order status awaits reconciliation: %s",
-                trade.order.orderId,
+                _trade_order_id(trade),
             )
             return
         self.execution_changed()
         # Book may already have evicted the order during synchronous accounting.
         if trade.orderStatus.status in {"Filled", "Cancelled", "ApiCancelled"}:
-            self._resume_adjustment(trade.order.orderId)
-        info = self.book.orders.by_id(trade.order.orderId)
+            self._resume_adjustment(info.orderId)
+        info = self.book.orders.by_id(info.orderId)
         if info is not None:
             self.check_commission_completion(info)
             if info.initial_stop and info.review_reason:
@@ -1129,7 +1137,7 @@ class Controller(Atom):
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
-        if self._amending_order_id != trade.order.orderId:
+        if self._amending_order_id != _trade_order_id(trade):
             self.onOrderStatusEvent(trade)
 
     def register_position(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
@@ -1174,9 +1182,12 @@ class Controller(Atom):
                 and (execution.execId or execution.shares)
             ):
                 raise ValueError("Unexplained live execution orderId=0")
-            if not misc.valid_trade_fill(
-                trade, fill, accepted_perm_id=info.permId if info else 0
-            ):
+            valid = (
+                info.valid_fill(trade, fill)
+                if info
+                else misc.valid_trade_fill(trade, fill)
+            )
+            if not valid:
                 return
             self._verify_execution_account(trade, fill)
             if info is None and trade.order.orderId < 0:
@@ -1223,7 +1234,10 @@ class Controller(Atom):
         binding after completion. Keep callbacks across rebind and eviction.
         Workload startup rebinds outstanding orders after a disconnect.
         """
-        order_id = trade.order.orderId
+        info = self.book.orders.match_trade(trade)
+        order_id = info.orderId if info else _trade_order_id(trade)
+        if not order_id:
+            raise OrderIdentityError("Cannot bind an adjustment without an order ID")
         self.book.defer_signal(order_id)
         self._adjustment_callbacks.setdefault(order_id, {})[owner] = callback
 
@@ -1315,9 +1329,7 @@ class Controller(Atom):
         """Persist final commission evidence and optionally write a blotter row."""
 
         info = self.book.orders.match_trade(trade)
-        if info is None or not misc.valid_trade_fill(
-            trade, fill, accepted_perm_id=info.permId
-        ):
+        if info is None or not info.valid_fill(trade, fill):
             return
         self._verify_execution_account(trade, fill)
         try:

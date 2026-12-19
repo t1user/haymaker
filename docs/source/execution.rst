@@ -1183,8 +1183,15 @@ Rebinding preserves old broker IDs and persistence priority; late commissions
 remain durable even without blotter output. Book performs no broker calls or
 Portfolio allocation.
 
-Each accepted order update saves the latest Trade snapshot alongside the
-authoritative execution and commission evidence in ``OrderInfo.fills``.
+Book saves a diagnostic Trade alongside the authoritative execution and
+commission evidence in ``OrderInfo.fills``. When rebinding would discard an
+unaccounted execution, Book keeps the outgoing diagnostics until
+reconciliation imports the execution.
+Book keeps the accepted order ID and permanent ID beside the Trade. A
+completed Trade can omit the order ID, size or reference. A unique accepted
+permanent ID can identify the resident order for recovery. Book preserves
+the broker fields it receives. Cancellation requires the ID on the broker
+Order.
 ``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
 ``execution_totals()`` gives the executed quantity and weighted price from
 accepted executions. The price is ``None`` without an execution basis.

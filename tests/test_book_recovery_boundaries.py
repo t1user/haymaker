@@ -163,12 +163,18 @@ def test_terminal_rebind_preserves_all_raw_fills_before_projection_failure(
     book.save_order(order_info(original))
 
     book = restore(order_saver, state_saver)
+    book.rebind_trade(trade())
+    assert not book.positions.filled_quantity(original.contract)
+    assert book.orders.by_id(original.order.orderId).execution_gap()
+
+    book = restore(order_saver, state_saver)
+    info = book.orders.by_id(original.order.orderId)
     with monkeypatch.context() as patch:
         patch.setattr(
             state_saver, "save", Mock(side_effect=RuntimeError("position write"))
         )
         with pytest.raises(RuntimeError, match="position write"):
-            book.rebind_trade(trade())
+            book.recover_terminal_executions(info)
 
     for _ in range(2):
         book = restore(order_saver, state_saver)

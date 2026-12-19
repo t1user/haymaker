@@ -31,7 +31,7 @@ class OrderSync:
         self._session: dict[int, ibi.Trade] = {}
         self._fills: dict[int, list[ibi.Fill]] = defaultdict(list)
         self._expected: dict[int, float] = defaultdict(float)
-        self._open: list[ibi.Trade] = []
+        self._open: list[tuple[OrderInfo, ibi.Trade]] = []
         for trade in ib.openTrades():
             info = self._observe(trade)
             if info is None or info.role == StandardOrderRole.UNKNOWN:
@@ -39,7 +39,7 @@ class OrderSync:
             else:
                 if info.execution_resolution:
                     raise ValueError("Previously resolved order is still working")
-                self._open.append(trade)
+                self._open.append((info, trade))
             if info is not None:
                 self.open_ids.add(info.orderId)
         for trade in ib.trades():
@@ -52,7 +52,10 @@ class OrderSync:
             if candidate is None:
                 candidate = book.orders.by_id(execution.orderId)
             if candidate is not None and fill_matches_trade(
-                candidate.trade, fill, accepted_perm_id=candidate.permId
+                candidate.trade,
+                fill,
+                accepted_perm_id=candidate.permId,
+                accepted_order_id=candidate.orderId,
             ):
                 self._check_account(execution.acctNumber)
                 self._fills[candidate.orderId].append(fill)
@@ -81,8 +84,8 @@ class OrderSync:
             self._observe(info.trade)
             if info.trade.isDone():
                 self.book.rebind_trade(info.trade, during_sync=True)
-        for trade in self._open:
-            self._rebind(trade)
+        for info, trade in self._open:
+            self._rebind(info, trade)
         self.handle_inactive_trades()
         self.recover_terminal_orders()
         self.book.session_compared()
@@ -99,18 +102,13 @@ class OrderSync:
             else:
                 self.unresolved.append(info.trade)
 
-    def _rebind(self, trade: ibi.Trade) -> None:
-        info = self.book.orders.match_trade(trade)
-        if info is None:
-            raise ValueError("Broker Trade lost its Book identity")
+    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         if trade is not info.trade:
             self._fills[info.orderId].extend(info.trade.fills)
-        self.book.rebind_trade(trade, during_sync=True)
+        self.book._rebind_known_trade(info, trade, during_sync=True)
 
     def _bind_terminal(self, info: OrderInfo, terminal: ibi.Trade) -> None:
-        if self.book.orders.match_trade(terminal) is not info:
-            raise ValueError("Terminal Trade lost its Book identity")
-        self._rebind(terminal)
+        self._rebind(info, terminal)
         self.done.append(terminal)
 
     def resolve_completed_trades(self, completed: list[ibi.Trade]) -> None:
@@ -137,10 +135,15 @@ class OrderSync:
         for info in self.book.orders.query():
             key = info.orderId
             fills = self._fills[key]
-            for fill in (*info.trade.fills, *fills):
-                if fill_matches_trade(info.trade, fill, accepted_perm_id=info.permId):
+            for fill in (*info._rebind_candidates, *info.trade.fills, *fills):
+                if fill_matches_trade(
+                    info.trade,
+                    fill,
+                    accepted_perm_id=info.permId,
+                    accepted_order_id=info.orderId,
+                ):
                     self._check_account(fill.execution.acctNumber)
-            expected = max(info.observed_quantity(info.trade), self._expected[key])
+            expected = max(info.observe_trade(info.trade), self._expected[key])
             if expected > info.required_quantity:
                 info.required_quantity = expected
                 self.book.save_order(info)

@@ -38,7 +38,6 @@ from .orders import (
     OrderInfo,
     FillRecord,
     OrderStore,
-    _execution_key,
     fill_direction,
 )
 from .positions import (
@@ -588,41 +587,27 @@ class Book:
 
         Return an unmatched Trade unchanged; return None after a known rebind.
         """
-        if during_sync:
-            current = self.orders.match_trade(trade)
-            if current is not None and current._unchanged_trade(current.trade):
-                previous = current.trade
-                if previous is trade:
-                    return None
-                if (
-                    vars(previous.order) == vars(trade.order)
-                    and previous.orderStatus == trade.orderStatus
-                    and previous.contract == trade.contract
-                    and previous.log == trade.log
-                    and previous.fills == trade.fills
-                ):
-                    self.orders._rebind(current, trade)
-                    return None
-        info = self._bind_trade(trade)
-        if info is None:
-            return trade
-        self.save_order(info)
-        return None
-
-    def _bind_trade(self, trade: ibi.Trade) -> OrderInfo | None:
-        """Validate the incoming Trade before recovering or replacing evidence."""
-        self.check_writable()
         info = self.orders.match_trade(trade)
         if info is None:
-            return None
-        if (
-            info.trade is not trade
-            and info.trade.fills
-            and (info.trade.isDone() or trade.isDone())
-        ):
-            self.recover_terminal_executions(info)
+            return trade
+        self._rebind_known_trade(info, trade, during_sync=during_sync)
+        return None
+
+    @_operation
+    def _rebind_known_trade(
+        self, info: OrderInfo, trade: ibi.Trade, *, during_sync: bool = False
+    ) -> None:
+        """Bind verified broker diagnostics independently of execution import."""
+        self.check_writable()
+        unchanged = (
+            during_sync
+            and info._unchanged_trade(info.trade)
+            and info._same_trade_facts(trade)
+        )
+        log_length = len(info.trade_log)
         self.orders._rebind(info, trade)
-        return info
+        if not unchanged or len(info.trade_log) != log_length:
+            self.save_order(info)
 
     def unbind_order_events(self, order_id: int, owner: object) -> None:
         """Release one listener's callbacks while keeping other owners bound."""
@@ -1208,9 +1193,8 @@ class Book:
         """
 
         info = self.orders.match_trade(trade)
-        if not valid_trade_fill(
-            trade, fill, accepted_perm_id=info.permId if info else 0
-        ):
+        valid = info.valid_fill(trade, fill) if info else valid_trade_fill(trade, fill)
+        if not valid:
             return False
         if info is None:
             raise KeyError(
@@ -1227,7 +1211,7 @@ class Book:
             else ()
         )
         records = info._merged_fills(outgoing)
-        key = _execution_key(trade, fill)
+        key = info._fill_key(fill)
         new = key not in records or (
             bool(outgoing) and all(item.deduplication_key != key for item in info.fills)
         )
@@ -1296,10 +1280,13 @@ class Book:
         if info.role == "UNKNOWN":
             # A later rebind must not turn review evidence into a position.
             return False
-        candidates = (*info.trade.fills, *broker_fills)
+        candidates = (*info._rebind_candidates, *info.trade.fills, *broker_fills)
         if not candidates:
             return False
-        return self._recover_records(info, info._merged_fills(candidates))
+        recovered = self._recover_records(info, info._merged_fills(candidates))
+        info._rebind_candidates = ()
+        info._rebind_source = None
+        return recovered
 
     @_operation
     def recover_flex_executions(
@@ -1390,6 +1377,14 @@ class Book:
         for record in additions:
             info.pending_commissions.pop(record.deduplication_key, None)
         info.fills = merged
+        info._rebind_candidates = tuple(
+            fill
+            for fill in info._rebind_candidates
+            if (saved := records.get(info._fill_key(fill))) is None
+            or not saved._same_execution(fill)
+        )
+        if not info._rebind_candidates:
+            info._rebind_source = None
         self.save_order(info)
         self._apply_executions(info, additions, before)
         return True
@@ -1468,9 +1463,7 @@ class Book:
             Whether the resident order gained new evidence.
         """
         info = self.orders.match_trade(trade)
-        if info is None or not valid_trade_fill(
-            trade, fill, accepted_perm_id=info.permId
-        ):
+        if info is None or not info.valid_fill(trade, fill):
             return False
         if not isinstance(report, ibi.CommissionReport):
             raise TypeError("report must be an ib_insync.CommissionReport")
@@ -1483,23 +1476,20 @@ class Book:
         previous = records.get(key)
         record = info._normalized_fill(trade, fill, previous)
         saved = previous or info.pending_commissions.get(key)
+        identity = info.permId, info.orderRef
+        info._accept_identity(trade)
         if (
             saved is not None
             and saved.commission_report == report
-            and info._unchanged_trade(trade)
+            and identity == (info.permId, info.orderRef)
         ):
             return False
-        # A fee callback alone must never recover quantity from Trade diagnostics.
-        self.orders._rebind(info, trade)
         updated = replace(record, commission_report=replace(report))
         if previous is None:
             info.pending_commissions[key] = updated
         else:
             records[key] = updated
             info.fills = tuple(records.values())
-        for item in trade.fills:
-            if item.execution.execId == key and valid_trade_fill(trade, item):
-                ibi.util.dataclassUpdate(item.commissionReport, report)
         self.save_order(info)
         return True
 

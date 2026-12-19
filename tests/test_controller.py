@@ -2897,6 +2897,7 @@ async def test_callbacks_rebind_accounting_before_recovery(
     execution = fill(opening)
     controller.onExecDetailsEvent(opening, execution)
     previous_id = opening.order.orderId
+    observed_fee = replace(execution.commissionReport)
     rebound = ibi.Trade(
         contract=opening.contract,
         order=deepcopy(opening.order),
@@ -2911,7 +2912,10 @@ async def test_callbacks_rebind_accounting_before_recovery(
         controller.onExecDetailsEvent(rebound, execution)
     else:
         controller.onCommissionReport(rebound, execution, report)
-    assert runtime.book.orders.by_id(previous_id).trade is rebound
+    handle = opening if event == "commission" else rebound
+    assert runtime.book.orders.by_id(previous_id).trade is handle
+    assert rebound.order.orderId == 0
+    assert execution.commissionReport == observed_fee
     for _ in range(2):
         recovered = Book(
             order_saver=order_saver,

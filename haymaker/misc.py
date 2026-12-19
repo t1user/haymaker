@@ -18,20 +18,34 @@ log = logging.getLogger(__name__)
 
 
 def fill_matches_trade(
-    trade: ibi.Trade, fill: ibi.Fill, *, accepted_perm_id: int = 0
+    trade: ibi.Trade,
+    fill: ibi.Fill,
+    *,
+    accepted_perm_id: int = 0,
+    accepted_order_id: int = 0,
 ) -> bool:
-    """Include Book's accepted permanent ID when the incoming Trade is sparse."""
+    """Include Book's accepted identity when the incoming Trade is sparse."""
     order, execution = trade.order, fill.execution
     perm_id = accepted_perm_id or order.permId or trade.orderStatus.permId
     if order.permId not in (0, perm_id) or trade.orderStatus.permId not in (0, perm_id):
         return False
     if perm_id and execution.permId:
         return perm_id == execution.permId
-    return bool(order.orderId) and order.orderId == execution.orderId
+    order_id = accepted_order_id or order.orderId or trade.orderStatus.orderId
+    if order.orderId not in (0, order_id) or trade.orderStatus.orderId not in (
+        0,
+        order_id,
+    ):
+        return False
+    return bool(order_id) and order_id == execution.orderId
 
 
 def valid_trade_fill(
-    trade: ibi.Trade, fill: ibi.Fill, *, accepted_perm_id: int = 0
+    trade: ibi.Trade,
+    fill: ibi.Fill,
+    *,
+    accepted_perm_id: int = 0,
+    accepted_order_id: int = 0,
 ) -> bool:
     """Exclude IB placeholders and foreign fills, retaining diagnostics in logs.
 
@@ -40,14 +54,19 @@ def valid_trade_fill(
     """
     if not fill.execution.execId and not fill.execution.shares:
         reason = "empty execution"
-    elif not fill_matches_trade(trade, fill, accepted_perm_id=accepted_perm_id):
+    elif not fill_matches_trade(
+        trade,
+        fill,
+        accepted_perm_id=accepted_perm_id,
+        accepted_order_id=accepted_order_id,
+    ):
         reason = "foreign execution"
     else:
         return True
     log.error(
         "Ignoring %s: orderId=%s clientId=%s permId=%s execution=%s",
         reason,
-        trade.order.orderId,
+        accepted_order_id or trade.order.orderId or trade.orderStatus.orderId,
         trade.order.clientId,
         accepted_perm_id or trade.order.permId or trade.orderStatus.permId,
         fill.execution,

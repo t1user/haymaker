@@ -894,9 +894,7 @@ class BracketExecutionModel(ExecutionModel):
         if pending is None:
             return
         state, orders = pending
-        info = self.book.orders.by_id(
-            entry_trade.order.orderId
-        ) or self.book.orders.by_perm_id(entry_trade.order.permId)
+        info = self.book.orders.match_trade(entry_trade)
         if info is None:
             raise RuntimeError("Entry order has no persisted evidence")
         if info.position_id != state.position_id:
