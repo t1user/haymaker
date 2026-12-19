@@ -553,8 +553,8 @@ async def test_contract_position_saves_follow_evidence_on_critical_queue(
     assert writes[-1][1]["positions"][0]["filled_quantity"] == 1
 
 
-def test_roll_leg_evidence_replaces_bag_contribution(book, order_saver, state_saver):
-    """Leg details replacing a BAG fallback must not double-count movement."""
+def test_roll_legs_preserve_bag_movements(book, order_saver, state_saver):
+    """Keep both movements through a restart between leg details."""
     opening = trade(quantity=2)
     book.save_order(order_info(opening, signal_key=None))
     book.apply_fill(opening, fill(opening, quantity=2))
@@ -576,15 +576,15 @@ def test_roll_leg_evidence_replaces_bag_contribution(book, order_saver, state_sa
     )
     new_leg = fill(roll, exec_id="new-leg")._replace(contract=contract(2))
     assert book.apply_fill(roll, old_leg)
-    assert book.positions.filled_quantity(contract(1)) == 1
-    assert not book.apply_fill(roll, old_leg)
-    assert book.apply_fill(roll, new_leg)
     assert book.positions.by_contract() == {contract(1): 1, contract(2): 1}
+    assert not book.apply_fill(roll, old_leg)
     recovered = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
     assert recovered.positions.by_contract() == book.positions.by_contract()
     assert not recovered.apply_fill(roll, old_leg)
+    assert recovered.apply_fill(roll, new_leg)
+    assert recovered.positions.by_contract() == book.positions.by_contract()
 
 
 def test_active_order_filters_all_attribution_fields(book):

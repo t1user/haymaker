@@ -794,6 +794,18 @@ without reevaluating the policy.
 Durable execution
 ~~~~~~~~~~~~~~~~~
 
+In both execution modes, each aggregate BAG execution moves the filled
+quantity out of the old expiry and into the destination. Book uses the
+weighted average of those executions for the spread price. Leg details
+can arrive in either order, even after ``Filled``. Book validates and
+saves them for commissions and audit. They leave both holdings and the
+spread price unchanged.
+
+If recovery finds only leg executions, Book accounts for each observed
+movement on its own expiry. The roll can advance only when both legs
+account for the full spread quantity. A complete aggregate lets the roll
+advance while leg details and fees are still outstanding.
+
 :class:`~haymaker.components.ContractFutureRollExecutor` waits for active
 TARGET_ADJUSTMENT work on both roll endpoints, reads the filled quantity,
 and submits a calendar-spread BAG. A durable target-transfer snapshot makes the
@@ -889,8 +901,7 @@ its own participant.
 
 For an unfinished signal roll, physical exposure includes
 the group's starting quantity, subsequent position fills and signed movement
-on each expiry. Explicit legs replace the aggregate BAG movement. A missing
-leg prevents completion. A blocked roll still counts toward exposure.
+on each expiry. A blocked roll still counts toward exposure.
 
 Finish any signal rolls before upgrading. An unfinished record without
 per-signal bracket evidence requires offline review. Completed schedule
@@ -1179,7 +1190,6 @@ One ordered critical ``DRAIN`` writer saves order evidence before dependent stat
 Its first failed write stops dependent work and prevents new broker submissions.
 Startup completes any prepared replacements in ``pending_write_targets`` before
 loading the owners. Neither startup nor ordinary position queries replay fills.
-Explicit roll legs replace the aggregate BAG movement as they arrive.
 
 Injected ``AbstractBaseSaver`` backends must raise on failure and return aware
 UTC datetimes. Startup repairs complete before the runtime loop starts.
@@ -1249,7 +1259,8 @@ a partial fill only in the latter field. IB's unset value supplies no
 evidence. A ``Filled`` status requires the entire submitted size, even if
 the response omits that size. A later cancellation or a
 lower reported quantity cannot erase that requirement. Only executions supply
-quantity and price. Explicit BAG legs must agree with the leg ratios.
+quantity and price. When recovering a BAG from legs alone, Book checks
+their quantities against the leg ratios.
 
 Reconciliation checks saved Trades, session Trades and cached executions.
 For an order missing from the open list without a terminal status, Controller

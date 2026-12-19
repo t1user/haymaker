@@ -1248,28 +1248,34 @@ class Book:
         return new
 
     @staticmethod
-    def _bag_movement(info: OrderInfo) -> tuple[float, float]:
-        if info.contract_spec_key and isinstance(info.trade.contract, ibi.Bag):
-            return roll_movements(info)
-        return 0.0, 0.0
+    def _bag_delta(
+        info: OrderInfo, merged: Sequence[FillRecord]
+    ) -> tuple[float, float]:
+        """Validate late legs even after a signal roll has released its state."""
+        if info.role != "ROLL" or not isinstance(info.trade.contract, ibi.Bag):
+            return 0.0, 0.0
+        old, new = roll_movements(info, merged)
+        if not info.contract_spec_key:
+            return 0.0, 0.0
+        previous_old, previous_new = roll_movements(info)
+        return old - previous_old, new - previous_new
 
     def _apply_executions(
         self,
         info: OrderInfo,
         records: Sequence[FillRecord],
-        before: tuple[float, float],
+        bag_delta: tuple[float, float],
     ) -> None:
         """Account new order-local evidence in the same absolute write."""
         if not records:
             return
         if isinstance(info.trade.contract, ibi.Bag):
-            if info.contract_spec_key:
-                old, new = roll_movements(info)
+            if info.contract_spec_key and any(bag_delta):
                 self.targets._move(
                     info.contract_spec_key,
                     {
-                        info.params["old_contract"]: old - before[0],
-                        info.params["new_contract"]: new - before[1],
+                        info.params["old_contract"]: bag_delta[0],
+                        info.params["new_contract"]: bag_delta[1],
                     },
                 )
             return
@@ -1390,7 +1396,7 @@ class Book:
             if not flex:  # Flex already validated the group using decimal arithmetic.
                 info._execution_totals(merged)
             self._check_manual_fills(info, trade or info.trade, additions)
-        before = self._bag_movement(info)
+        bag_delta = self._bag_delta(info, merged) if additions else (0.0, 0.0)
         if trade is not None:
             self.check_writable()
             self.orders._rebind(info, trade)
@@ -1416,7 +1422,7 @@ class Book:
         if not info._rebind_candidates:
             info._rebind_source = None
         self.save_order(info)
-        self._apply_executions(info, additions, before)
+        self._apply_executions(info, additions, bag_delta)
         return True
 
     def _verify_new_executions(

@@ -205,10 +205,12 @@ evidence on both paths.
   restore between full Flex resolution and final marker confirmation.
 - `test_roll_end_to_end.py` compares the independent broker ledger with
   current and restored Book quantities on both expiries. It covers shared
-  orders, zero-net quotes, partial fills, missing legs, late fees, old and
-  destination exit races, rejected replacements and restart between transfers.
-- `test_future_roller.py` checks the saved cursor and exposure while late
-  explicit legs replace the BAG fallback. `test_book_recovery_boundaries.py`
+  orders, zero-net quotes, partial fills, repeated targets between leg
+  callbacks, late fees, old and destination exit races, rejected replacements
+  and restart between transfers.
+- `test_future_roller.py` checks that late legs preserve BAG movements and
+  allow transfers to continue. It also checks recovery from legs alone.
+  `test_book_recovery_boundaries.py`
   interrupts registration and execution writes and verifies marker replay.
   A saved submission intent without a verified order requires review.
 - The signal and contract end-to-end tests, bracket recovery and

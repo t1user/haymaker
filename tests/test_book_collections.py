@@ -238,7 +238,7 @@ def test_permanent_id_cannot_move_between_orders(book, order_saver, state_saver)
 
 @pytest.mark.parametrize("bag_first", [False, True])
 def test_signal_roll_accounts_leg_evidence_like_contract_rolls(book, bag_first):
-    """BAG fallback and explicit legs describe one movement in both modes."""
+    """A partial BAG moves both expiries even if only one leg has arrived."""
     old, new = contract(1), contract(2)
     book._update_signal_state(
         signal_execution_state(
@@ -284,7 +284,8 @@ def test_signal_roll_accounts_leg_evidence_like_contract_rolls(book, bag_first):
     old_leg = old_leg._replace(contract=old)
     assert book.apply_fill(rolling, old_leg)
     assert not book.apply_fill(rolling, old_leg)
-    assert book.positions.by_contract() == {old: 1}
+    assert book.positions.by_contract() == ({old: 1, new: 1} if bag_first else {old: 1})
+    assert book.orders.by_id(rolling.order.orderId).execution_gap() == (not bag_first)
     new_leg = fill(rolling, exec_id="new-leg")
     book.apply_fill(rolling, new_leg._replace(contract=new))
     assert book.positions.by_contract() == {old: 1, new: 1}

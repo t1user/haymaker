@@ -346,7 +346,8 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert not book.orders._bound
 
 
-async def test_contract_roll_late_leg_details(rolling, state_saver):
+@pytest.mark.parametrize("old_first", [True, False])
+async def test_contract_roll_late_leg_details(rolling, state_saver, old_first):
     """Late details and duplicate evidence must not initiate an adjustment."""
     runtime, broker, controller, (old, active, _) = rolling
     model = SerialTargetExecutionModel(name="serial")
@@ -361,11 +362,20 @@ async def test_contract_roll_late_leg_details(rolling, state_saver):
     _check_endpoints(rolling, state_saver, 0, 2)
     assert runtime.book.targets.for_contract(active).target_quantity == 2
     first, second = broker.leg_evidence(spread, 100)
+    if not old_first:
+        first, second = second, first
     await broker.deliver_leg(combo, first)
-    assert (broker.quantities[old], broker.quantities[active]) == (0, 2)
+    model.onData(PositionTarget(contract=active, target_quantity=2))
+    await settle_events()
     assert len(broker.submitted) == 2
+    _check_endpoints(rolling, state_saver, 0, 2)
     broker.execDetailsEvent.emit(combo, first)
-    assert len(runtime.book.orders.by_id(combo.order.orderId).fills) == 2
+    info = runtime.book.orders.by_id(combo.order.orderId)
+    assert len(info.fills) == 2
+    assert not info.execution_gap() and info.commission_wait() == "commission"
+    assert await controller.sync() is SyncOutcome.OK
+    assert broker.history_requests == 0
+    _check_endpoints(rolling, state_saver, 0, 2)
     await broker.deliver_leg(combo, second)
     _check_endpoints(rolling, state_saver, 0, 2)
     model.onData(PositionTarget(contract=active, target_quantity=2))
@@ -1152,18 +1162,27 @@ async def test_group_price_and_endpoints_across_restart(
         "BUY" if sign > 0 else "SELL",
         3,
     )
-    await broker.fill(combo, 1, price=prices[0])
+    partial = await broker.fill(combo, 1, price=prices[0])
+    first, delayed = broker.leg_evidence(partial, 100)
+    await broker.deliver_leg(combo, first)
+    await broker.commission(first)
     _check_endpoints(rolling, state_saver, 4 + 2 * sign, -1 + sign)
     rolling = restart_group(rolling)
     runtime, broker, controller, _ = rolling
     assert await controller.sync() is SyncOutcome.OK
     (combo,) = _spreads(broker)
-    await broker.fill(combo, 2, price=prices[1])
+    assert broker.history_requests == 0
+    final = await broker.fill(combo, 2, price=prices[1])
     await settle_events()
     _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
     _check_transfers(rolling, quantities, spread, ids)
-    for item in combo.fills:
+    for item in (*broker.leg_evidence(final, 101), delayed):
+        info = runtime.book.orders.by_id(combo.order.orderId)
+        assert not info.execution_gap() and not info.fees_complete()
+        await broker.deliver_leg(combo, item)
+        _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
         await broker.commission(item)
+    assert runtime.book.orders.by_id(combo.order.orderId) is None
     await controller._extra_sync
     assert not controller._trading_disabled
     rolling = restart_group(rolling)
@@ -1283,11 +1302,13 @@ async def test_group_recover_missing_leg(
     assert (broker.quantities[old], broker.quantities[active]) == (4, destination)
     assert len(broker.submitted) == 13
     broker.execDetailsEvent.emit(combo, first)
-    # This is Book's current explicit-leg rule. Compare broker exposure separately.
-    assert runtime.book.positions.by_contract() == {old: 4, active: -1}
+    expected_active = destination if aggregate else -1
+    assert runtime.book.positions.by_contract() == {old: 4, active: expected_active}
     assert (broker.quantities[old], broker.quantities[active]) == (4, destination)
-    assert read_positions(state_saver) == {old.conId: 4, active.conId: -1}
-    assert runtime.book.orders.by_id(combo.order.orderId).execution_gap()
+    assert read_positions(state_saver) == {old.conId: 4, active.conId: expected_active}
+    info = runtime.book.orders.by_id(combo.order.orderId)
+    assert info.execution_gap() == (not aggregate)
+    assert not info.fees_complete()
     assert len(broker.submitted) == 13
     history = [spread, first] if aggregate else [first]
     rolling = restart_group(rolling, cached_fills=history)
@@ -1295,13 +1316,14 @@ async def test_group_recover_missing_leg(
     (combo,) = _spreads(session)
     restarted.position_mismatch_policy = "correct"
     fresh.book.blotter = Blotter(save_immediately=False, saver=Mock())
-    assert fresh.book.positions.by_contract() == {old: 4, active: -1}
+    assert fresh.book.positions.by_contract() == {old: 4, active: expected_active}
     assert (session.quantities[old], session.quantities[active]) == (4, destination)
     assert len(session.submitted) == 13
     assert fresh.book.rolls.for_signal("alpha").participant_index == 0
-    session.execution_history = [*history, second]
+    if not aggregate:
+        session.execution_history = [first, second]
     assert await restarted.sync() is SyncOutcome.OK
-    assert session.history_requests == 1
+    assert session.history_requests == (0 if aggregate else 1)
     await settle_events()
     if restarted._extra_sync:
         await restarted._extra_sync
@@ -1309,6 +1331,8 @@ async def test_group_recover_missing_leg(
     _check_transfers(rolling, quantities, 1.5 * direction, ids)
     assert len(_spreads(session)) == 1 and len(session.submitted) == 17
     assert not fresh.book.blotter.blotter
+    if aggregate:
+        await session.deliver_leg(combo, second)
     await session.commission(first)
     _check_endpoints(rolling, state_saver, 4, destination)
     assert not fresh.book.blotter.blotter

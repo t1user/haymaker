@@ -513,12 +513,8 @@ class OrderInfo(OrderAttribution):
         if not self.fills:
             return self.required_quantity > 0
         quantity = self.executed_quantity
-        if isinstance(self.trade.contract, ibi.Bag) and not self.chargeable_fills(
-            quantity
-        ):
-            # Explicit legs must balance even when IB also supplied the BAG.
-            return True
-        return quantity < self.required_quantity
+        # Without an aggregate BAG, unbalanced legs supply no spread quantity.
+        return not quantity or quantity < self.required_quantity
 
     @property
     def pending_partial_entry(self) -> bool:
@@ -653,6 +649,9 @@ class OrderInfo(OrderAttribution):
             return "execution"
         required = self.chargeable_fills()
         if not required:
+            # A complete spread can still lack the legs that carry its fees.
+            if self.fills and not self.execution_gap():
+                return "commission"
             return "execution"
         return None if all(record.has_fee for record in required) else "commission"
 

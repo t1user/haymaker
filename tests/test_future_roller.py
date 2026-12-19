@@ -1126,7 +1126,7 @@ def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_
     leg.execution.side = "SLD"
     leg.execution.price = 100
     book.apply_fill(combo, leg)
-    assert book.positions.by_contract() == {}
+    assert book.positions.by_contract() == ({old: 1, active: 1} if bag_first else {})
     fresh = restore_unfinished(book, order_saver, state_saver)
     assert (
         fresh.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
@@ -1137,7 +1137,8 @@ def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_
     second.execution.price = 101.25
     if bag_first:
         fresh.apply_fill(combo, execution_fill(combo, 1, "remaining"))
-        assert fresh.positions.by_contract() == {}
+        assert fresh.positions.by_contract() == {active: 2}
+        assert fresh.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_FILLED
     fresh.apply_fill(combo, second)
     assert fresh.positions.by_contract() == {active: 2}
     checkpoint = fresh.rolls.for_series("ng-series")
@@ -1496,7 +1497,7 @@ def test_restart_submission_boundary(
     assert not restarted.trades
 
 
-def test_late_explicit_leg_pauses_second_transfer(
+def test_late_explicit_leg_preserves_second_transfer(
     book, shared_bag, order_saver, state_saver, monkeypatch
 ):
     state, info = shared_bag
@@ -1514,6 +1515,8 @@ def test_late_explicit_leg_pauses_second_transfer(
         commissionReport=ibi.CommissionReport()
     )
     book.apply_fill(combo, aggregate)
+    combo.orderStatus.status = ibi.OrderStatus.Filled
+    book.rebind_trade(combo)
     with monkeypatch.context() as patch:
         advance = executor.advance
         patch.setattr(
@@ -1529,19 +1532,28 @@ def test_late_explicit_leg_pauses_second_transfer(
     first.execution.side = "SLD"
     first.execution.price = 100
     book.apply_fill(combo, first)
-    assert book.positions.by_contract() == {}
-    roller.recover()
-    assert controller.sync_requested
+    assert book.positions.by_contract() == {active: 1}
+    assert not info.execution_gap() and not info.fees_complete()
     assert book.positions.for_signal("short").contract == old
     fresh = restore_unfinished(book, order_saver, state_saver)
     controller.book = fresh
     restarted = FutureRoller(controller)
     restarted.register_executor(SignalFutureRollExecutor(name=state.executor_name))
+    assert restarted.recover()
+    assert not restarted.recover()
+    assert fresh.positions.for_signal("short").contract == active
+    assert fresh.positions.by_contract() == {active: 1}
+    extra = execution_fill(combo, 1, "extra")._replace(contract=old)
+    extra.execution.side = "SLD"
+    with pytest.raises(ValueError, match="Excess roll executions"):
+        fresh.apply_fill(combo, extra)
+    restored = fresh.orders.by_id(combo.order.orderId)
+    assert len(restored.fills) == 2
     second = execution_fill(combo, 1, "new")._replace(contract=active)
-    second.execution.price = 101.25
+    second.execution.price = 101.5
     fresh.apply_fill(combo, second)
     assert not fresh.apply_fill(combo, second)
-    assert restarted.recover()
+    assert restored.execution_totals() == (1, 1.25)
     assert not restarted.recover()
     assert fresh.positions.by_contract() == {active: 1}
     assert fresh.positions.for_signal("short").contract == active

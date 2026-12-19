@@ -638,7 +638,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._freeze(state)
 
     def _ready_to_transfer(self, state: RollState) -> bool:
-        """Pause the cursor if explicit legs supersede a complete aggregate."""
+        """Require complete roll movements and a spread price before transfer."""
         info = self._roll_info(state)
         if info and (info.execution_gap() or info.discrepancy or info.review_reason):
             self.controller.request_reconciliation()

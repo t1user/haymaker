@@ -21,7 +21,7 @@ from ..validators import (
     qualified_contract,
 )
 from ..saver import AbstractBaseSaver
-from .orders import OrderAttribution, OrderInfo, fill_direction
+from .orders import FillRecord, OrderAttribution, OrderInfo, fill_direction
 from .persistence import utc_now, PersistenceWriter
 from .targets import ContractTarget
 
@@ -91,12 +91,16 @@ def shared_signals(
     return members
 
 
-def roll_movements(info: OrderInfo) -> tuple[float, float]:
-    """Count explicit legs when present, otherwise use the aggregate BAG."""
+def roll_movements(
+    info: OrderInfo, fills: Sequence[FillRecord] | None = None
+) -> tuple[float, float]:
+    """Validate all executions and use legs only in the absence of a BAG fill."""
     old, new = roll_endpoints(info.trade.contract, info)
     quantity = info.signed_total_quantity
     aggregate = old_leg = new_leg = 0.0
-    for record in info.fills:
+    if fills is None:
+        fills = info.fills
+    for record in fills:
         shares = finite_number(record.execution.shares, "roll execution quantity")
         if shares <= 0:
             raise ValueError("Invalid roll execution quantity")
@@ -114,8 +118,8 @@ def roll_movements(info: OrderInfo) -> tuple[float, float]:
             raise ValueError("Invalid roll execution direction")
     if max(abs(aggregate), abs(old_leg), abs(new_leg)) > abs(quantity):
         raise ValueError("Excess roll executions")
-    if not old_leg and not new_leg:
-        old_leg, new_leg = -aggregate, aggregate
+    if aggregate:
+        return -aggregate, aggregate
     return old_leg, new_leg
 
 

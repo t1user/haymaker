@@ -256,9 +256,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   after a verified zero-fill BAG rejection and fresh comparison. Block for
   review after restoration.
 - Keep one BAG ID, spread and
-  pair of signed movements on RollState across every transfer. Explicit
-  legs supersede the BAG fallback. Pause transfers until balanced and
-  preserve movements on BLOCKED. Use the cursor only to transfer each
+  pair of signed movements on RollState across every transfer. Follow the
+  [BAG accounting rules](../../AGENTS.md#book-controller-and-recovery-safety).
+  Wait for the full spread quantity and price, independently of leg fees.
+  Preserve movements on BLOCKED. Use the cursor only to transfer each
   logical holding. Never re-net a partial group.
 - Keep roll bracket construction and verification in `_roll_brackets.py`.
   Pass current evidence into these functions. Only the executor reads Book,

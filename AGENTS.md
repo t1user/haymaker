@@ -427,8 +427,11 @@ and distinguish pre-existing failures from regressions.
   target transfers with roll completion. See the components guide for sequencing.
   Move a satisfied signal target, its holding and cumulative protection
   adjustment in one signal write. Preserve superseding targets.
-  Both execution modes share BAG/explicit-leg contribution rules: explicit leg
-  evidence replaces the BAG fallback instead of counting it again.
+  In both modes, each aggregate BAG execution moves both expiries once.
+  Use the aggregates for quantity and weighted spread price. Validate and
+  retain leg details for fees and audit. Only use legs for movements when
+  no aggregate exists. Leg-only recovery requires balanced quantities
+  before transfer. Missing fee details alone never delay a transfer.
 - Reconcile aggregate logical quantity against broker net quantity per concrete
   Contract, including opposing logical signal execution positions. Use one successful
   `reqPositionsAsync()` snapshot per pass. Cached/fresh disagreement retries
