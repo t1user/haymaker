@@ -1393,11 +1393,11 @@ class Controller(Atom):
 
     def _commission_timeout(self, info: OrderInfo) -> None:
         self._commission_waits[id(info)] = None
-        records = info.fills
-        if isinstance(info.trade.contract, ibi.Bag):
-            legs = [record for record in records if record.contract.secType != "BAG"]
-            records = legs or records
-        missing = [record.execution.execId for record in records if not record.has_fee]
+        missing = [
+            record.execution.execId
+            for record in info.chargeable_fills()
+            if not record.has_fee
+        ]
         log.error(
             "Incomplete trade after commission timeout: orderId=%s permId=%s "
             "missing_reports=%s; execution evidence may also be incomplete",

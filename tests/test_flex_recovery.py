@@ -13,7 +13,6 @@ from test_book import fill, order_info, trade
 from test_controller import controller_runtime, set_broker_state
 
 from haymaker.book import Book, OrderInfo
-from haymaker.book.orders import execution_totals
 from haymaker.controller.controller import SyncOutcome
 from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution
@@ -125,7 +124,7 @@ async def test_exact_stop(missing, overlap, order_saver, state_saver):
     archived = OrderInfo.decode(order_saver.read({"orderId": 81482})[0])
     assert archived.terminated and not archived.trade.isDone() and not archived.active
     assert archived.execution_resolution["observation"]["surviving_exit_ids"] == [81114]
-    assert execution_totals(archived.report_trade()) == (5, 45783)
+    assert archived.execution_totals() == (5, 45783)
     assert [r.flex.expense for r in archived.fills] == [
         Decimal("6.03"),
         Decimal("4.02"),

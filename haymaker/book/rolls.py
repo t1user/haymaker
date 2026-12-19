@@ -21,7 +21,7 @@ from ..validators import (
     qualified_contract,
 )
 from ..saver import AbstractBaseSaver
-from .orders import OrderAttribution, OrderInfo, execution_totals, fill_direction
+from .orders import OrderAttribution, OrderInfo, fill_direction
 from .persistence import utc_now, PersistenceWriter
 from .targets import ContractTarget
 
@@ -668,7 +668,9 @@ class RollState:
             or info.review_reason
         ):
             return state
-        _, price = execution_totals(info.report_trade())
+        _, price = info.execution_totals()
+        if price is None:
+            return state
         if state.reference_price is not None and price != state.reference_price:
             return replace(
                 state,

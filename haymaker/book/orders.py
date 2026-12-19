@@ -34,14 +34,8 @@ from ..validators import (
 EMERGENCY_CLOSE = "MISSING_BRACKET_EMERGENCY_CLOSE"
 
 
-def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
-    """Calculate quantity and price for consumers reporting from a Trade."""
-    quantity, price = _fill_totals(trade.contract, trade.fills)
-    return quantity, price if price is not None else 0.0
-
-
 def _fill_totals(
-    contract: ibi.Contract, fills: Sequence[ibi.Fill | FillRecord]
+    contract: ibi.Contract, fills: Sequence[FillRecord]
 ) -> tuple[float, float | None]:
     """Use aggregate BAG executions, or balanced legs if the aggregate is absent."""
     if not isinstance(contract, ibi.Bag):
@@ -77,9 +71,7 @@ def _fill_totals(
     return float(quantity), float(cost / quantity)
 
 
-def _execution_cost(
-    fills: Sequence[ibi.Fill | FillRecord],
-) -> tuple[Decimal, Decimal]:
+def _execution_cost(fills: Sequence[FillRecord]) -> tuple[Decimal, Decimal]:
     shares = cost = Decimal(0)
     for fill in fills:
         amount = Decimal(str(finite_number(fill.execution.shares, "Execution shares")))
@@ -89,66 +81,6 @@ def _execution_cost(
         shares += amount
         cost += amount * price
     return shares, cost
-
-
-def commission_fills(trade: ibi.Trade) -> list[ibi.Fill] | None:
-    """Select chargeable executions once the required quantity is accounted.
-
-    Explicit BAG legs carry the commissions when present. The aggregate BAG
-    execution then supplies quantity and price only.
-    """
-    quantity, _ = execution_totals(trade)
-    return _chargeable_fills(trade, quantity)
-
-
-def _chargeable_fills(trade: ibi.Trade, quantity: float) -> list[ibi.Fill] | None:
-    expected_quantity = OrderInfo.observed_quantity(trade)
-    if (
-        quantity <= 0
-        or quantity < expected_quantity
-        or quantity > trade.order.totalQuantity
-    ):
-        return None
-    fills = trade.fills
-    if isinstance(trade.contract, ibi.Bag):
-        legs = [fill for fill in fills if fill.contract.secType != "BAG"]
-        if legs:
-            ids = {leg.conId for leg in trade.contract.comboLegs}
-            if any(fill.contract.conId not in ids for fill in legs):
-                return None
-            for leg in trade.contract.comboLegs:
-                leg_quantity = sum(
-                    fill.execution.shares
-                    for fill in legs
-                    if fill.contract.conId == leg.conId
-                )
-                if not leg_quantity or leg_quantity != quantity * leg.ratio:
-                    return None
-            fills = legs
-    return fills
-
-
-def commission_reports(
-    trade: ibi.Trade, *, quantity: float | None = None
-) -> list[ibi.CommissionReport] | None:
-    """Return all required fees or None while any evidence is missing."""
-    if quantity is None:
-        quantity, _ = execution_totals(trade)
-    return _commission_reports(_chargeable_fills(trade, quantity))
-
-
-def _commission_reports(
-    fills: list[ibi.Fill] | None,
-) -> list[ibi.CommissionReport] | None:
-    if not fills or any(
-        not fill.execution.execId
-        or fill.commissionReport.execId != fill.execution.execId
-        or not math.isfinite(fill.commissionReport.commission)
-        or not math.isfinite(fill.commissionReport.realizedPNL)
-        for fill in fills
-    ):
-        return None
-    return [fill.commissionReport for fill in fills]
 
 
 class OrderIdentityError(ValueError):
@@ -528,11 +460,9 @@ class OrderInfo(OrderAttribution):
         """Check normalized executions against all verified quantity observations."""
         if not self.fills:
             return self.required_quantity > 0
-        trade = self.report_trade()
-        quantity, _ = execution_totals(trade)
-        if (
-            isinstance(trade.contract, ibi.Bag)
-            and _chargeable_fills(trade, quantity) is None
+        quantity = self.executed_quantity
+        if isinstance(self.trade.contract, ibi.Bag) and not self.chargeable_fills(
+            quantity
         ):
             # Explicit legs must balance even when IB also supplied the BAG.
             return True
@@ -614,36 +544,61 @@ class OrderInfo(OrderAttribution):
             )
         )
 
-    def _required_fills(self, trade: ibi.Trade) -> list[ibi.Fill] | None:
-        """Use the highest verified quantity even when the latest status regresses."""
-        quantity, _ = execution_totals(trade)
-        if quantity < self.required_quantity:
+    def chargeable_fills(self, quantity: float | None = None) -> Sequence[FillRecord]:
+        """Return the executions that carry fees once required quantities are present."""
+        quantity = self.executed_quantity if quantity is None else quantity
+        if not quantity or quantity < self.required_quantity:
+            return ()
+        contract = self.trade.contract
+        if isinstance(contract, ibi.Bag):
+            legs = [record for record in self.fills if record.contract.secType != "BAG"]
+            if legs:
+                ids = {leg.conId for leg in contract.comboLegs}
+                if any(record.contract.conId not in ids for record in legs):
+                    return ()
+                for leg in contract.comboLegs:
+                    leg_quantity = sum(
+                        Decimal(str(record.execution.shares))
+                        for record in legs
+                        if record.contract.conId == leg.conId
+                    )
+                    if leg_quantity != Decimal(str(quantity)) * leg.ratio:
+                        return ()
+                return legs
+        return self.fills
+
+    def report_commissions(
+        self, quantity: float | None = None
+    ) -> list[ibi.CommissionReport] | None:
+        """Return actual API reports for the blotter once every fee is present."""
+        if self.pending_commissions:
             return None
-        return _chargeable_fills(trade, quantity)
+        reports = []
+        for record in self.chargeable_fills(quantity):
+            report = record.commission_report
+            if (
+                report is None
+                or not report.execId
+                or report.execId != record.execution.execId
+                or not math.isfinite(report.commission)
+                or not math.isfinite(report.realizedPNL)
+            ):
+                return None
+            reports.append(report)
+        return reports or None
 
     def commission_wait(self) -> Literal["execution", "commission"] | None:
         """Evaluate one callback against current evidence, including Flex fees."""
-        if self.pending_commissions or not self.fills:
+        if self.pending_commissions:
             return "execution"
-        return self._missing_evidence(self.report_trade())
-
-    def _missing_evidence(
-        self, trade: ibi.Trade
-    ) -> Literal["execution", "commission"] | None:
-        required = self._required_fills(trade)
+        required = self.chargeable_fills()
         if not required:
             return "execution"
-        return None if self._fees_paid(required) else "commission"
+        return None if all(record.has_fee for record in required) else "commission"
 
     def fees_complete(self) -> bool:
         """Check chargeable fills without manufacturing API commissions."""
-        return self._fees_paid(commission_fills(self.report_trade()))
-
-    def _fees_paid(self, required: list[ibi.Fill] | None) -> bool:
-        paid = {r.execution.execId for r in self.fills if r.has_fee}
-        return bool(required) and all(
-            f.execution.execId in paid for f in required or ()
-        )
+        return self.commission_wait() is None
 
     def _incomplete_reason(self) -> str | None:
         """Classify normalized evidence identically during conversion and trading."""
@@ -661,14 +616,18 @@ class OrderInfo(OrderAttribution):
             ):
                 return "execution"
             return None
-        trade = self.report_trade()
         records = self._fill_records()
         if any(
-            (record.source == "api" and not valid_trade_fill(self.trade, normalized))
+            (
+                record.source == "api"
+                and not valid_trade_fill(
+                    self.trade, record.to_fill(), accepted_perm_id=self.permId
+                )
+            )
             or not math.isfinite(record.execution.shares)
             or record.execution.shares <= 0
             or not math.isfinite(record.execution.price)
-            for record, normalized in zip(self.fills, trade.fills, strict=True)
+            for record in self.fills
         ):
             return "execution"
         for fill in self.trade.fills:
@@ -676,17 +635,13 @@ class OrderInfo(OrderAttribution):
                 record = records.get(_execution_key(self.trade, fill))
                 if record is None or not record._same_execution(fill):
                     return "execution"
-        return self._missing_evidence(trade)
+        return self.commission_wait()
 
     def _disconnect(self) -> None:
         for bindings in self._bindings.values():
             for event, callback in bindings:
                 event.disconnect(callback)
         self._bindings.clear()
-
-    def report_trade(self) -> ibi.Trade:
-        """Pair observed status with normalized fills for reporting."""
-        return replace(self.trade, fills=[record.to_fill() for record in self.fills])
 
     def _capture_trade_log(self) -> None:
         """Capture the suffix appended to the currently bound Trade."""
@@ -1089,11 +1044,9 @@ class OrderStore:
             info.report_ready_at is None
             and info.trade.isDone()
             and info.fills
-            and not info.pending_commissions
+            and info.report_commissions() is not None
         ):
-            required = info._required_fills(info.report_trade())
-            if _commission_reports(required) is not None:
-                info.report_ready_at = utc_now().astimezone()
+            info.report_ready_at = utc_now().astimezone()
         self._writer.save(self._saver, info.encode())
         self._index_order(info)
 

@@ -10,7 +10,6 @@ from typing import Self
 import ib_insync as ibi
 
 from haymaker.book import Book, OrderInfo
-from haymaker.book.orders import execution_totals
 from haymaker.components.messages import StandardOrderRole
 from haymaker.misc import fill_matches_trade
 
@@ -150,10 +149,10 @@ class OrderSync:
             if len(info.fills) > received:
                 self.recovered_fills = True
             if info.execution_gap():
-                quantity, _ = execution_totals(info.report_trade())
                 self.terminal_gaps.append(
                     f"Order execution evidence incomplete: orderId={key} "
-                    f"permId={info.permId} expected={info.required_quantity} normalized={quantity}"
+                    f"permId={info.permId} expected={info.required_quantity} "
+                    f"normalized={info.executed_quantity}"
                 )
             elif info.discrepancy and (info.trade.isDone() or key in self.open_ids):
                 info.discrepancy = None

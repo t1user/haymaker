@@ -15,7 +15,7 @@ from test_controller import controller_runtime, set_broker_state  # noqa: F401
 
 from haymaker.blotter import Blotter
 from haymaker.saver import CsvSaver
-from haymaker.book import Book, OrderInfo
+from haymaker.book import Book, FillRecord, OrderInfo
 from haymaker.controller.controller import SyncOutcome
 from haymaker.controller.sync_coordinator import SyncCoordinator
 from haymaker.controller.sync_routines import OrderSync
@@ -389,6 +389,7 @@ async def test_blotter_filters_placeholder_and_foreign_fill_from_all_calculation
     assert row["commission"] == 1
     assert row["price"] == own.execution.price
     assert len(row["fills"]) == 1
+    assert len(row["trade"]["Trade"]["fills"]) == 3
     assert "foreign execution" in caplog.text
     assert "empty execution" in caplog.text
 
@@ -770,6 +771,7 @@ async def test_report_round_trip_and_detached_row(
         current.fills.append(item)
         runtime.ib.execDetailsEvent.emit(current, item)
     assert not blotter.blotter
+    current.fills[:] = [last]
     current.orderStatus.status = ibi.OrderStatus.Filled
     runtime.ib.orderStatusEvent.emit(current)
     (row,) = blotter.blotter
@@ -780,6 +782,11 @@ async def test_report_round_trip_and_detached_row(
     assert row["amount"] == 3 and row["price"] == 5001
     assert row["commission"] == 2 and row["realizedPNL"] == 4
     assert row["order_price"] == 5005
+    assert len(row["fills"]) == 2
+    diagnostic = row["trade"]["Trade"]
+    assert len(diagnostic["fills"]) == 1
+    assert "LimitOrder" in diagnostic["order"]
+    assert isinstance(current.order, ibi.LimitOrder)
     info.params["metadata"]["levels"].clear()
     last.execution.price = 0
     current.log.clear()
@@ -789,7 +796,9 @@ async def test_report_round_trip_and_detached_row(
     saver = CsvSaver("reports", base_directory=str(tmp_path), use_timestamp=False)
     offline = Blotter(save_immediately=False, saver=saver)
     offline.log_trade(saved)
-    assert offline.blotter == [row]
+    assert {k: v for k, v in offline.blotter[0].items() if k != "trade"} == {
+        k: v for k, v in row.items() if k != "trade"
+    }
     offline.save_many()
     assert saver.read("reports")[0]["perm_id"] == str(saved.permId)
 
@@ -1398,8 +1407,6 @@ async def test_cached_history_fee_before_sync(
 @pytest.mark.parametrize("side", ["BUY", "SELL"])
 @pytest.mark.parametrize("aggregate", [True, False])
 def test_spread_price_is_new_minus_old(side, aggregate):
-    from haymaker.book.orders import execution_totals
-
     current = trade(quantity=1)
     current.order.action = side
     current.contract = ibi.Bag(
@@ -1420,7 +1427,11 @@ def test_spread_price_is_new_minus_old(side, aggregate):
         combo = fill(current, exec_id="combo")
         combo.execution.price = -2.25
         current.fills.append(combo)
-    assert execution_totals(current) == (1, -2.25 if aggregate else -2)
+    info = order_info(
+        current,
+        fills=tuple(FillRecord.from_fill(current, item) for item in current.fills),
+    )
+    assert info.execution_totals() == (1, -2.25 if aggregate else -2)
 
 
 async def test_clock_offset_after_reset(controller_runtime, caplog):

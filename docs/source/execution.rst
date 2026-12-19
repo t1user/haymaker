@@ -1350,6 +1350,12 @@ position together. Broker work such as cancelling protection runs afterward. A c
 execution price, quantity, side or contract under the same execution ID
 disables trading.
 
+The blotter's amount, price, fills and fees come from Book's normalized
+execution evidence. Its ``trade`` field serializes the original broker Trade
+for diagnosis. The Trade can carry only the latest session's fills or include
+broker placeholders. Use the row's ``fills`` field to audit the executions
+included in the reported amount.
+
 Controller ignores fees for absent orders. Book saves a verified early fee
 in ``OrderInfo.pending_commissions`` by execution ID. Only the execution
 updates quantity. Book then moves the fee to the normalized fill, including

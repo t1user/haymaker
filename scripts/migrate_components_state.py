@@ -37,7 +37,7 @@ from haymaker.book import (
 from haymaker.misc import decode_tree, tree
 from haymaker.saver import AbstractBaseSaver, create_order_indexes
 from haymaker.book.persistence import book_metadata
-from haymaker.book.orders import execution_totals, submitted_quantity
+from haymaker.book.orders import submitted_quantity
 
 BATCH_SIZE = 256
 UTC_CODEC = CodecOptions(tz_aware=True)
@@ -701,11 +701,11 @@ class _Plan:
                 r.execution.permId and info.permId and r.execution.permId != info.permId
             ):
                 raise ValueError("Ambiguous broker fill identity")
-        quantity, _ = execution_totals(info.report_trade())
+        quantity = info.executed_quantity
         if (
             info.execution_gap()
             or quantity != info.required_quantity
-            or quantity > info.trade.order.totalQuantity
+            or quantity > abs(info.signed_total_quantity)
             or info._incomplete_reason() not in {None, "commission", "working"}
         ):
             raise ValueError(

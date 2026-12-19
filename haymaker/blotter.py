@@ -9,7 +9,7 @@ import ib_insync as ibi
 from pymongo import MongoClient  # type: ignore
 
 from .async_wrappers import QueueShutdownPolicy, SyncQueueRunner
-from .book.orders import OrderInfo, execution_totals, commission_reports
+from .book.orders import OrderInfo
 from .saver import AbstractBaseSaver, CsvSaver, MongoSaver
 
 log = logging.getLogger(__name__)
@@ -46,33 +46,31 @@ class Blotter:
         ready = info.report_ready_at
         if ready is None:
             return
-        trade = info.report_trade()
-        quantity, price = execution_totals(trade)
-        comms = commission_reports(trade, quantity=quantity)
-        if comms is None:
+        trade = info.trade
+        quantity, price = info.execution_totals()
+        comms = info.report_commissions(quantity)
+        if comms is None or price is None:
             return
-        # Match the order type restored by the Trade codec.
-        trade.order = ibi.Order(**ibi.util.dataclassAsDict(trade.order))
         row = {
             "local_time": ready.replace(tzinfo=None),
             "sys_time": ready.astimezone(timezone.utc),
-            "last_fill_time": max(fill.time for fill in trade.fills),
+            "last_fill_time": max(record.time for record in info.fills),
             "contract": (
                 trade.contract.localSymbol
                 if not isinstance(trade.contract, ibi.Bag)
                 else trade.contract.symbol
             ),
             "symbol": trade.contract.symbol,
-            "side": trade.order.action,  # buy or sell
+            "side": "BUY" if info.signed_total_quantity > 0 else "SELL",
             "order_type": trade.order.orderType,  # order type
             "order_price": trade.order.auxPrice or trade.order.lmtPrice,  # order price
             "amount": quantity,  # unsigned amount
             "price": price,
-            "order_id": trade.order.orderId,  # non unique
-            "perm_id": trade.order.permId,  # unique trade id
-            "commission": sum([comm.commission for comm in comms]),
-            "realizedPNL": sum([comm.realizedPNL for comm in comms]),
-            "fills": [fill.execution.dict() for fill in trade.fills],  # type: ignore
+            "order_id": info.orderId,
+            "perm_id": info.permId,
+            "commission": sum(comm.commission for comm in comms),
+            "realizedPNL": sum(comm.realizedPNL for comm in comms),
+            "fills": [record.execution.dict() for record in info.fills],  # type: ignore
         }
         row.update(
             trade=ibi.util.tree(trade),

@@ -28,6 +28,9 @@ Preserve public blotter fields and the existing fee and persistence guarantees.
   rewrite its Order class. Preserve the normalized fill list even when the
   Trade carries only the latest session. Check consumers of the diagnostic field
   and document the distinction in `docs/source/execution.rst`.
+  The blotter uses the accepted order ID and permanent ID. Keep Flex fees as
+  their own evidence. Report API commission and realized P&L when every
+  chargeable fill has an API report.
 
 ## Verification
 
