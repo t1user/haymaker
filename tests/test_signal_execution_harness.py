@@ -126,7 +126,8 @@ async def test_partial_oca_outcome_precedes_delivery(broker, future, kind):
     broker.cancelOrderEvent += requests.append
     other.cancelEvent += requests.append
     await broker.fill(stop, 1)
-    assert broker.apply_oca(stop) == [other]
+    remaining = None if kind == 1 else {other.order.orderId: 2}
+    assert broker.apply_oca(stop, remaining=remaining) == [other]
     assert other.order.totalQuantity == other.orderStatus.remaining == 3
     assert not other.isDone()
     with pytest.raises(ValueError, match="remainder"):
@@ -142,6 +143,39 @@ async def test_partial_oca_outcome_precedes_delivery(broker, future, kind):
         await broker.fill(other)
         assert broker.quantities == {future: -3}
         assert stop.isDone() and not broker.cancellations
+
+
+@pytest.mark.parametrize("kind", [2, 3])
+async def test_partial_fills_on_both_oca_siblings(broker, future, kind):
+    await broker.fill(broker.placeOrder(future, ibi.MarketOrder("BUY", 6)))
+    terms = dict(ocaGroup="pair", ocaType=kind)
+    stop = broker.placeOrder(future, ibi.StopOrder("SELL", 6, 95, **terms))
+    profit = broker.placeOrder(future, ibi.LimitOrder("SELL", 6, 105, **terms))
+
+    await broker.fill(stop, 3)
+    assert broker.apply_oca(stop, remaining={profit.order.orderId: 3}) == [profit]
+    broker.deliver_oca(profit)
+    assert broker.quantities[future] == 3
+    assert stop.orderStatus.remaining == profit.orderStatus.remaining == 3
+
+    await broker.fill(profit, 1)
+    assert broker.quantities[future] == 2
+    with pytest.raises(ValueError, match="each OCA sibling"):
+        broker.apply_oca(profit)
+    with pytest.raises(ValueError, match="working remainder"):
+        broker.apply_oca(profit, remaining={stop.order.orderId: 4})
+    assert broker.apply_oca(profit, remaining={stop.order.orderId: 2}) == [stop]
+    assert stop.orderStatus.remaining == 3
+    with pytest.raises(ValueError, match="remainder"):
+        await broker.fill(stop, 3)
+    broker.deliver_oca(stop)
+    assert stop.order.totalQuantity == 5
+    assert stop.orderStatus.remaining == profit.orderStatus.remaining == 2
+
+    last = await broker.fill(stop)
+    assert last.execution.shares == 2
+    assert profit.orderStatus.status == "Cancelled"
+    assert not broker.positions() and not broker.openTrades()
 
 
 async def test_offline_execution_is_independent_of_session_evidence(broker, future):

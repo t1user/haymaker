@@ -438,16 +438,23 @@ class PositionBroker(ibi.IB):
             for sibling in self.apply_oca(trade):
                 self.deliver_oca(sibling)
 
-    def apply_oca(self, winner: ibi.Trade) -> list[ibi.Trade]:
-        """Apply an explicit sibling outcome without any client notifications."""
+    def apply_oca(
+        self, winner: ibi.Trade, *, remaining: dict[int, float] | None = None
+    ) -> list[ibi.Trade]:
+        """Apply a broker outcome without notifying the client.
+
+        For a partial fill of type 2 or 3, supply the remaining quantity
+        by working sibling order ID. Zero cancels the sibling.
+        """
         source = self._orders[winner.order.orderId]
         group = source.terms.get("ocaGroup")
         kind = source.terms.get("ocaType")
         if not group or not source.filled:
             return []
-        changed = []
+        siblings = {}
         for sibling in self.submitted:
-            order = self._orders[sibling.order.orderId]
+            order_id = sibling.order.orderId
+            order = self._orders[order_id]
             if (
                 order is source
                 or order.terms.get("ocaGroup") != group
@@ -455,19 +462,27 @@ class PositionBroker(ibi.IB):
                 or not order.remaining
             ):
                 continue
-            if kind == 1 or not source.remaining:
-                order.status = ibi.OrderStatus.Cancelled
-            elif kind in (2, 3):
-                remaining, fraction = divmod(
-                    order.terms["totalQuantity"] * source.remaining, source.quantity
-                )
-                if fraction:
-                    raise ValueError("OCA reduction requires exact division")
-                order.quantity = order.filled + remaining
+            siblings[order_id] = sibling
+        if not siblings:
+            return []
+        if kind == 1 or not source.remaining:
+            remaining = dict.fromkeys(siblings, 0.0)
+        elif kind not in (2, 3):
+            raise ValueError("Unknown OCA type")
+        elif remaining is None or remaining.keys() != siblings.keys():
+            raise ValueError("Specify the remaining quantity for each OCA sibling")
+        if any(
+            not 0 <= size <= self._orders[key].remaining
+            for key, size in remaining.items()
+        ):
+            raise ValueError("OCA outcome exceeds the working remainder or is negative")
+        for key, size in remaining.items():
+            order = self._orders[key]
+            if size:
+                order.quantity = order.filled + size
             else:
-                raise ValueError("Unknown OCA type")
-            changed.append(sibling)
-        return changed
+                order.status = ibi.OrderStatus.Cancelled
+        return list(siblings.values())
 
     def deliver_oca(self, sibling: ibi.Trade) -> None:
         """Publish a broker OCA outcome without a local cancellation request."""

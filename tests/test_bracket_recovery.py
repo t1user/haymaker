@@ -1287,7 +1287,7 @@ async def test_partial_exit_restart(
         broker.offline_fill(winner, 1)
     else:
         await broker.fill(winner, 1)
-    assert broker.apply_oca(winner) == [sibling]
+    assert broker.apply_oca(winner, remaining={sibling.order.orderId: 2}) == [sibling]
     if history != "offline":
         broker.deliver_oca(sibling)
         assert sibling.order.totalQuantity == sibling.orderStatus.remaining == 2
@@ -1383,7 +1383,7 @@ async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defe
     _, stop, profit = broker.submitted
     await broker.fill(stop, 1)
     if defect == "conflicting_status":
-        assert broker.apply_oca(stop) == [profit]
+        assert broker.apply_oca(stop, remaining={profit.order.orderId: 2}) == [profit]
         broker.deliver_oca(profit)
         assert profit.order.totalQuantity == 2
     else:

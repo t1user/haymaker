@@ -161,10 +161,22 @@ first to exercise fills during `PendingCancel`. Call
 confirmation, use `assert await wait_for_condition(trade.isDone)` from
 `tests/helpers.py` and check the terminal status.
 
-For a broker OCA outcome, set `broker.hold_oca = True` before the fill. Call
-`broker.apply_oca(trade)` to change the siblings at the broker, then
-`broker.deliver_oca(sibling)` for each returned Trade when the client
-should see the change.
+For a partial fill in an OCA group of type 2 or 3, specify the remaining
+quantity for each working sibling by order ID. Zero cancels a sibling.
+The broker enforces the new limits immediately. Deliver each change when
+the client should see it.
+
+```python
+await broker.fill(stop, 3)
+changed = broker.apply_oca(stop, remaining={profit.order.orderId: 3})
+for sibling in changed:
+    broker.deliver_oca(sibling)
+```
+
+For a partial fill of type 1, `broker.apply_oca(trade)` cancels the siblings.
+A full fill cancels them automatically. To delay that outcome, set
+`broker.hold_oca = True` before the full fill, then call
+`broker.apply_oca(trade)` and deliver the changes separately.
 
 ### Incomplete history
 
