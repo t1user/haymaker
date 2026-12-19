@@ -60,3 +60,31 @@ database. No connected experiment is part of acceptance.
 - Report validation commands and outcomes, remaining failures, reproducible
   production issues and unresolved assumptions. Identify any acceptance
   check that remains unverified. Keep proposed production work separate.
+
+## Final verification
+
+At `4c2784c` the 14 direct cases passed first. The five files collected
+and passed 447 cases, up from 432. The wider selection collected and passed
+1,018 cases, up from 990. All 21 cases from ten timing tests also passed
+when each test function ran in a separate pytest process. The two commands
+in the recovery guide passed. Mypy passed on the three packages above.
+Black passed on all 13 changed Python files.
+
+Of the original wider selection, 988 node IDs still run unchanged by name.
+Stage 03 records the two variants replacing the original acknowledgement
+node. Stage 07 records the verified merger of the regular close check.
+The other 28 new IDs cover the direct broker checks, inactive cancellation,
+201 and 202, historical caching, execution before acknowledgement, suspended
+recovery, both roll modes, conflicting status and missing entry status.
+
+The wider run retained opposing owners, manual orders, commissions, identity
+conflicts, mismatch and protection checks, reset, interrupted writes,
+bounded restore and Flex recovery. The broker request and storage bounds
+remain covered. The selected fixtures and entry points use disconnected
+clients and synthetic storage. No connected experiment ran.
+
+The isolated repeated target and both missing final status probes still
+fail on unchanged production code. Stages 06 and 07 give the reproductions
+and distinguish them from the passing recovery cases. The tests cannot
+establish whether IB would deliver these sequences or how long a final
+status could remain outstanding.

@@ -110,19 +110,77 @@ the broker position and execution evidence when investigating a mismatch.
 
 ## Recovery coverage
 
-The test broker returns a local `PendingSubmit` Trade with its order ID.
-Acknowledgement runs on a later loop turn. Tests can hold it to exercise
-rejection, cancellation, a fill before acknowledgement or a disconnected
-session. Book must register the order before the first callback.
+Run the simulator checks and compare events with the installed `ib_insync`
+wrapper from the repository root.
 
-For live fills, the broker appends each execution and emits execution details
-and the Trade fill event before status. The IB status, Trade status and
-terminal events run together. Explicit BAG legs can follow aggregate status.
-For local cancellation requests, IB emits the Trade cancel and status events
-before the IB cancel and status events. The test broker follows this sequence
-and can delay confirmation to allow fills during cancellation.
-Missing evidence tests use independent completed orders and execution history
-after disconnection. They verify one refresh and a stop on unresolved gaps.
+```bash
+.venv/bin/python -m pytest -q tests/test_signal_execution_harness.py
+.venv/bin/python -m pytest -q tests/test_broker_parity.py -k 'wrapper or local_cancellation'
+```
+
+The disconnected wrapper tests establish how the library updates Trades,
+filters duplicates and emits events for the messages supplied. The operator
+has observed execution details before the corresponding fill status. Tests
+use that order for live fills. A simulated delay, missing message or OCA
+outcome cannot establish what IB sends. Follow the
+[offline testing policy](../AGENTS.md#validation) for unresolved questions.
+
+### Broker events and confirmations
+
+`PositionBroker` in `tests/signal_execution_harness.py` tracks working size,
+executions and signed positions independently of Book and the client's Trade
+cache. Compare `broker.positions()` with Book on each concrete Contract.
+A BAG execution moves both expiries once. Build the two details with
+`broker.leg_evidence(spread, old_price)` and deliver each with
+`await broker.deliver_leg(trade, leg)`. Those messages leave the simulated
+positions unchanged.
+
+Submission returns a `PendingSubmit` Trade with an order ID. Set
+`broker.delay_submissions = True` before submission to inspect registration
+before calling `broker.acknowledge(trade)`. For an ordinary fill use
+`await broker.fill(trade)`. To inspect the interval before status, split
+the calls on a working order.
+
+```python
+item = broker.execute(trade, 1, price=100)
+# Synchronous listeners have run. The Trade still shows the previous status.
+broker.report_status(trade)
+await broker.commission(trade, item)
+```
+
+For a working order, `broker.cancelOrder(trade.order)` normally schedules
+confirmation on the next loop turn. Set `broker.delay_cancellations = True`
+first to exercise fills during `PendingCancel`. Call
+`broker.confirm_cancel(trade)` to cancel the remainder. For an automatic
+confirmation, use `assert await wait_for_condition(trade.isDone)` from
+`tests/helpers.py` and check the terminal status.
+
+For a broker OCA outcome, set `broker.hold_oca = True` before the fill. Call
+`broker.apply_oca(trade)` to change the siblings at the broker, then
+`broker.deliver_oca(sibling)` for each returned Trade when the client
+should see the change.
+
+### Incomplete history
+
+For a running Book, call `controller.suspend_broker_work()` before
+simulating a disconnect. Use `broker.offline_fill(trade)` while disconnected.
+The old client sees no callback. Use `broker.reconnect(cached_fills=[])`
+to rebuild the cache before `await controller.sync()`. For a cold start, use
+`session = broker.restarted(cached_fills=[])` with a fresh runtime and
+restore Book from the saved documents. Both paths retain the simulated
+positions and orders. The new cache contains working Trades and no fills.
+
+On the client under test, set `completed_orders` and `execution_history`
+independently before reconciliation. Each defaults to `None` to return
+records derived from broker activity. Use `[]` for an empty response or
+supply just the rows the request should return. A historical execution
+request can populate the cache without replaying live fill events. Check
+`submitted` for duplicate sends even when `trades()` is empty. See
+`test_offline_adjustment_history` for recovery with one execution request
+and `test_missing_entry_status_after_disconnect` for missing terminal
+evidence on both paths.
+
+### Related tests
 
 - `test_book_recovery_boundaries.py` checks interrupted operations,
   revision conflicts, acknowledgement order, drain failure and reset markers.

@@ -338,9 +338,11 @@ a shared Portfolio or make execution models own contract allocation policy.
 
 ## Extension checks
 
-Use the root validation commands and runtime fixtures; test public exports.
+Follow the [offline testing policy and validation commands](../../AGENTS.md#validation).
+Use the shared runtime fixtures and test public exports.
 Cover changed transition matrices, message/connection validation, allocation,
 target supersession, order ownership, duplicate fills/callbacks, orderId/permId
 rebinding, position attribution, OCA, partial/full fills, offline recovery,
 rolling and ACTIVE/NEXT audit boundaries.
-Do not claim complete live safety from the fake broker.
+See [recovery coverage](../../docs/recovery-verification.md#recovery-coverage)
+for broker events, delayed confirmations and restarts.
