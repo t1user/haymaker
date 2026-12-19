@@ -75,7 +75,7 @@ async def test_entry_partial_fill_protection_and_commission_without_blotter(posi
     assert {
         runtime.book.orders.by_id(t.order.orderId).role for t in broker.submitted[1:]
     } == {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
-    await broker.commission(entry, first)
+    await broker.commission(first)
     info = runtime.book.orders.by_id(entry.order.orderId)
     assert info.fills[0].commission_report.commission == 1.25
     assert runtime.book.blotter is None

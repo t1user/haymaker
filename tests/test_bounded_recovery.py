@@ -145,15 +145,16 @@ async def test_many_cycles_release_every_order(position, monkeypatch):
         for cycle in range(20):
             signal.onData(observation(1 if cycle % 2 == 0 else -1))
             entry = broker.submitted[-1]
+            broker.acknowledge(entry)
             first = await broker.fill(entry)
             stop, profit = broker.submitted[-2:]
             retired.extend(
                 weakref.ref(book.orders.by_id(t.order.orderId))
                 for t in (entry, stop, profit)
             )
-            await broker.commission(entry, first)
+            await broker.commission(first)
             last = await broker.fill(stop)
-            await broker.commission(stop, last)
+            await broker.commission(last)
             assert await wait_for_condition(lambda: not book.orders.query(), timeout=3)
             assert not book.orders._bound and not book.orders._by_perm_id
             assert (
@@ -260,7 +261,7 @@ async def test_cancelled_sync_then_cold_restart(
     task = asyncio.create_task(controller.sync())
     await waiting.wait()
     item = await broker.fill(entry)
-    await broker.commission(entry, item)
+    await broker.commission(item)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

@@ -289,7 +289,9 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     key = runtime.contract_registry.contract_spec_key(old)
     for contract, quantity in ((old, 2), (active, 1)):
         model.onData(PositionTarget(contract=contract, target_quantity=quantity))
-        await broker.fill(broker.submitted[-1])
+        entry = broker.submitted[-1]
+        broker.acknowledge(entry)
+        await broker.fill(entry)
     assert book.positions.quantity_for_contract_spec(key) == 3
     assert book.positions.for_contract_spec(key) == {old: 2, active: 1}
     assert read_positions(state_saver) == {old.conId: 2, active.conId: 1}
@@ -337,7 +339,7 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert len(broker.submitted) == count
     for submitted in broker.submitted:
         for item in submitted.fills:
-            await broker.commission(submitted, item)
+            await broker.commission(item)
         assert not len(submitted.filledEvent)
         assert not len(submitted.cancelledEvent)
     assert not book.orders.query()
@@ -367,8 +369,8 @@ async def test_contract_roll_late_leg_details(rolling, state_saver):
     await broker.deliver_leg(combo, second)
     _check_endpoints(rolling, state_saver, 0, 2)
     model.onData(PositionTarget(contract=active, target_quantity=2))
-    await broker.commission(combo, first)
-    await broker.commission(combo, second)
+    await broker.commission(first)
+    await broker.commission(second)
     _check_endpoints(rolling, state_saver, 0, 2)
     assert len(broker.submitted) == 2 and not broker.openTrades()
 
@@ -568,12 +570,12 @@ async def test_restore_rolled_brackets_on_cold_restart(
     )
     entry = broker.submitted[0]
     item = await broker.fill(entry, price=100.15)
-    await broker.commission(entry, item)
+    await broker.commission(item)
     controller.future_roller.roll()
     await settle_events()
     combo = broker.submitted[-1]
     item = await broker.fill(combo, price=spread)
-    await broker.commission(combo, item)
+    await broker.commission(item)
     assert runtime.book.protection.for_signal("alpha").price_adjustment == spread
     original = broker.openTrades()
     assert original[0].order.auxPrice == stop_price
@@ -629,11 +631,11 @@ async def test_restored_target_after_old_expiry_leaves_registry(
     )
     original = runtime.book.targets.for_signal("alpha")
     entry = broker.submitted[0]
-    await broker.commission(entry, await broker.fill(entry))
+    await broker.commission(await broker.fill(entry))
     controller.future_roller.roll()
     await settle_events()
     combo = broker.submitted[-1]
-    await broker.commission(combo, await broker.fill(combo))
+    await broker.commission(await broker.fill(combo))
     await settle_events()
     registry = ContractRegistry()
     registry.register_contract_spec(ibi.Future("ES", exchange="CME"))
@@ -1017,7 +1019,7 @@ async def _open_group(rolling, quantities=(5, -2)):
         )
         entry = broker.submitted[-1]
         item = await broker.fill(entry, price=100)
-        await broker.commission(entry, item)
+        await broker.commission(item)
     assert await controller.sync() is SyncOutcome.OK
     return models
 
@@ -1161,7 +1163,7 @@ async def test_group_price_and_endpoints_across_restart(
     _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
     _check_transfers(rolling, quantities, spread, ids)
     for item in combo.fills:
-        await broker.commission(combo, item)
+        await broker.commission(item)
     await controller._extra_sync
     assert not controller._trading_disabled
     rolling = restart_group(rolling)
@@ -1224,7 +1226,7 @@ async def test_group_transfer_restarts_at_saved_cursor(
     await broker.fill(combo, price=1.5, settle=pause != "balanced")
     if pause == "balanced":
         controller.suspend_broker_work()
-    await broker.commission(combo, combo.fills[0])
+    await broker.commission(combo.fills[0])
     _check_endpoints(rolling, state_saver, 4, 2)
     assert runtime.book.orders.by_id(combo.order.orderId) is None
     state = runtime.book.rolls.for_signal("alpha")
@@ -1307,11 +1309,13 @@ async def test_group_recover_missing_leg(
     _check_transfers(rolling, quantities, 1.5 * direction, ids)
     assert len(_spreads(session)) == 1 and len(session.submitted) == 17
     assert not fresh.book.blotter.blotter
-    await session.commission(combo, first)
+    await session.commission(first)
     _check_endpoints(rolling, state_saver, 4, destination)
     assert not fresh.book.blotter.blotter
-    await session.commission(combo, second)
-    await session.commission(combo, second)
+    await session.commission(second)
+    await session.commission(second)
+    # A completed spread can lack a Trade in the new client's cache.
+    assert await restarted.sync() is SyncOutcome.OK
     _check_endpoints(rolling, state_saver, 4, destination)
     assert len(session.submitted) == 17
     (row,) = fresh.book.blotter.blotter
@@ -1553,12 +1557,12 @@ async def test_group_late_callback_and_fees_belong_to_previous_generation(
     assert state.reference_price is None
     broker.execDetailsEvent.emit(first, item)
     roller.executor.onRollFilledEvent(first, state.series_key)
-    await broker.commission(first, item)
-    await broker.commission(first, item)
+    await broker.commission(item)
+    await broker.commission(item)
     assert runtime.book.rolls.for_signal("alpha") == state
     _check_endpoints(rolling, state_saver, 4, 2)
     item = await broker.fill(second, price=-0.5)
-    await broker.commission(second, item)
+    await broker.commission(item)
     await controller._extra_sync
     assert runtime.book.positions.by_contract() == {old: 4, active: -1, next_: 3}
     assert len(_spreads(broker)) == 2
@@ -2338,7 +2342,7 @@ async def test_partial_entry_protected_before_new_target_during_write(
     model.onData(opening)
     (entry,) = broker.submitted
     item = await broker.fill(entry, 1)
-    await broker.commission(entry, item)
+    await broker.commission(item)
     entered, release = Event(), Event()
     write = order_saver.replace_book
 

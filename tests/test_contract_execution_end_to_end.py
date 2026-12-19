@@ -291,7 +291,7 @@ async def test_pending_order_registered_before_acknowledgement(contract_executio
     assert broker.submitted[1].order.totalQuantity == 1
 
 
-async def test_execution_before_acknowledgement(contract_execution):
+async def test_execution_before_acknowledgement(contract_execution, monkeypatch):
     runtime, broker, portfolio, model, _ = contract_execution
     broker.delay_submissions = True
     portfolio.onData(signal("alpha", 101, 2))
@@ -307,7 +307,12 @@ async def test_execution_before_acknowledgement(contract_execution):
     assert trade.orderStatus.status == "Filled"
     assert runtime.book.orders.by_id(trade.order.orderId) is record
     assert runtime.book.orders.by_perm_id(item.execution.permId) is record
-    await broker.commission(trade, item)
+    await broker.commission(item)
+    # Without openOrder the wrapper can cache the fee but cannot emit it.
+    assert item.commissionReport.commission == 1.25
+    assert runtime.book.orders.by_id(trade.order.orderId) is record
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    assert await runtime.controller.sync()
     assert runtime.book.orders.by_id(trade.order.orderId) is None
     assert runtime.book.positions.filled_quantity(trade.contract) == 2
     assert broker.submitted == [trade]

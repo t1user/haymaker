@@ -50,7 +50,7 @@ async def test_execution_identity_and_order_numbers(broker, future):
     item = await broker.fill(first, 1)
     key = item.execution.execId
     broker.execute(first, 1, exec_id=key)
-    await broker.commission(first, item)
+    await broker.commission(item)
     assert first.fills == [item] and broker.quantities == {future: 1}
     broker.set_cached_trades([])
     assert not broker.trades() and broker.submitted == [first]
@@ -179,9 +179,39 @@ async def test_offline_execution_is_independent_of_session_evidence(broker, futu
     assert not session.trades() and not session.fills()
     (completed,) = await session.reqCompletedOrdersAsync(False)
     assert completed.isDone() and not completed.fills
+    assert completed.order.orderId == 0 and completed.order.filledQuantity == 3
+    assert completed.orderStatus.status == "Filled"
+    assert session.trades() == [completed]
+    assert session.wrapper.permId2Trade[last.execution.permId] is completed
     session.completed_orders = []
     assert not await session.reqCompletedOrdersAsync(False)
     session.execution_history = [last]
     assert [f.execution for f in await session.reqExecutionsAsync()] == [last.execution]
     assert len(session.fills()) == len(session.submitted) == 1
     assert session.quantities == {future: 3}
+
+
+async def test_late_fee_uses_current_session_fill_and_trade(broker, future):
+    order = broker.placeOrder(future, ibi.MarketOrder("BUY", 3))
+    broker.acknowledge(order)
+    original = await broker.fill(order, 1)
+    broker.offline_cancel(order)
+    session = broker.restarted(cached_fills=[original])
+    (cached,) = session.fills()
+    seen = []
+    session.commissionReportEvent += lambda t, f, r: seen.append((t, f))
+    await session.commission(original)
+    assert not seen and not original.commissionReport.execId
+    assert cached.commissionReport.execId == original.execution.execId
+    assert cached.commissionReport.commission == 1.25
+
+    (completed,) = await session.reqCompletedOrdersAsync(False)
+    assert completed.order.filledQuantity == 1
+    status = completed.orderStatus
+    assert status.status == "Cancelled"
+    assert (status.filled, status.remaining, status.avgFillPrice) == (0, 0, 0)
+    await session.commission(original)
+    assert len(seen) == 1
+    trade, fill = seen[0]
+    assert trade is completed and fill is cached
+    assert not original.commissionReport.execId

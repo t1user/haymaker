@@ -147,7 +147,7 @@ async def test_offline_entry_recovers_weighted_price_before_remediation(
     assert stop.order.totalQuantity == take_profit.order.totalQuantity == 3
     assert stop.order.ocaGroup == take_profit.order.ocaGroup
     recovered = fresh.book.orders.by_id(1)
-    assert recovered.trade.orderStatus.avgFillPrice == 101
+    assert fresh.book.protection.for_signal("alpha").entry_price == 101
     assert len(recovered.fills) == 2
     assert (
         recovered.position_id == fresh.book.positions._for_signal("alpha").position_id
@@ -244,8 +244,8 @@ async def test_commissions_survive_suspended_broker_work_and_restart(
     first = await broker.fill(trade, 1)
     second = await broker.fill(trade, 2 if terminal else 1)
     runtime.controller.suspend_broker_work()
-    await broker.commission(trade, first)
-    await broker.commission(trade, second)
+    await broker.commission(first)
+    await broker.commission(second)
     fresh, _, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
     assert (fresh.book.orders.by_id(trade.order.orderId) is None) == terminal
@@ -333,7 +333,7 @@ async def test_missing_stop_exit_cannot_reverse_exposure(
     assert close.order.ocaGroup == take_profit.order.ocaGroup
     winning, other = (close, take_profit) if winner == "close" else (take_profit, close)
     item = await replacement.fill(winning)
-    await replacement.commission(winning, item)
+    await replacement.commission(item)
     assert other.orderStatus.status == ibi.OrderStatus.Cancelled
     assert replacement.positions() == []
     await fresh.book.close()
@@ -373,7 +373,7 @@ async def test_partial_emergency_close_requires_review(
     assert await controller.run() is SyncOutcome.FAILED
     close = session.submitted[-1]
     item = await session.fill(close, 1)
-    await session.commission(close, item)
+    await session.commission(item)
     if cancel:
         session.confirm_cancel(close)
     cold, next_session, restarted, model = restart_entry(fresh, session)
@@ -476,7 +476,7 @@ async def test_recovery_between_leg_submissions(
         position_id=state.position_id,
     )
     for item in broker.submitted[0].fills:
-        await broker.commission(broker.submitted[0], item)
+        await broker.commission(item)
     assert order_saver.store["orders"][1]["terminated"]
     assert runtime.book.orders.by_id(1) is None
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
@@ -527,6 +527,8 @@ async def test_closed_position_is_not_protected_again(entry_path, restart_entry)
         signal_key="alpha",
         position_id=state.position_id,
     )
+    # Completed history identifies this close by permId after the disconnect.
+    broker.acknowledge(close)
     broker.offline_fill(close)
     fresh, replacement, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.OK
@@ -559,7 +561,7 @@ async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_s
     broker.confirm_cancel(broker.submitted[1])
     await settle_events()
     for item in broker.submitted[0].fills:
-        await broker.commission(broker.submitted[0], item)
+        await broker.commission(item)
     assert order_saver.store["orders"][1]["terminated"]
     assert runtime.book.orders.by_id(1) is None
     assert order_saver.store["orders"][2]["terminated"]
@@ -732,7 +734,7 @@ async def test_initial_brackets_without_resident_entry(
     await broker.fill(entry, 2, price=106, settle=False)
     runtime.controller.suspend_broker_work()
     for item in broker.submitted[0].fills:
-        await broker.commission(broker.submitted[0], item)
+        await broker.commission(item)
     assert order_saver.store["orders"][1]["terminated"]
     assert runtime.book.orders.by_id(1) is None
     fresh, replacement, controller, model = restart_entry(runtime, broker)
@@ -761,7 +763,7 @@ async def test_custom_trade_extraction_requires_resident_entry(
     runtime, broker, _, _ = entry_path
     await account_before_suspension(runtime, broker)
     for item in broker.submitted[0].fills:
-        await broker.commission(broker.submitted[0], item)
+        await broker.commission(item)
     assert order_saver.store["orders"][1]["terminated"]
     assert runtime.book.orders.by_id(1) is None
     _, replacement, _, model = restart_entry(runtime, broker)
@@ -789,7 +791,7 @@ async def test_restore_original_terms_after_eviction(
     model.stop = stop
     (entry,) = broker.submitted
     item = await broker.fill(entry, price=100)
-    await broker.commission(entry, item)
+    await broker.commission(item)
     assert not runtime.book.orders.by_id(1)
     original = [replace(t.order) for t in broker.submitted[1:]]
     if missing != "profit":
@@ -1105,7 +1107,7 @@ async def test_bracket_options(entry_path, expected, saved, monkeypatch):
     fill = await broker.fill(entry, price=100, settle=not saved)
     if saved:
         runtime.controller.suspend_broker_work()
-    await broker.commission(entry, fill)
+    await broker.commission(fill)
     if saved:
         assert runtime.book.orders.by_id(1) is None
         model.recover_protection()
@@ -1144,7 +1146,7 @@ async def test_partial_cancellation_restart_and_late_fee(
     entry = broker.submitted[0]
     item = await broker.fill(entry, 1)
     if paid:
-        await broker.commission(entry, item)
+        await broker.commission(item)
     # Cancellation occurs while disconnected. Only completed history knows.
     broker.offline_cancel(entry, "ApiCancelled")
     order_saver.round_trip_bson()
@@ -1162,7 +1164,9 @@ async def test_partial_cancellation_restart_and_late_fee(
     assert await again.run() is SyncOutcome.OK
     if not paid:
         assert restored.book.orders.by_id(1).partial_entry_finalized
-        await final.commission(final.submitted[0], item)
+        await final.commission(item)
+        assert await again.sync() is SyncOutcome.OK
+        assert restored.book.orders.by_id(1) is None
     assert not restored.book.positions.by_contract()
     assert not restored.book.orders.outstanding_adjustments()
     assert len(final.submitted) == 3

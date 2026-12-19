@@ -317,13 +317,20 @@ and distinguish pre-existing failures from regressions.
   protection inputs, preserving the direction block. Keep position and exit IDs
   in current state until confirmed cancellations and a fresh comparison. Resume
   flat until a new target. Require cancellation confirmation for unknown orders.
-- For this broker, live execution details arrive before the corresponding
-  fill status, as observed in the operator's logs. Do not introduce live
-  signal logic or tests that withhold an execution while delivering its
-  fill status. Revisit only with contrary broker evidence. Offline recovery
-  and incomplete history still require execution reconciliation. Use detached
-  completed orders and execution history to test gaps. BAG leg details can
-  arrive after the aggregate Filled status.
+- Use `Trade.isDone()` for the broker order lifecycle. Require broker
+  confirmation of cancellation. Account executions immediately, even while
+  the Trade is working. Derive executed quantity and price from the accepted
+  executions. Book owns positions and reconciliation compares them with IB
+  per concrete Contract. A matching net cannot establish an order's status.
+  Keep the original Trade for audit and recovery of missed evidence. Never
+  synthesize status or require status quantities to agree at every callback.
+- Assume normal delivery while connected. The operator's logs show execution
+  details before the corresponding fill status. Preserve that interval.
+  Avoid live logic or tests based on arbitrary missing or reversed callbacks
+  without contrary broker evidence. BAG leg details can arrive after the
+  aggregate Filled status. Handle disconnects and incomplete history in
+  reconciliation. Completed Trades can lack status quantities and prices.
+  A commission can update a cached Fill without emitting a live event.
 - Account synchronously on execution, status, modification and commission events.
   Eventkit schedules awaitable listeners separately and cannot catch their later
   exceptions through the event error handler. Keep broker work outside accounting.

@@ -119,10 +119,10 @@ wrapper from the repository root.
 ```
 
 The disconnected wrapper tests establish how the library updates Trades,
-filters duplicates and emits events for the messages supplied. The operator
-has observed execution details before the corresponding fill status. Tests
-use that order for live fills. A simulated delay, missing message or OCA
-outcome cannot establish what IB sends. Follow the
+filters duplicates and emits events for the messages supplied. Follow the
+[order lifecycle and accounting rules](../AGENTS.md#book-controller-and-recovery-safety)
+for connected sessions. A simulated delay, missing message or OCA outcome
+cannot establish what IB sends. Follow the
 [offline testing policy](../AGENTS.md#validation) for unresolved questions.
 
 ### Broker events and confirmations
@@ -145,8 +145,14 @@ the calls on a working order.
 item = broker.execute(trade, 1, price=100)
 # Synchronous listeners have run. The Trade still shows the previous status.
 broker.report_status(trade)
-await broker.commission(trade, item)
+await broker.commission(item)
 ```
+
+The wrapper looks up a commission by execution ID. A live callback also
+requires a Trade registered under the permanent ID. For ordinary live fee
+delivery, let the submission acknowledgement run or call
+`broker.acknowledge(trade)` before execution. If the wrapper only updates
+the cached Fill, use normal reconciliation to recover the fee.
 
 For a working order, `broker.cancelOrder(trade.order)` normally schedules
 confirmation on the next loop turn. Set `broker.delay_cancellations = True`
@@ -173,8 +179,14 @@ positions and orders. The new cache contains working Trades and no fills.
 On the client under test, set `completed_orders` and `execution_history`
 independently before reconciliation. Each defaults to `None` to return
 records derived from broker activity. Use `[]` for an empty response or
-supply just the rows the request should return. A historical execution
-request can populate the cache without replaying live fill events. Check
+supply just the rows the request should return. The installed wrapper builds
+completed Trades and registers previously unseen permanent IDs. By default
+the simulator supplies `Order.filledQuantity` and `Order.permId`. The wrapper
+leaves the status quantities and average price at their defaults. Check
+accounted executions and resulting orders for economic outcomes.
+
+A historical execution request can populate the cache without replaying
+live fill events. Check
 `submitted` for duplicate sends even when `trades()` is empty. See
 `test_offline_adjustment_history` for recovery with one execution request
 and `test_missing_entry_status_after_disconnect` for missing terminal
