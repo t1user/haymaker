@@ -47,6 +47,7 @@ from .positions import (
     PositionStore,
     ProtectionStore,
     ProtectionState,
+    sum_quantities,
 )
 from .targets import ContractTarget, TargetStore, ContractExecutionState
 from .rolls import (
@@ -1014,12 +1015,12 @@ class Book:
 
         state = self.positions._for_signal(signal_key)
         quantity = state.filled_quantity if state is not None else 0.0
-        working = sum(
+        working = (
             info.signed_working_quantity
             for info in self.orders.active(signal_key=signal_key)
             if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT"}
         )
-        return quantity + working
+        return sum_quantities((quantity, *working))
 
     def create_signal_position(
         self,
@@ -1187,7 +1188,7 @@ class Book:
                 or not 0 < shares <= remaining
             ):
                 raise ValueError("Invalid manual close execution")
-            remaining -= shares
+            remaining = sum_quantities((remaining, -shares))
 
     def _after_manual_fill(self, info: OrderInfo, record: FillRecord) -> None:
         close = self.safety.for_contract(record.contract)
@@ -1283,7 +1284,7 @@ class Book:
                     self.positions._after_fill(info, record, roll_exit=roll_exit)
                 )
         elif info.contract_spec_key:
-            delta = sum(
+            delta = sum_quantities(
                 fill_direction(record) * record.execution.shares for record in records
             )
             self.targets._move(info.contract_spec_key, {info.trade.contract: delta})
@@ -1354,7 +1355,9 @@ class Book:
             ):
                 raise ValueError("Review Flex ownership or previous correction")
             if info.role in {"STOP_LOSS", "TAKE_PROFIT", "CLOSE"}:
-                delta = sum(fill_direction(r) * r.execution.shares for r in additions)
+                delta = sum_quantities(
+                    fill_direction(r) * r.execution.shares for r in additions
+                )
                 if delta * state.filled_quantity >= 0 or abs(delta) > abs(
                     state.filled_quantity
                 ):

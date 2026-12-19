@@ -645,14 +645,36 @@ def test_late_commission_updates_normalized_fill_evidence(book):
     )
 
 
-def test_opposing_logical_positions_reconcile_to_broker_net(book):
+@pytest.mark.parametrize("batch", [False, True])
+def test_fractional_contract_fills_match_execution_totals(book, batch):
+    current = trade(quantity=0.3)
+    current.contract = ibi.Stock("TEST", conId=1, exchange="SMART", currency="USD")
+    info = book.save_order(
+        order_info(current, signal_key=None, role="TARGET_ADJUSTMENT")
+    )
+    fills = [fill(current, exec_id=str(size), quantity=size) for size in (0.1, 0.2)]
+    if batch:
+        current.orderStatus.status = "Filled"
+        book.recover_terminal_executions(info, fills)
+    else:
+        for item in fills:
+            book.apply_fill(current, item)
+    assert (
+        book.positions.filled_quantity(current.contract)
+        == info.executed_quantity
+        == 0.3
+    )
+
+
+@pytest.mark.parametrize(("long", "short", "net"), [(2, -1, 1), (0.3, -0.1, 0.2)])
+def test_opposing_logical_positions_reconcile_to_broker_net(book, long, short, net):
     first = replace_signal_state(
         signal_execution_state(
             signal_key="long",
             execution_model_name="one",
             contract=contract(),
         ),
-        filled_quantity=2,
+        filled_quantity=long,
     )
     second = replace_signal_state(
         signal_execution_state(
@@ -660,13 +682,13 @@ def test_opposing_logical_positions_reconcile_to_broker_net(book):
             execution_model_name="two",
             contract=contract(),
         ),
-        filled_quantity=-1,
+        filled_quantity=short,
     )
     book._update_signal_state(first)
     book._update_signal_state(second)
 
-    assert book.positions.filled_quantity(contract()) == 1
-    assert book.positions.by_contract() == {contract(): 1}
+    assert book.positions.filled_quantity(contract()) == net
+    assert book.positions.by_contract() == {contract(): net}
 
 
 def test_effective_quantity_includes_unfilled_working_order(book):

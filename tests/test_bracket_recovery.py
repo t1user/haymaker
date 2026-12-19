@@ -4,6 +4,7 @@ from runtime_helpers import replace_signal_state
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import ib_insync as ibi
@@ -171,6 +172,55 @@ async def test_recover_after_fill_accounted_but_callback_missed(
     assert len(replacement.submitted) == 3
     assert replacement.submitted[1].order.auxPrice == 93
     assert fresh.book.positions._for_signal("alpha").filled_quantity == 3
+
+
+async def test_fractional_execution_split_installs_full_stop(
+    atom_runtime, controller, monkeypatch
+):
+    ib = controller.ib
+    ib.wrapper.clientId = 0
+    monkeypatch.setattr(ib.client, "placeOrder", Mock())
+    monkeypatch.setattr(ib.client, "getReqId", Mock(side_effect=[1, 2]))
+    stock = ibi.Stock("TEST", conId=789, exchange="SMART", currency="USD")
+    atom_runtime.contract_registry.details.data[stock] = Mock(
+        minTick=0.01, is_open=Mock(return_value=True)
+    )
+    model = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
+    model.accept(
+        PositionTarget(
+            signal_key="alpha",
+            contract=stock,
+            target_quantity=0.3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    wrapper = ib.wrapper
+    wrapper.lastTime = datetime.now(timezone.utc)
+    wrapper.orderStatus(1, "Submitted", 0, 0.3, 0, 101, 0, 0, 0, "")
+    for shares, filled, remaining in [(0.1, 0.1, 0.2), (0.2, 0.3, 0)]:
+        execution = ibi.Execution(
+            orderId=1,
+            permId=101,
+            execId=str(filled),
+            time=wrapper.lastTime,
+            side="BOT",
+            shares=shares,
+            price=100,
+        )
+        wrapper.execDetails(-1, stock, execution)
+        status = "Submitted" if remaining else "Filled"
+        wrapper.orderStatus(1, status, filled, remaining, 100, 101, 0, 100, 0, "")
+        await settle_events()
+        assert atom_runtime.book.effective_quantity("alpha") == 0.3
+
+    assert not controller._trading_disabled
+    assert atom_runtime.book.positions.filled_quantity(stock) == 0.3
+    assert atom_runtime.book.protection.for_signal("alpha").entry_price == 100
+    _, stop = ib.trades()
+    assert stop.order.orderType == "STP"
+    assert stop.order.totalQuantity == 0.3
+    assert stop.order.auxPrice == 90
 
 
 async def test_live_duplicate_completion_uses_accounted_price(entry_path):

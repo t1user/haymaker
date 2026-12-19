@@ -12,6 +12,7 @@ import ib_insync as ibi
 from ...base import Atom
 from ...enums import ExecutionMode
 from ...book import RollState, ContractTarget
+from ...book.positions import sum_quantities
 from ...misc import action, sign
 from ...validators import non_empty_string, order_field_validator, qualified_contract
 from ..messages import PositionTarget, StandardOrderRole
@@ -223,7 +224,7 @@ class SerialTargetExecutionModel(ExecutionModel):
             return
         key = self.book.targets.contract_spec_key(contract)
         held = self.book.positions.for_contract_spec(key)
-        delta = state.target_quantity - held.get(contract, 0)
+        delta = sum_quantities((state.target_quantity, -held.get(contract, 0)))
         if not delta:
             self._notify_target_reached(
                 PositionTarget(

@@ -25,6 +25,7 @@ from .positions import (
     SignalTarget,
     encode_positions,
     decode_positions,
+    sum_quantities,
 )
 from .persistence import utc_now, PersistenceWriter
 
@@ -204,7 +205,9 @@ class TargetStore:
         positions = dict(state.positions)
         for contract, delta in deltas.items():
             previous = positions.get(contract.conId)
-            quantity = (previous.filled_quantity if previous else 0) + delta
+            quantity = (
+                sum_quantities((previous.filled_quantity, delta)) if previous else delta
+            )
             if quantity:
                 positions[contract.conId] = Position(
                     contract=contract, filled_quantity=quantity

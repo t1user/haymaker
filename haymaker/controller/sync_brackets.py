@@ -11,7 +11,12 @@ import ib_insync as ibi
 
 from haymaker.book import OrderInfo, SignalPosition
 from haymaker.book.orders import EMERGENCY_CLOSE
-from haymaker.book.positions import STOP_TYPES, compatible_exits, exit_covers_position
+from haymaker.book.positions import (
+    STOP_TYPES,
+    compatible_exits,
+    exit_covers_position,
+    sum_quantities,
+)
 from haymaker.components.messages import StandardOrderRole
 
 if TYPE_CHECKING:
@@ -124,7 +129,7 @@ class BracketSync:
 
     def _position_is_protected(self, contract: ibi.Contract, quantity: float) -> bool:
         action = "SELL" if quantity > 0 else "BUY"
-        protected = sum(
+        protected = sum_quantities(
             self._stop_remaining(trade)
             for trade in self.controller.ib.openTrades()
             if trade.contract == contract

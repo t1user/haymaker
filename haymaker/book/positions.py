@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal, TYPE_CHECKING
 from uuid import uuid4
@@ -29,6 +30,11 @@ from .orders import EMERGENCY_CLOSE, FillRecord, OrderInfo, fill_direction
 if TYPE_CHECKING:
     from .rolls import RollStore
     from .targets import ContractExecutionState
+
+
+def sum_quantities(quantities: Iterable[float]) -> float:
+    """Sum signed quantities in decimal, as Book does for execution totals."""
+    return float(sum(Decimal(str(quantity)) for quantity in quantities))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -128,7 +134,8 @@ def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
     size = abs(state.filled_quantity)
     lagging = (
         status.remaining > size
-        and status.filled + status.remaining == info.trade.order.totalQuantity
+        and sum_quantities((status.filled, status.remaining))
+        == info.trade.order.totalQuantity
     )
     return (
         info.signal_key == state.signal_key
@@ -387,7 +394,8 @@ class SignalExecutionState:
     ) -> SignalExecutionState:
         """Apply a new execution already deduplicated by its order."""
         old_quantity = self.filled_quantity
-        quantity = old_quantity + record.execution.shares * fill_direction(record)
+        delta = record.execution.shares * fill_direction(record)
+        quantity = sum_quantities((old_quantity, delta))
         blocked = self.blocked_direction
         protective = info.role in {"STOP_LOSS", "TAKE_PROFIT"}
         protective_exit = quantity == 0 and protective
@@ -653,7 +661,7 @@ class PositionStore:
 
     def quantity_for_contract_spec(self, contract_spec_key: str) -> float:
         """Sum signed holdings across one contract specification's expiries."""
-        return sum(self.for_contract_spec(contract_spec_key).values(), 0.0)
+        return sum_quantities(self.for_contract_spec(contract_spec_key).values())
 
     def filled_quantity(self, contract: ibi.Contract) -> float:
         """Return net filled exposure for one concrete conId."""
@@ -661,13 +669,13 @@ class PositionStore:
 
     def by_contract(self) -> dict[ibi.Contract, float]:
         """Sum current owners, substituting physical movements during signal rolls."""
-        totals: defaultdict[ibi.Contract, float] = defaultdict(float)
+        quantities: defaultdict[ibi.Contract, list[float]] = defaultdict(list)
         for owner in self._contracts.values():
             for held in owner.positions.values():
-                totals[held.contract] += held.filled_quantity
+                quantities[held.contract].append(held.filled_quantity)
         for state in self._signals.values():
             if state.contract is not None and state.filled_quantity:
-                totals[state.contract] += state.filled_quantity
+                quantities[state.contract].append(state.filled_quantity)
         for roll in self._rolls.active_signal():
             for participant in roll.participants:
                 # Subtract only the starting quantity on the logical Contract.
@@ -678,11 +686,15 @@ class PositionStore:
                     and current.contract is not None
                     and current.position_id in (None, participant.position_id)
                 ):
-                    totals[current.contract] -= participant.filled_quantity
-                totals[roll.old_contract] += participant.filled_quantity
-            totals[roll.old_contract] += roll.old_movement
-            totals[roll.new_contract] += roll.new_movement
-        return {contract: quantity for contract, quantity in totals.items() if quantity}
+                    quantities[current.contract].append(-participant.filled_quantity)
+                quantities[roll.old_contract].append(participant.filled_quantity)
+            quantities[roll.old_contract].append(roll.old_movement)
+            quantities[roll.new_contract].append(roll.new_movement)
+        return {
+            contract: total
+            for contract, values in quantities.items()
+            if (total := sum_quantities(values))
+        }
 
     def blocked_direction(self, signal_key: str) -> Literal[-1, 1] | None:
         """Return the persisted stopped direction for a signal."""

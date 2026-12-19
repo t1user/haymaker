@@ -204,6 +204,20 @@ def test_serial_model_submits_absolute_adjustment(execution_runtime):
     assert model.book.orders.by_id(1).role == StandardOrderRole.TARGET_ADJUSTMENT
 
 
+async def test_serial_adjustment_submits_exact_fractional_remainder(execution_runtime):
+    _, controller, trader = execution_runtime
+    stock = ibi.Stock("TEST", conId=1, exchange="SMART", currency="USD")
+    model = SerialTargetExecutionModel(name="serial")
+    model.onData(PositionTarget(contract=stock, target_quantity=0.1))
+    await apply_fill(controller, trader.trades[0], 0.1)
+    model.onData(PositionTarget(contract=stock, target_quantity=0.3))
+    _, adjustment = trader.trades
+    assert adjustment.order.totalQuantity == 0.2
+    await apply_fill(controller, adjustment, 0.2, exec_id="exec-2")
+    assert model.book.positions.filled_quantity(stock) == 0.3
+    assert len(trader.trades) == 2
+
+
 def test_serial_updates_one_concrete_target_while_its_order_is_active(
     execution_runtime,
 ):

@@ -652,14 +652,16 @@ An unfinished roll handles its own exits. A full protective exit sets the
 target to zero and blocks re-entry in that direction for lock-aware processors.
 An older mismatch without new fill evidence still requires review.
 
-A working partial entry keeps its original order and target. If IB confirms
-cancellation of the remainder, Controller compares the fills and held quantity
-with fresh broker positions. Book saves the signed quantity and weighted
-entry price, reducing the original target to the quantity held. Book preserves
-the decision timestamp to the microsecond across restarts. The model accepts
-newer targets while Book saves the entry. It waits for confirmation and
-installs protection before acting on a close, reversal or waiting roll.
-A closed position receives no new brackets.
+A working partial entry keeps its original order and target. On reconnect,
+Book checks cached executions before releasing a cancelled entry's position
+ID and protection inputs. A completed Trade can omit those executions.
+If IB confirms cancellation of the remainder, Controller compares the fills
+and held quantity with fresh broker positions. Book saves the signed quantity
+and weighted entry price, reducing the original target to the quantity held.
+Book preserves the decision timestamp to the microsecond across restarts.
+The model accepts newer targets while Book saves the entry. It waits for
+confirmation and installs protection before acting on a close, reversal or
+waiting roll. A closed position receives no new brackets.
 
 Missing entry evidence, ambiguous orders, unknown Contract ticks or a failed
 stop submission can prevent initial installation. If initial recovery fails
@@ -1087,7 +1089,9 @@ Book and Controller ownership
 targets, saved protection inputs, rolls and optional blotter access. The
 :doc:`terminology` reference distinguishes their scopes. Both execution families
 read signed quantities from current execution owners. Opposite signals can net
-to zero without losing their individual attribution.
+to zero without losing their individual attribution. Book uses decimal
+arithmetic to add fractional fills and returns quantities as floats.
+For example, fills of 0.1 and 0.2 together satisfy a target of 0.3.
 
 .. code-block:: python
 
@@ -1192,11 +1196,13 @@ completed Trade can omit the order ID, size or reference. A unique accepted
 permanent ID can identify the resident order for recovery. Book preserves
 the broker fields it receives. Cancellation requires the ID on the broker
 Order.
+
 ``Controller.modify()`` records the requested quantity when the local send
 succeeds. With a copied Order, the cached Trade can still show the previous
 size until the broker updates it. A local Modify event alone cannot change
 the instruction. While a protective order's size or side is disputed,
 Controller refuses increases to OPEN and TARGET_ADJUSTMENT orders.
+
 ``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
 ``execution_totals()`` gives the executed quantity and weighted price from
 accepted executions. The price is ``None`` without an execution basis.

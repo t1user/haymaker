@@ -1017,22 +1017,26 @@ def test_bracket_sync_requires_stop_but_not_take_profit(
     assert bool(sync.missing_brackets) is missing
 
 
+@pytest.mark.parametrize(("quantity", "sizes"), [(1, [1]), (0.8, [0.1, 0.7])])
 def test_bracket_sync_does_not_report_protected_broker_position(
-    controller_runtime,
+    controller_runtime, quantity, sizes
 ):
     _, controller, _ = controller_runtime
-    protected = ibi.Trade(
-        contract=contract(),
-        order=ibi.StopOrder("SELL", 1, stopPrice=100),
-        orderStatus=ibi.OrderStatus(
-            status=ibi.OrderStatus.Submitted,
-            remaining=1,
-        ),
-    )
+    stock = ibi.Stock("TEST", conId=1, exchange="SMART", currency="USD")
+    protected = [
+        ibi.Trade(
+            contract=stock,
+            order=ibi.StopOrder("SELL", size, stopPrice=100),
+            orderStatus=ibi.OrderStatus(
+                status=ibi.OrderStatus.Submitted, remaining=size
+            ),
+        )
+        for size in sizes
+    ]
     controller.ib.positions = Mock(
-        return_value=[ibi.Position("DU123", contract(), 1, 100)]
+        return_value=[ibi.Position("DU123", stock, quantity, 100)]
     )
-    controller.ib.openTrades = Mock(return_value=[protected])
+    controller.ib.openTrades = Mock(return_value=protected)
 
     assert BracketSync(controller).exposed_positions == []
 
