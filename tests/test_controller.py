@@ -54,6 +54,8 @@ from haymaker.trader import Trader
         {"position_id": 5},
         {"params": []},
         {"params": [1]},
+        {"params": {"metadata": {"nested": {"Order": 1}}}},
+        {"params": {"metadata": {"value": 2**64}}},
     ],
 )
 def test_invalid_submission_metadata_never_reaches_broker(controller_runtime, metadata):
@@ -65,6 +67,15 @@ def test_invalid_submission_metadata_never_reaches_broker(controller_runtime, me
             submit(contract(), ibi.MarketOrder("BUY", 1), **options)
     assert trader.trades == []
     assert runtime.book.orders.query() == ()
+
+
+def test_invalid_order_evidence_never_reaches_broker(controller_runtime):
+    _, controller, trader = controller_runtime
+    for submit in (controller.trade, controller._submit_registered_trade):
+        order = ibi.MarketOrder("BUY", 1, filledQuantity=2)
+        with pytest.raises(ValueError, match="Invalid filled quantity"):
+            submit(contract(), order, role="OPEN", execution_model_name="brackets")
+    assert not trader.trades
 
 
 def test_health_checks_isolate_callables_and_reset_after_recovery(controller, caplog):
@@ -2996,15 +3007,10 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
         asyncio.get_running_loop().call_soon(result.filledEvent.emit, result)
         return result
 
-    def modify(contract, order):
-        result = trader.trades[-1]
-        result.order = order
-        runtime.ib.orderModifyEvent.emit(result)
-        return result
-
     monkeypatch.setattr(order_saver, "save", stalled_save)
     monkeypatch.setattr(trader, "trade", send)
-    monkeypatch.setattr(trader, "modify", modify, raising=False)
+    monkeypatch.setattr(runtime.ib.client, "placeOrder", Mock())
+    monkeypatch.setattr(trader, "modify", Trader(runtime.ib).modify, raising=False)
     try:
         result = controller.trade(
             contract(),
@@ -3019,10 +3025,12 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
         assert await wait_for_condition(started.is_set)
         assert await wait_for_condition(lambda: callback.called)
         callback.assert_called_once_with(result)
+        runtime.ib.wrapper.clientId = result.order.clientId
+        runtime.ib.wrapper.trades[result.order.clientId, result.order.orderId] = result
         amended = deepcopy(result.order)
         amended.totalQuantity = 2
         assert controller.modify(result.contract, amended) is result
-        assert info.signed_total_quantity == 2
+        assert info.signed_total_quantity == 2 and not controller._trading_disabled
         result.order.totalQuantity = 3
         runtime.ib.orderModifyEvent.emit(result)
         assert info.orderRef == result.order.orderRef == seen[0]

@@ -20,6 +20,7 @@ from haymaker import misc
 from haymaker.base import Atom
 from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
+from haymaker.book.metadata import DecisionMetadata
 from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import (
     OrderAttribution,
@@ -861,15 +862,7 @@ class Controller(Atom):
         if role == StandardOrderRole.OPEN and self._new_position_lock:
             log.debug("New-position lock suppressed trade for %s", signal_key)
             return None
-        if (
-            role
-            in {
-                StandardOrderRole.OPEN,
-                StandardOrderRole.TARGET_ADJUSTMENT,
-                StandardOrderRole.ROLL,
-            }
-            and self.book.orders.disputed_protection() is not None
-        ):
+        if self._blocked_by_protection(role):
             return None
         if not self.book.verify_for_rejections(execution_model_name):
             return None
@@ -883,6 +876,17 @@ class Controller(Atom):
             signal_key=signal_key,
             position_id=position_id,
             params=params,
+        )
+
+    def _blocked_by_protection(self, role: str) -> bool:
+        return (
+            role
+            in {
+                StandardOrderRole.OPEN,
+                StandardOrderRole.TARGET_ADJUSTMENT,
+                StandardOrderRole.ROLL,
+            }
+            and self.book.orders.disputed_protection() is not None
         )
 
     def _submit_registered_trade(
@@ -912,6 +916,8 @@ class Controller(Atom):
         self._validate_order_attribution(
             role=metadata.role, signal_key=metadata.signal_key
         )
+        if metadata.role in {"OPEN", "CLOSE"} and "metadata" in metadata.params:
+            DecisionMetadata(metadata.params["metadata"])
         if (
             order.account
             and self._broker_account
@@ -1042,6 +1048,10 @@ class Controller(Atom):
         ):
             raise ValueError("Order is unavailable for amendment")
         quantity = submitted_quantity(order)
+        if abs(quantity) > abs(
+            info.signed_total_quantity
+        ) and self._blocked_by_protection(info.role):
+            raise ValueError("Cannot increase exposure while protection is disputed")
         accounted, _ = info._execution_totals(info.fills)
         if quantity * info.signed_total_quantity <= 0 or abs(quantity) < max(
             accounted, info.required_quantity
@@ -1053,6 +1063,8 @@ class Controller(Atom):
             or order.orderRef != info.orderRef
         ):
             raise ValueError("Amendment changes identity or account")
+        if order is not info.trade.order:
+            info.observe_trade(info.trade)
         self.book.check_writable()
         # placeOrder emits its local Modify event before returning.
         self._amending_order_id = info.orderId
@@ -1060,8 +1072,13 @@ class Controller(Atom):
             trade = self.trader.modify(contract, order)
         finally:
             self._amending_order_id = None
-        info.signed_total_quantity = quantity
-        self.onOrderStatusEvent(trade)
+        try:
+            if trade is not info.trade:
+                raise OrderIdentityError("Amendment returned a different Trade")
+            self.book.record_amendment(info, quantity)
+        except OrderIdentityError as exc:
+            self.disable_trading(str(exc))
+            raise
         return trade
 
     async def onNewOrderEvent(self, trade: ibi.Trade) -> None:

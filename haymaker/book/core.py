@@ -580,6 +580,22 @@ class Book:
         return info
 
     @_operation
+    def record_amendment(self, info: OrderInfo, quantity: float) -> None:
+        """Save the signed amendment after a successful local send.
+
+        A copied order leaves the cached Trade at its previous size until
+        openOrder updates it. Only that live handle can report the old size.
+        """
+        previous = abs(info.signed_total_quantity)
+        if info.trade.order.totalQuantity == previous and previous != abs(quantity):
+            info._amending_from = previous
+        elif info.trade.order.totalQuantity == abs(quantity):
+            info._amending_from = None
+        info.signed_total_quantity = quantity
+        info.observe_trade(info.trade)
+        self.save_order(info)
+
+    @_operation
     def rebind_trade(
         self, trade: ibi.Trade, *, during_sync: bool = False
     ) -> ibi.Trade | None:

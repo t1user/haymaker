@@ -1192,6 +1192,11 @@ completed Trade can omit the order ID, size or reference. A unique accepted
 permanent ID can identify the resident order for recovery. Book preserves
 the broker fields it receives. Cancellation requires the ID on the broker
 Order.
+``Controller.modify()`` records the requested quantity when the local send
+succeeds. With a copied Order, the cached Trade can still show the previous
+size until the broker updates it. A local Modify event alone cannot change
+the instruction. While a protective order's size or side is disputed,
+Controller refuses increases to OPEN and TARGET_ADJUSTMENT orders.
 ``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
 ``execution_totals()`` gives the executed quantity and weighted price from
 accepted executions. The price is ``None`` without an execution basis.

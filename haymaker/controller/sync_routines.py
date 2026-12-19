@@ -90,7 +90,10 @@ class OrderSync:
         """Rebind verified Trades and account only resident executions."""
         self.book.compare_session()
         for info in self.book.orders.query():
-            self._observe(info.trade)
+            # A saved active Trade can still show the pre-amendment size.
+            # Validate the working instruction against the session above.
+            self.book.orders.match_trade(info.trade)
+            self._check_account(info.trade.order.account)
             if info.trade.isDone():
                 self.book.rebind_trade(info.trade, during_sync=True)
         for info, trade in self._open:
@@ -153,7 +156,7 @@ class OrderSync:
                 ):
                     self._check_account(fill.execution.acctNumber)
             if info.retain_required_quantity(
-                info.observe_trade(info.trade), *self._observed_quantities.pop(key, ())
+                info.recorded_quantity(), *self._observed_quantities.pop(key, ())
             ):
                 self.book.save_order(info)
             received = len(info.fills)

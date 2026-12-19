@@ -297,12 +297,22 @@ class OrderAttribution:
         self.params = readonly_mapping(params, "params")
 
 
+def _completed_quantity(order: ibi.Order, total: float) -> float:
+    completed = finite_number(order.filledQuantity, "filledQuantity")
+    if completed == ibi.util.UNSET_DOUBLE:
+        return 0.0
+    if not 0 <= completed <= total:
+        raise ValueError("Invalid filled quantity for submitted order size")
+    return completed
+
+
 def submitted_quantity(order: ibi.Order, *, unknown: bool = False) -> float:
     """Read the signed instruction when the source supplies a valid side and size."""
     if not isinstance(order, ibi.Order):
         raise TypeError("order must be an ib_insync.Order")
     size = finite_number(order.totalQuantity, "totalQuantity")
     if order.action in {"BUY", "SELL"} and 0 < size < ibi.util.UNSET_DOUBLE:
+        _completed_quantity(order, size)
         return size * action_to_signal(order.action)
     if unknown:
         return 0.0
@@ -367,6 +377,7 @@ class OrderInfo(OrderAttribution):
     _captured_log_length: int = field(default=0, init=False, repr=False)
     _rebind_candidates: tuple[ibi.Fill, ...] = field(default=(), init=False, repr=False)
     _rebind_source: ibi.Trade | None = field(default=None, init=False, repr=False)
+    _amending_from: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -416,13 +427,8 @@ class OrderInfo(OrderAttribution):
             finite_number(trade.order.totalQuantity, "totalQuantity") or submitted_size
         )
         filled = finite_number(trade.orderStatus.filled, "filled")
-        completed = finite_number(trade.order.filledQuantity, "filledQuantity")
-        if completed == ibi.util.UNSET_DOUBLE:
-            completed = 0.0
-        if (
-            not (0 <= filled <= total and 0 <= completed <= total)
-            or total == ibi.util.UNSET_DOUBLE
-        ):
+        completed = _completed_quantity(trade.order, total)
+        if not 0 <= filled <= total or total == ibi.util.UNSET_DOUBLE:
             raise ValueError("Invalid filled quantity for submitted order size")
         if trade.orderStatus.status == ibi.OrderStatus.Filled:
             if not total:
@@ -430,13 +436,27 @@ class OrderInfo(OrderAttribution):
             return total
         return max(filled, completed)
 
+    def recorded_quantity(self) -> float:
+        """Read saved evidence, which can predate a local amendment."""
+        if not self.signed_total_quantity:
+            return 0.0
+        return self.observed_quantity(
+            self.trade, submitted_size=abs(self.signed_total_quantity)
+        )
+
     def observe_trade(self, trade: ibi.Trade) -> float:
         """Check broker size evidence before rebinding an attributed order."""
         quantity = self.signed_total_quantity
         if self.role == "UNKNOWN":
             return self.observed_quantity(trade) if quantity else 0.0
         total = abs(quantity)
-        if self.quantity_conflict(trade) and not self.protective_exit:
+        pending = (
+            trade is self.trade
+            and trade.isActive()
+            and trade.order.totalQuantity == self._amending_from
+            and trade.order.action == ("BUY" if quantity > 0 else "SELL")
+        )
+        if not pending and self.quantity_conflict(trade) and not self.protective_exit:
             kind = "roll " if self.role == "ROLL" else ""
             raise OrderIdentityError(f"Changed {kind}order size or side")
         return self.observed_quantity(trade, submitted_size=total)
@@ -1111,7 +1131,9 @@ class OrderStore:
                 "Cannot replace an existing order record; rebind its Trade"
             )
         info._accept_identity(info.trade)
-        info.retain_required_quantity(info.observe_trade(info.trade))
+        # Registration and rebind validate incoming instructions. A local
+        # amendment can be saved before openOrder updates the cached Order.
+        info.retain_required_quantity(info.recorded_quantity())
         info._persistence_priority = info.priority
         if (
             info.is_restoration
@@ -1200,11 +1222,10 @@ class OrderStore:
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         """Bind a verified Trade without changing the saved key or executions."""
         observed = info.observe_trade(trade)
+        if trade is not info.trade or trade.order.totalQuantity != info._amending_from:
+            info._amending_from = None
         if info.trade is not trade and info.signed_total_quantity:
-            previous = info.observed_quantity(
-                info.trade, submitted_size=abs(info.signed_total_quantity)
-            )
-            info.retain_required_quantity(previous, observed)
+            info.retain_required_quantity(info.recorded_quantity(), observed)
         else:
             info.retain_required_quantity(observed)
         info._accept_identity(trade)
