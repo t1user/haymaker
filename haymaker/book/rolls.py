@@ -580,7 +580,7 @@ class RollState:
         return (
             order.orderId == info.orderId
             and order.action == info.trade.order.action
-            and order.totalQuantity == info.trade.order.totalQuantity
+            and order.totalQuantity == info.broker_size(info.trade)
             and (
                 not member.filled_quantity
                 or info.signed_total_quantity == -member.filled_quantity

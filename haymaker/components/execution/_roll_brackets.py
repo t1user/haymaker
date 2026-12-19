@@ -11,13 +11,13 @@ from ...book.rolls import ProtectionTerms, RollBrackets
 from ._exit_prices import _exit_fields, _filter_exit_prices, _translate_exit_prices
 
 
-def _same_terms(order: ibi.Order, expected: ibi.Order) -> bool:
-    return all(
+def _same_terms(info: OrderInfo, expected: ibi.Order) -> bool:
+    order = info.trade.order
+    return info.broker_size(info.trade) == expected.totalQuantity and all(
         getattr(order, name) == getattr(expected, name)
         for name in (
             "action",
             "orderType",
-            "totalQuantity",
             "tif",
             "outsideRth",
             "ocaGroup",
@@ -143,7 +143,7 @@ def _check_group(
             or info.review_reason
             or info.discrepancy
             or not _same_terms(
-                info.trade.order,
+                info,
                 _expected_order(group, term, state.reference_price, tick),
             )
         ):

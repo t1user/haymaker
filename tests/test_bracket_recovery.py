@@ -1138,6 +1138,42 @@ def test_take_profit_exports():
         assert package.TakeProfitAsStopMultiple is TakeProfitAsStopMultiple
 
 
+@pytest.mark.parametrize("filled", [False, True])
+async def test_cancelled_entry_checks_cached_fills_before_release(
+    entry_path, restart_entry, filled
+):
+    runtime, broker, _, _ = entry_path
+    await settle_events()
+    entry = broker.submitted[0]
+    position_id = runtime.book.positions.for_signal("alpha").position_id
+    if filled:
+        broker.offline_fill(entry, 1, price=100)
+    broker.offline_cancel(entry)
+    fresh, session, controller, _ = restart_entry(runtime, broker)
+    (terminal,) = await session.reqCompletedOrdersAsync(apiOnly=False)
+    terminal.order.filledQuantity = 0
+    assert not terminal.fills
+    if filled:
+        # Only the local ID ties this separate execution to the resident order.
+        session.fills()[0].execution.permId = 0
+
+    assert await controller.sync() is SyncOutcome.OK
+    assert await controller.sync() is SyncOutcome.OK
+    position = fresh.book.positions.for_signal("alpha")
+    protection = fresh.book.protection.for_signal("alpha")
+    if filled:
+        assert position.position_id == position_id
+        assert position.filled_quantity == protection.entry_quantity == 1
+        assert protection.entry_price == 100
+        _, stop, profit = session.submitted
+        assert stop.order.auxPrice == 90
+        assert stop.order.totalQuantity == profit.order.totalQuantity == 1
+    else:
+        assert position.position_id is None
+        assert not protection.protection_inputs
+        assert len(session.submitted) == 1
+
+
 @pytest.mark.parametrize("paid", [False, True])
 async def test_partial_cancellation_restart_and_late_fee(
     entry_path, restart_entry, paid, order_saver, state_saver

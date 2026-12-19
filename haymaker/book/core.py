@@ -547,16 +547,8 @@ class Book:
             and owner.contract_spec_key not in self.positions._contracts
         ):
             self.targets._save(owner)
-        if (
-            info.role == "OPEN"
-            and info.signal_key
-            and info.position_id
-            and info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
-            and not info.unsettled
-            and not info.fills
-            and not info.pending_commissions
-        ):
-            self.release_unfilled_entry(info.signal_key, info.position_id)
+        if not info._awaiting_session:
+            self._release_cancelled_entry(info)
         if registering and info.role == "STOP_LOSS" and info.signal_key:
             state = self.positions._for_signal(info.signal_key)
             if (
@@ -785,6 +777,7 @@ class Book:
         for info in self.orders.query():
             if info._awaiting_session:
                 info._awaiting_session = False
+                self._release_cancelled_entry(info)
                 self._finalize(info)
 
     def _finalize(self, info: OrderInfo) -> None:
@@ -1052,6 +1045,19 @@ class Book:
                 protection_inputs=protection_inputs,
             )
         ).position
+
+    def _release_cancelled_entry(self, info: OrderInfo) -> None:
+        # A completed Trade can omit executions held separately in the IB cache.
+        if (
+            info.role == "OPEN"
+            and info.signal_key
+            and info.position_id
+            and info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
+            and not info.unsettled
+            and not info.fills
+            and not info.pending_commissions
+        ):
+            self.release_unfilled_entry(info.signal_key, info.position_id)
 
     def release_unfilled_entry(self, signal_key: str, position_id: str) -> None:
         """Release a suppressed or cancelled attempt without changing its target."""

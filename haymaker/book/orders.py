@@ -479,6 +479,12 @@ class OrderInfo(OrderAttribution):
     def protective_exit(self) -> bool:
         return self.role in {"STOP_LOSS", "TAKE_PROFIT"}
 
+    def broker_size(self, trade: ibi.Trade) -> float:
+        """Use the accepted size only when completed history omits it."""
+        if trade.isDone() and trade.order.totalQuantity == 0:
+            return abs(self.signed_total_quantity)
+        return trade.order.totalQuantity
+
     def quantity_conflict(self, trade: ibi.Trade) -> bool:
         """Check the broker's side and size against the accepted instruction."""
         order = trade.order
@@ -492,9 +498,8 @@ class OrderInfo(OrderAttribution):
             and order.ocaType in {2, 3}
             and 0 < order.totalQuantity < total
         )
-        size = order.totalQuantity or (total if trade.isDone() else 0)
         return (bool(order.action) and order.action != action) or (
-            size != total and not oca_reduction
+            self.broker_size(trade) != total and not oca_reduction
         )
 
     def execution_gap(self) -> bool:

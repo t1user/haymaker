@@ -121,6 +121,30 @@ def test_order_conversion_preserves_trade_fill_and_identifiers(reference):
     assert converted["migration_id"] == MIGRATION_ID
 
 
+@pytest.mark.parametrize("identity", [{}, {"permId": 0}, {"permId": 99}])
+def test_order_conversion_accepts_status_only_permanent_id(identity):
+    trade = legacy_trade()
+    trade.order.permId = 0
+    trade.orderStatus.permId = 99
+    converted = convert_order(
+        {"strategy": "alpha", "action": "OPEN", "trade": tree(trade), **identity},
+        source_database="legacy",
+    )
+    info = OrderInfo.decode(converted)
+    assert converted["permId"] == info.permId == 99
+    assert info.trade.order.permId == 0
+    assert info.trade.orderStatus.permId == 99
+
+
+@pytest.mark.parametrize("order_perm_id", [0, 99])
+def test_order_conversion_rejects_conflicting_status_permanent_id(order_perm_id):
+    trade = legacy_trade()
+    trade.order.permId = order_perm_id
+    trade.orderStatus.permId = 100
+    with pytest.raises(ValueError, match="permId"):
+        convert_order({"trade": tree(trade), "permId": 99}, source_database="legacy")
+
+
 def test_component_target_adjustment_is_refused():
     with pytest.raises(ValueError, match="not a dev execution action"):
         convert_order(

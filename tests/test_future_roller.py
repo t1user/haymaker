@@ -1385,7 +1385,9 @@ def test_roll_translates_only_absolute_exit_prices(
 
 @pytest.mark.parametrize("kind", ["STP", "TRAIL"])
 def test_unused_limit_normalized_on_acknowledgement(kind):
-    source = ibi.Order(orderType=kind, lmtPrice=0, auxPrice=10)
+    source = ibi.Order(
+        action="SELL", totalQuantity=1, orderType=kind, lmtPrice=0, auxPrice=10
+    )
     if kind == "TRAIL":
         source.trailStopPrice = 97.5
     expected = _replacement_order(ProtectionTerms(source, {}), 2, "group", 0.25)
@@ -1403,10 +1405,13 @@ def test_unused_limit_normalized_on_acknowledgement(kind):
         ibi.OrderState(status="Submitted"),
     )
     assert actual.lmtPrice == 0
-    assert _same_terms(actual, expected)
-    assert not _same_terms(replace(actual, auxPrice=11), expected)
+    info = order_info(trade, role="STOP_LOSS")
+    assert _same_terms(info, expected)
+    trade.order = replace(actual, auxPrice=11)
+    assert not _same_terms(info, expected)
     if kind == "TRAIL":
-        assert not _same_terms(replace(actual, trailStopPrice=100), expected)
+        trade.order = replace(actual, trailStopPrice=100)
+        assert not _same_terms(info, expected)
 
 
 def test_restart_registered_profit_without_stop(

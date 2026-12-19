@@ -2002,6 +2002,32 @@ async def test_roll_batch_waits_for_all_acknowledgements(
     assert broker.submitted[before:] == batch
 
 
+@pytest.mark.parametrize("reported_size", [0, 99])
+async def test_restart_with_completed_exit_size(rolling, restart_group, reported_size):
+    await _open_group(rolling)
+    _, broker, controller, _ = rolling
+    broker.delay_cancellations = True
+    controller.future_roller.roll()
+    assert broker.cancellations
+    controller.suspend_broker_work()
+    for trade in broker.cancellations:
+        broker.offline_cancel(trade)
+    _, session, restarted, _ = restart_group(rolling)
+    completed = await session.reqCompletedOrdersAsync(apiOnly=False)
+    exit_trade = next(t for t in completed if t.orderStatus.status == "Cancelled")
+    exit_trade.order.totalQuantity = reported_size
+
+    outcome = await restarted.sync()
+    await settle_events()
+    assert exit_trade.order.totalQuantity == reported_size
+    if reported_size:
+        assert outcome is SyncOutcome.FAILED
+        assert not _spreads(session)
+    else:
+        assert outcome is SyncOutcome.OK
+        assert len(_spreads(session)) == 1
+
+
 @pytest.mark.parametrize("missing", [False, True])
 async def test_restart_pending_cancel(rolling, restart_group, state_saver, missing):
     await _open_group(rolling)

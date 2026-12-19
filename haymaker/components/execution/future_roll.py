@@ -1128,7 +1128,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 if (
                     not info
                     or not state._matches_old_exit(info)
-                    or not _same_terms(info.trade.order, term.order)
+                    or not _same_terms(info, term.order)
                     or info.trade.orderStatus.status
                     not in (
                         {"Submitted", "PreSubmitted", "PendingCancel"}

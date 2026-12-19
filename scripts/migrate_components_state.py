@@ -37,7 +37,7 @@ from haymaker.book import (
 from haymaker.misc import decode_tree, tree
 from haymaker.saver import AbstractBaseSaver, create_order_indexes
 from haymaker.book.persistence import book_metadata
-from haymaker.book.orders import submitted_quantity
+from haymaker.book.orders import _trade_perm_id, submitted_quantity
 
 BATCH_SIZE = 256
 UTC_CODEC = CodecOptions(tz_aware=True)
@@ -163,9 +163,12 @@ def convert_order(
             "Legacy order with orderId 0 cannot use Book's natural identity; "
             "reconcile its real broker orderId by permId before conversion"
         )
-    for key in ("orderId", "permId", "orderRef"):
+    for key in ("orderId", "orderRef"):
         if key in document and document[key] != getattr(trade.order, key):
             raise ValueError(f"Ambiguous broker {key} in legacy order")
+    perm_id = _trade_perm_id(trade)
+    if document.get("permId", perm_id) not in (trade.order.permId, perm_id):
+        raise ValueError("Ambiguous broker permId in legacy order")
     signal_key = str(document.get("strategy") or "UNKNOWN")
     action = str(document.get("action") or "UNKNOWN")
     role = order_role(action)
@@ -195,7 +198,7 @@ def convert_order(
     result = {
         "orderId": trade.order.orderId,
         "clientId": document.get("clientId", trade.order.clientId),
-        "permId": trade.order.permId,
+        "permId": perm_id,
         "orderRef": trade.order.orderRef,
         "generated_reference": False,
         "terminated": False,
