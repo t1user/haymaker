@@ -469,7 +469,11 @@ class OrderInfo(OrderAttribution):
 
     def execution_gap(self) -> bool:
         """Check normalized executions against all verified quantity observations."""
-        if self._rebind_candidates:
+        if self._rebind_candidates or (
+            self.trade.isDone()
+            and not isinstance(self.trade.contract, ibi.Bag)
+            and self._unaccounted_fills(self.trade)
+        ):
             return True
         if not self.fills:
             return self.required_quantity > 0
@@ -584,7 +588,11 @@ class OrderInfo(OrderAttribution):
         self, quantity: float | None = None
     ) -> list[ibi.CommissionReport] | None:
         """Return actual API reports for the blotter once every fee is present."""
-        if self.pending_commissions or self._rebind_candidates:
+        if (
+            self.pending_commissions
+            or self._rebind_candidates
+            or self._unaccounted_fills(self.trade)
+        ):
             return None
         reports = []
         for record in self.chargeable_fills(quantity):
@@ -602,7 +610,11 @@ class OrderInfo(OrderAttribution):
 
     def commission_wait(self) -> Literal["execution", "commission"] | None:
         """Evaluate one callback against current evidence, including Flex fees."""
-        if self.pending_commissions or self._rebind_candidates:
+        if (
+            self.pending_commissions
+            or self._rebind_candidates
+            or self._unaccounted_fills(self.trade)
+        ):
             return "execution"
         required = self.chargeable_fills()
         if not required:
@@ -625,11 +637,10 @@ class OrderInfo(OrderAttribution):
             if (
                 self.required_quantity
                 or self.trade.orderStatus.status == ibi.OrderStatus.Filled
-                or any(self.valid_fill(self.trade, fill) for fill in self.trade.fills)
+                or self._unaccounted_fills(self.trade)
             ):
                 return "execution"
             return None
-        records = self._fill_records()
         if any(
             (
                 record.source == "api"
@@ -641,11 +652,6 @@ class OrderInfo(OrderAttribution):
             for record in self.fills
         ):
             return "execution"
-        for fill in self.trade.fills:
-            if self.valid_fill(self.trade, fill):
-                record = records.get(self._fill_key(fill))
-                if record is None or not record._same_execution(fill):
-                    return "execution"
         return self.commission_wait()
 
     def _disconnect(self) -> None:
@@ -805,6 +811,18 @@ class OrderInfo(OrderAttribution):
                 ):
                     return record.deduplication_key
         return key
+
+    def _unaccounted_fills(self, trade: ibi.Trade) -> tuple[ibi.Fill, ...]:
+        records = self._fill_records()
+        return tuple(
+            fill
+            for fill in trade.fills
+            if self.valid_fill(trade, fill)
+            and (
+                (record := records.get(self._fill_key(fill))) is None
+                or not record._same_execution(fill)
+            )
+        )
 
     def _normalized_fill(
         self, trade: ibi.Trade, fill: ibi.Fill, previous: FillRecord | None
@@ -1181,16 +1199,7 @@ class OrderStore:
         # lose MongoSaver's priority comparison against the prior document.
         info._persistence_priority = info.priority
         if info.trade is not trade:
-            records = info._fill_records()
-            unseen = tuple(
-                fill
-                for fill in info.trade.fills
-                if info.valid_fill(info.trade, fill)
-                and (
-                    (record := records.get(info._fill_key(fill))) is None
-                    or not record._same_execution(fill)
-                )
-            )
+            unseen = info._unaccounted_fills(info.trade)
             if unseen and info._rebind_source is None:
                 # Keep the existing raw diagnostic evidence through a crash
                 # until the normalized execution write replaces it.

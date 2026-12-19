@@ -1113,7 +1113,7 @@ class Controller(Atom):
             return
         self.execution_changed()
         # Book may already have evicted the order during synchronous accounting.
-        if trade.orderStatus.status in {"Filled", "Cancelled", "ApiCancelled"}:
+        if trade.isDone():
             self._resume_adjustment(info.orderId)
         info = self.book.orders.by_id(info.orderId)
         if info is not None:

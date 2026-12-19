@@ -33,6 +33,10 @@ After confirmed completion and accounting, use the saved entry basis and
 held quantity to install initial protection once. Protect the entry before
 acting on a newer target or releasing a waiting roll. An evicted entry can
 use saved protection inputs. Keep the existing initial rejection policy.
+After a successful position comparison, Controller recovers missed initial
+protection before attempting to advance a waiting roll. A terminal Trade
+with known unaccounted executions keeps its adjustment reserved until
+reconciliation imports them.
 
 A confirmed cancellation with no fills releases the unused position ID.
 For a cancelled partial OPEN, keep the reconciliation and durable confirmation

@@ -69,7 +69,17 @@ async def test_entry_partial_fill_protection_and_commission_without_blotter(posi
     assert runtime.book.positions._for_signal("alpha").filled_quantity == 1
     assert broker.quantities[entry.contract] == 1
     assert len(broker.submitted) == 1
-    await broker.fill(entry, 1)
+    broker.execute(entry, 1)
+    await settle_events()
+    info = runtime.book.orders.by_id(entry.order.orderId)
+    assert runtime.book.positions._for_signal("alpha").filled_quantity == 2
+    assert info.remaining_quantity == info.signed_working_quantity == 0
+    assert not entry.isDone()
+    assert runtime.book.orders.outstanding_adjustments(signal_key="alpha") == (info,)
+    assert broker.submitted == [entry]
+    broker.report_status(entry)
+    broker.orderStatusEvent.emit(entry)
+    await settle_events()
     assert len(broker.submitted) == 3
     assert runtime.book.positions._for_signal("alpha").filled_quantity == 2
     assert {

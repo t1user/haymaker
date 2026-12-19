@@ -554,7 +554,7 @@ class Book:
             and info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
             and not info.unsettled
             and not info.fills
-            and not info.trade.fills
+            and not info.pending_commissions
         ):
             self.release_unfilled_entry(info.signal_key, info.position_id)
         if registering and info.role == "STOP_LOSS" and info.signal_key:

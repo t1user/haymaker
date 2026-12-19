@@ -320,6 +320,7 @@ class SyncCoordinator:
             ) from exc
         for close in ready:
             book.confirm_manual_close(close)
+        self.controller.recover_protection()
         before = book.mutation_number
         try:
             self.controller.future_roller.recover()
@@ -329,7 +330,6 @@ class SyncCoordinator:
         if before != book.mutation_number:
             self.needs_snapshot = True
             return False
-        self.controller.recover_protection()
         try:
             before = book.mutation_number
             settled = await sync_brackets(self.controller)

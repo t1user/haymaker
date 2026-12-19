@@ -176,8 +176,9 @@ a shared Portfolio or make execution models own contract allocation policy.
   protection or starting a roll for a pending manual close. Controller releases
   the holding after verifying cancellations and broker quantity. Keep other
   concrete expiries independent.
-- Protect a full OPEN immediately. For a cancelled partial OPEN, wait for
-  reconciliation and the saved entry basis before installing protection.
+- Protect a full OPEN after broker completion and accounting. For a cancelled
+  partial OPEN, wait for reconciliation and the saved entry basis before
+  installing protection.
   Accept newer targets while the entry write is pending. Check
   `book.signal_deferred(signal_key)` before convergence, even after OPEN
   eviction. Protect the actual holding before resuming a newer target or waiting roll.

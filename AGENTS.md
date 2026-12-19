@@ -323,8 +323,11 @@ and distinguish pre-existing failures from regressions.
 - Use `Trade.isDone()` for the broker order lifecycle. Require broker
   confirmation of cancellation. Account executions immediately, even while
   the Trade is working. Derive executed quantity and price from the accepted
-  executions. Book owns positions and reconciliation compares them with IB
-  per concrete Contract. A matching net cannot establish an order's status.
+  executions. Zero remaining quantity alone cannot release an adjustment.
+  Controller dispatches deferred work once the order is done and the
+  executions are accounted for. Book owns positions and reconciliation compares
+  them with IB per concrete Contract. A matching net cannot establish an
+  order's status.
   Keep the original Trade for audit and recovery of missed evidence. Never
   synthesize status or require status quantities to agree at every callback.
 - Assume normal delivery while connected. The operator's logs show execution
