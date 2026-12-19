@@ -48,7 +48,7 @@ def validated_records(
             or row.order_reference != info.orderRef
             or not (row.brokerage_order_id.strip() or row.report_order_id.strip())
             or row.con_id != contract.conId
-            or row.side != order.action
+            or row.side != ("BUY" if info.signed_total_quantity > 0 else "SELL")
             or (
                 row.currency and contract.currency and row.currency != contract.currency
             )
@@ -110,7 +110,7 @@ def validated_records(
         records[row.exec_id] = record
     total = sum(Decimal(str(r.execution.shares)) for r in records.values())
     if max(total, Decimal(str(info.required_quantity))) > Decimal(
-        str(order.totalQuantity)
+        str(abs(info.signed_total_quantity))
     ):
         raise ValueError("Excess Flex quantity")
     return records

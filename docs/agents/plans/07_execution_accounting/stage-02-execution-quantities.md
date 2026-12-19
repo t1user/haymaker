@@ -11,6 +11,9 @@ sequence. A quantity calculation cannot mark a Trade done.
   and divide total execution cost by executed shares for the weighted price.
   Return no average without executions. Preserve zero and negative prices.
   Compute on demand. Do not persist derived totals or add a cache.
+  Sum decimal shares and execution costs before returning numeric quantity and
+  weighted price. This preserves fractional quantities when checking the
+  unfilled remainder.
 - Expose executed and remaining quantities as magnitudes on the order.
   Keep signed exposure and signed working quantity explicit. Subtract
   accounted executions from the known positive size. A cancelled remainder

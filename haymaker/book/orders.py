@@ -21,7 +21,6 @@ from ..misc import (
     decode_tree,
     tree,
     valid_trade_fill,
-    trade_fill_price,
 )
 from ..validators import (
     aware_datetime,
@@ -36,10 +35,23 @@ EMERGENCY_CLOSE = "MISSING_BRACKET_EMERGENCY_CLOSE"
 
 
 def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
-    """Calculate report quantity/price from executions, including leg-only BAGs."""
-    if not isinstance(trade.contract, ibi.Bag):
-        return trade.filled(), trade_fill_price(trade)
-    legs = trade.contract.comboLegs
+    """Calculate quantity and price for consumers reporting from a Trade."""
+    quantity, price = _fill_totals(trade.contract, trade.fills)
+    return quantity, price if price is not None else 0.0
+
+
+def _fill_totals(
+    contract: ibi.Contract, fills: Sequence[ibi.Fill | FillRecord]
+) -> tuple[float, float | None]:
+    """Use aggregate BAG executions, or balanced legs if the aggregate is absent."""
+    if not isinstance(contract, ibi.Bag):
+        shares, cost = _execution_cost(fills)
+        return float(shares), float(cost / shares) if shares else None
+    aggregate = [fill for fill in fills if fill.contract.secType == "BAG"]
+    if aggregate:
+        shares, cost = _execution_cost(aggregate)
+        return float(shares), float(cost / shares) if shares else None
+    legs = contract.comboLegs
     if (
         not legs
         or any(
@@ -50,27 +62,33 @@ def execution_totals(trade: ibi.Trade) -> tuple[float, float]:
         )
         or len({leg.conId for leg in legs}) != len(legs)
     ):
-        return 0.0, 0.0
-    aggregate = [fill for fill in trade.fills if fill.contract.secType == "BAG"]
-    if aggregate:
-        clean = replace(trade, fills=aggregate)
-        return clean.filled(), trade_fill_price(clean)
-    quantities = []
-    price = 0.0
-    for leg in trade.contract.comboLegs:
-        fills = [fill for fill in trade.fills if fill.contract.conId == leg.conId]
-        quantity = sum(fill.execution.shares for fill in fills)
-        if not quantity:
-            return 0.0, 0.0
-        quantities.append(quantity / leg.ratio)
-        price += (
-            trade_fill_price(replace(trade, fills=fills))
-            * leg.ratio
-            * (1 if leg.action == "BUY" else -1)
+        return 0.0, None
+    quantities: list[Decimal] = []
+    cost = Decimal(0)
+    for leg in legs:
+        shares, leg_cost = _execution_cost(
+            [fill for fill in fills if fill.contract.conId == leg.conId]
         )
-    if not quantities or len(set(quantities)) != 1:
-        return 0.0, 0.0
-    return quantities[0], price
+        quantities.append(shares / Decimal(str(leg.ratio)))
+        cost += leg_cost if leg.action == "BUY" else -leg_cost
+    quantity = quantities[0]
+    if not quantity or any(amount != quantity for amount in quantities):
+        return 0.0, None
+    return float(quantity), float(cost / quantity)
+
+
+def _execution_cost(
+    fills: Sequence[ibi.Fill | FillRecord],
+) -> tuple[Decimal, Decimal]:
+    shares = cost = Decimal(0)
+    for fill in fills:
+        amount = Decimal(str(finite_number(fill.execution.shares, "Execution shares")))
+        price = Decimal(str(finite_number(fill.execution.price, "Execution price")))
+        if amount <= 0:
+            raise ValueError("Execution shares must be positive")
+        shares += amount
+        cost += amount * price
+    return shares, cost
 
 
 def commission_fills(trade: ibi.Trade) -> list[ibi.Fill] | None:
@@ -528,10 +546,7 @@ class OrderInfo(OrderAttribution):
             and self.signal_key
             and not self.partial_entry_finalized
             and self.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
-            and self.fills
-            and 0
-            < self.execution_trade().orderStatus.filled
-            < self.trade.order.totalQuantity
+            and 0 < self.executed_quantity < abs(self.signed_total_quantity)
         )
 
     @property
@@ -670,11 +685,7 @@ class OrderInfo(OrderAttribution):
         self._bindings.clear()
 
     def report_trade(self) -> ibi.Trade:
-        """Pair observed status with normalized fills for one decision.
-
-        Rebuild after every mutation. Only execution_trade merges extra fills
-        and derives a new status from execution evidence.
-        """
+        """Pair observed status with normalized fills for reporting."""
         return replace(self.trade, fills=[record.to_fill() for record in self.fills])
 
     def _capture_trade_log(self) -> None:
@@ -748,14 +759,32 @@ class OrderInfo(OrderAttribution):
         return max(self._persistence_priority, int(timestamp.timestamp() * 1000))
 
     @property
+    def executed_quantity(self) -> float:
+        """Return the magnitude of the accounted fills."""
+        return self.execution_totals()[0]
+
+    @property
+    def remaining_quantity(self) -> float:
+        """Return the magnitude still unfilled, including a cancelled remainder."""
+        return float(
+            Decimal(str(abs(self.signed_total_quantity)))
+            - Decimal(str(self.executed_quantity))
+        )
+
+    @property
     def signed_working_quantity(self) -> float:
         """Return the unfilled signed quantity still working at IB."""
 
         if not self.active:
             return 0.0
-        filled = sum(record.execution.shares for record in self.fills)
-        remaining = max(float(self.trade.order.totalQuantity) - filled, 0.0)
-        return remaining * action_to_signal(self.trade.order.action)
+        if self.protective_exit or self.trade.order.ocaGroup:
+            remaining = float(
+                Decimal(str(self.trade.order.totalQuantity))
+                - Decimal(str(self.executed_quantity))
+            )
+        else:
+            remaining = self.remaining_quantity
+        return remaining if self.signed_total_quantity > 0 else -remaining
 
     def _unchanged_trade(self, trade: ibi.Trade) -> bool:
         """Check evidence that may arrive with an otherwise duplicate callback."""
@@ -829,56 +858,32 @@ class OrderInfo(OrderAttribution):
                 records[key] = self._normalized_fill(self.trade, fill, records.get(key))
         return records
 
-    def _execution_totals(self, records: Sequence[FillRecord]) -> tuple[float, float]:
-        """Validate aggregate execution quantity and return its weighted cost."""
-        quantity = 0.0
-        cost = 0.0
-        for fill in records:
-            if (
-                isinstance(self.trade.contract, ibi.Bag)
-                and fill.contract.secType != "BAG"
-            ):
-                continue
-            shares = finite_number(fill.execution.shares, "Execution shares")
-            price = finite_number(fill.execution.price, "Execution price")
-            if shares <= 0:
-                raise ValueError("Execution shares must be positive")
-            quantity += shares
-            cost += shares * price
+    def _execution_totals(
+        self, records: Sequence[FillRecord]
+    ) -> tuple[float, float | None]:
+        contract = self.trade.contract
+        if (
+            not isinstance(contract, ibi.Bag)
+            and self.role != "UNKNOWN"
+            and any(
+                record.contract != contract
+                or fill_direction(record) * self.signed_total_quantity <= 0
+                for record in records
+            )
+        ):
+            raise ValueError("Execution contract or side differs from the order")
+        quantity, price = _fill_totals(contract, records)
         if quantity > abs(self.signed_total_quantity):
             raise ValueError("Execution quantity exceeds submitted order quantity")
-        return quantity, cost
+        return quantity, price
 
-    def execution_trade(self, extra_fills: Sequence[ibi.Fill] = ()) -> ibi.Trade:
-        """Reconstruct fill quantity and price from normalized execution evidence.
+    def execution_totals(self) -> tuple[float, float | None]:
+        """Return the executed magnitude and weighted price from accepted fills.
 
-        Saved fills and new broker fills are merged by execution identity.
-        This does not account or persist new fills; Controller owns that step.
-        Combo-leg fills do not count as additional BAG fills.
-
-        Args:
-            extra_fills: Broker fills belonging to this order.
-
-        Raises:
-            ValueError: If repeated executions disagree or quantities are invalid.
+        A BAG uses its aggregate executions or a balanced set of legs. The
+        price is None without a complete basis. Broker status is independent.
         """
-        records = tuple(self._merged_fills(extra_fills).values())
-        quantity, cost = self._execution_totals(records)
-        status = replace(
-            self.trade.orderStatus,
-            filled=quantity,
-            remaining=self.trade.order.totalQuantity - quantity,
-            avgFillPrice=cost / quantity if quantity else 0.0,
-        )
-        if quantity and status.remaining == 0:
-            status.status = ibi.OrderStatus.Filled
-        return ibi.Trade(
-            contract=self.trade.contract,
-            order=self.trade.order,
-            orderStatus=status,
-            fills=[record.to_fill() for record in records],
-            log=list(self.trade.log),
-        )
+        return self._execution_totals(self.fills)
 
     def encode(self) -> dict[str, Any]:
         """Return the complete order document stored by Book."""
@@ -1006,12 +1011,6 @@ class OrderInfo(OrderAttribution):
                 if info.required_quantity > abs(quantity):
                     raise ValueError("Verified quantity exceeds the saved size")
                 info._execution_totals(info.fills)
-                if not isinstance(trade.contract, ibi.Bag) and any(
-                    fill_direction(record) * quantity <= 0
-                    or record.contract != trade.contract
-                    for record in info.fills
-                ):
-                    raise ValueError("Accounted executions disagree with the order")
                 if (
                     info.role == "MANUAL"
                     and "original_quantity" in info.params

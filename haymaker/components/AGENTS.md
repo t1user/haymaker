@@ -193,10 +193,12 @@ a shared Portfolio or make execution models own contract allocation policy.
   Keep registration evidence and distinguish later loss of a working stop.
   Clear entry facts on flat, reversal and reset. Never infer first installation
   from missing orders.
-- Preserve the live Trade path. Without a resident OPEN, use the same leg
-  calculations with the saved entry and held protection inputs. Require real
-  Contract ticks. Reject custom legs that override Trade extraction or calling
-  when their required Trade is unavailable. Reuse a compatible take-profit's
+- Built-in legs use the saved entry, held size and validated protection inputs
+  for live completion and recovery. Require real Contract ticks for recovery.
+  Custom legs
+  that override Trade extraction or calling receive the resident IB Trade.
+  Its status can lag Book. Reject the operation if their Trade is unavailable.
+  Reuse a compatible take-profit's
   OCA group and type. Never invent fills or use a newer target's inputs.
 - After initial installation, `controller.missing_brackets` defaults to
   `ignore`. Only `restore` replaces lost configured legs. Leave compatible

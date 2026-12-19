@@ -247,25 +247,18 @@ class ProtectionState:
             or info.execution_model_name != position.execution_model_name
             or info.trade.contract != position.contract
             or not info.trade.contract.conId
-            or info.trade.order.action != ("BUY" if quantity > 0 else "SELL")
-            or (
-                not reconciled_partial
-                and info.trade.order.totalQuantity != abs(quantity)
-            )
-            or any(
-                r.contract != position.contract or fill_direction(r) * quantity <= 0
-                for r in info.fills
-            )
+            or info.signed_total_quantity * quantity <= 0
+            or (not reconciled_partial and info.signed_total_quantity != quantity)
         ):
             return self
-        status = info.execution_trade().orderStatus
-        if status.filled != abs(quantity):
+        executed, price = info.execution_totals()
+        if executed != abs(quantity) or price is None:
             return self
         return replace(
             self,
             entry_contract=position.contract,
             entry_quantity=quantity,
-            entry_price=finite_number(status.avgFillPrice, "entry_price"),
+            entry_price=finite_number(price, "entry_price"),
             price_adjustment=0.0,
         )
 

@@ -863,9 +863,8 @@ class BracketExecutionModel(ExecutionModel):
             info = self.book.orders.by_id(order_id)
             if info is None:
                 self.recover_protection()
-            elif (
-                info.partial_entry_finalized
-                or info.execution_trade().orderStatus.status == ibi.OrderStatus.Filled
+            elif not info.unsettled and (
+                info.partial_entry_finalized or info.remaining_quantity == 0
             ):
                 self.ensure_entry_brackets(info.trade)
         except Exception as exc:
@@ -908,7 +907,8 @@ class BracketExecutionModel(ExecutionModel):
 
     def _entry_for_brackets(self, info: OrderInfo, state: SignalPosition) -> ibi.Trade:
         """Require a complete, fill-accounted entry for this exact held position."""
-        trade = info.execution_trade()
+        trade = info.trade
+        executed = info.executed_quantity
         if (
             info.role != StandardOrderRole.OPEN
             or info.signal_key != self.signal_key
@@ -917,16 +917,10 @@ class BracketExecutionModel(ExecutionModel):
             or trade.contract != state.contract
             or (
                 not info.partial_entry_finalized
-                and trade.orderStatus.filled != trade.order.totalQuantity
+                and executed != abs(info.signed_total_quantity)
             )
-            or trade.orderStatus.filled != abs(state.filled_quantity)
-            or trade.order.action != action(sign(state.filled_quantity))
-            or any(
-                fill.contract != state.contract
-                or fill.execution.side
-                != ("BOT" if state.filled_quantity > 0 else "SLD")
-                for fill in trade.fills
-            )
+            or executed != abs(state.filled_quantity)
+            or info.signed_total_quantity * state.filled_quantity <= 0
         ):
             raise RuntimeError("Incomplete or inconsistent entry evidence for brackets")
         return trade
@@ -1130,7 +1124,9 @@ class BracketExecutionModel(ExecutionModel):
         params = dict(saved.protection_inputs)
         params[leg.vol_field] = finite_number(params[leg.vol_field], leg.vol_field)
         memo: dict[str, Any] = {}
-        if entry is not None:
+        if leg._requires_trade():
+            if entry is None:
+                raise RuntimeError("Custom bracket leg requires a resident entry Trade")
             terms = leg(params, entry, memo, self.contract_registry.details)
         else:
             if not saved.entry_contract or saved.entry_price is None:

@@ -170,7 +170,7 @@ async def test_mutated_ib_report_does_not_change_accepted_commission(
     controller.onExecDetailsEvent(current, item)
     controller.onCommissionReport(current, item, item.commissionReport)
     if reconstruct:
-        item = runtime.book.orders.by_id(1).execution_trade().fills[0]
+        item = runtime.book.orders.by_id(1).fills[0].to_fill()
     item.commissionReport.execId = ""
     item.commissionReport.commission = 999
     controller.onCommissionReport(current, item, item.commissionReport)
@@ -240,7 +240,7 @@ async def test_real_ib_wrapper_fallback_cannot_account_foreign_execution(
     assert "foreign execution" in caplog.text
     recovered = OrderSync(runtime.ib, runtime.book).run()
     assert not recovered.recovered_fills
-    assert runtime.book.orders.by_id(1).execution_trade(current.fills).filled() == 0
+    assert runtime.book.orders.by_id(1).executed_quantity == 0
 
 
 @pytest.mark.parametrize(

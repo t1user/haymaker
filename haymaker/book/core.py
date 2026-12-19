@@ -12,6 +12,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 from functools import wraps
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Concatenate, ParamSpec, TypeVar
@@ -1135,7 +1136,7 @@ class Book:
         ):
             raise ValueError("Unexpected execution outside a pending manual close")
         quantity = close.original_quantity
-        remaining = abs(quantity) - sum(item.execution.shares for item in info.fills)
+        remaining = info.remaining_quantity
         if (
             info.signed_total_quantity != -quantity
             or info.position_id != close.position_id
@@ -1314,10 +1315,9 @@ class Book:
         if self.orders.by_id(info.orderId) is not info or not self.account or not rows:
             raise ValueError("Missing Flex order or account")
         records = validated_records(info, rows, self.account)
-        full = (
-            sum(r.execution.shares for r in records.values())
-            == info.trade.order.totalQuantity
-        )
+        full = sum(
+            Decimal(str(r.execution.shares)) for r in records.values()
+        ) == Decimal(str(abs(info.signed_total_quantity)))
         if full and working:
             raise ValueError("Full execution conflicts with working order")
         return self._recover_records(
@@ -1386,7 +1386,7 @@ class Book:
                 reason="Full execution evidence",
             )
             info.discrepancy = None
-            info.required_quantity = info.trade.order.totalQuantity
+            info.required_quantity = abs(info.signed_total_quantity)
         for record in additions:
             info.pending_commissions.pop(record.deduplication_key, None)
         info.fills = merged
@@ -1450,8 +1450,10 @@ class Book:
                         boundary,
                     )
                     break
-            if not isinstance(info.trade.contract, ibi.Bag):
-                fill_direction(evidence)
+            if isinstance(info.trade.contract, ibi.Bag):
+                finite_number(evidence.execution.price, "Execution price")
+                if finite_number(evidence.execution.shares, "Execution shares") <= 0:
+                    raise ValueError("Execution shares must be positive")
 
     @_operation
     def update_commission(

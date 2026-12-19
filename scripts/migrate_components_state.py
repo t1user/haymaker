@@ -735,12 +735,13 @@ class _Plan:
         memo = (state.get("params") or {}).get("stop-loss")
         if not isinstance(memo, Mapping):
             return None
-        trade = info.execution_trade()
+        trade = info.trade
         quantity = state["position"]
-        price = trade.orderStatus.avgFillPrice
+        executed, price = info.execution_totals()
         if (
             info.signed_total_quantity != quantity
-            or trade.orderStatus.filled != abs(quantity)
+            or executed != abs(quantity)
+            or price is None
             or trade.contract != state["active_contract"]
             or memo.get("strategy") != info.signal_key
             or memo.get("position_id") != info.position_id

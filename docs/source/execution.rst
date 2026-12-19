@@ -1020,10 +1020,12 @@ avoid changing routing or models until those orders finish.
 Bracket execution
 =================
 
-``BracketExecutionModel`` and its bracket legs form one dedicated execution
-family. The legs convert a completely filled entry Trade and validated Signal
-metadata into IB stop or take-profit order fields. Their ``vol_field`` defaults
-to ``atr`` and must be present in PositionTarget metadata.
+``BracketExecutionModel`` builds IB stop and take-profit orders from the
+accounted entry price, held quantity, and validated protection inputs. The
+legs' ``vol_field`` defaults to ``atr`` and must be present in PositionTarget
+metadata. Custom legs that override Trade extraction or calling receive the
+resident IB Trade. Its status and session fills can lag Book accounting.
+These legs require the resident Trade during recovery as well.
 
 Built-in exits default to GTC and allow trading outside regular hours.
 Global ``orders.stop`` and ``orders.take_profit`` override these defaults.
@@ -1183,6 +1185,10 @@ Portfolio allocation.
 
 Each accepted order update saves the latest Trade snapshot alongside the
 authoritative execution and commission evidence in ``OrderInfo.fills``.
+``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
+``execution_totals()`` gives the executed quantity and weighted price from
+accepted executions. The price is ``None`` without an execution basis.
+A cancelled order can retain an unfilled quantity.
 ``OrderInfo.trade_log`` preserves observed IB lifecycle entries across
 reconnects, including the initial submission time when available. Earlier
 records seed this history from their saved Trade log. A queued update is not yet
