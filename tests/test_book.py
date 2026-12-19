@@ -566,8 +566,10 @@ def test_roll_leg_evidence_replaces_bag_contribution(book, order_saver, state_sa
         contract=contract(1), execution=replace(old_leg.execution, side="SLD")
     )
     new_leg = fill(roll, exec_id="new-leg")._replace(contract=contract(2))
-    book.apply_fill(roll, old_leg)
-    book.apply_fill(roll, new_leg)
+    assert book.apply_fill(roll, old_leg)
+    assert book.positions.filled_quantity(contract(1)) == 1
+    assert not book.apply_fill(roll, old_leg)
+    assert book.apply_fill(roll, new_leg)
     assert book.positions.by_contract() == {contract(1): 1, contract(2): 1}
     recovered = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True

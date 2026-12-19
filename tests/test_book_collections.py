@@ -281,7 +281,9 @@ def test_signal_roll_accounts_leg_evidence_like_contract_rolls(book, bag_first):
         assert book.positions.by_contract() == {old: 1, new: 1}
     old_leg = fill(rolling, exec_id="old-leg")
     old_leg.execution.side = "SLD"
-    book.apply_fill(rolling, old_leg._replace(contract=old))
+    old_leg = old_leg._replace(contract=old)
+    assert book.apply_fill(rolling, old_leg)
+    assert not book.apply_fill(rolling, old_leg)
     assert book.positions.by_contract() == {old: 1}
     new_leg = fill(rolling, exec_id="new-leg")
     book.apply_fill(rolling, new_leg._replace(contract=new))
