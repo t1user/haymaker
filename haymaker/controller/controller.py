@@ -21,8 +21,12 @@ from haymaker.base import Atom
 from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.positions import compatible_exits
-from haymaker.book.orders import OrderIdentityError
-from haymaker.validators import finite_number
+from haymaker.book.orders import (
+    OrderAttribution,
+    OrderIdentityError,
+    submitted_quantity,
+)
+from haymaker.validators import finite_number, ib_contract, qualified_contract
 from haymaker.enums import ExecutionMode
 from haymaker.components.messages import PositionTarget, StandardOrderRole
 from haymaker.supervisor.codes import SUPERVISOR_OWNED_BROKER_CODES
@@ -147,6 +151,7 @@ class Controller(Atom):
     _scheduled_adjustments: set[int] = field(
         default_factory=set, init=False, repr=False
     )
+    _amending_order_id: int | None = field(default=None, init=False, repr=False)
     _protection_recovery: dict[
         str, tuple[Callable[[], None], Callable[[], bool] | None]
     ] = field(default_factory=dict, init=False, repr=False)
@@ -855,6 +860,16 @@ class Controller(Atom):
         if role == StandardOrderRole.OPEN and self._new_position_lock:
             log.debug("New-position lock suppressed trade for %s", signal_key)
             return None
+        if (
+            role
+            in {
+                StandardOrderRole.OPEN,
+                StandardOrderRole.TARGET_ADJUSTMENT,
+                StandardOrderRole.ROLL,
+            }
+            and self.book.orders.disputed_protection() is not None
+        ):
+            return None
         if not self.book.verify_for_rejections(execution_model_name):
             return None
         if not self.verify_market_open(contract):
@@ -882,12 +897,12 @@ class Controller(Atom):
     ) -> ibi.Trade:
         """Submit and register an order after caller-specific policy checks."""
 
-        # Validate the same record schema used after submission before the
-        # broker can accept an order. Only the broker Trade is replaced later.
-        metadata = OrderInfo(
-            trade=ibi.Trade(contract=contract, order=order),
+        ib_contract(contract)
+        if not isinstance(contract, ibi.Bag):
+            qualified_contract(contract)
+        quantity = submitted_quantity(order)
+        metadata = OrderAttribution(
             role=role,
-            submitted_at=datetime.datetime.now(datetime.timezone.utc),
             execution_model_name=execution_model_name,
             signal_key=signal_key,
             position_id=position_id,
@@ -902,7 +917,7 @@ class Controller(Atom):
             and order.account != self._broker_account
         ):
             raise ValueError("Order account differs from the reconciled account")
-        self.book.order_owner(metadata)
+        self.book._order_owner(contract, order, metadata, quantity)
         if "roll_signals" in metadata.params and (
             self.execution_mode is not ExecutionMode.SIGNAL
             or not self._broker_account
@@ -928,6 +943,8 @@ class Controller(Atom):
             signal_key=metadata.signal_key,
             position_id=metadata.position_id,
             params=metadata.params,
+            signed_total_quantity=quantity,
+            submitted_reference=reference,
         )
         self.book.bind_order_events(
             trade,
@@ -950,6 +967,8 @@ class Controller(Atom):
         position_id: str | None = None,
         params: Mapping[str, Any] | None = None,
         generated_reference: bool = False,
+        signed_total_quantity: float = 0.0,
+        submitted_reference: str | None = None,
     ) -> OrderInfo:
         """Persist complete submission evidence before later broker callbacks."""
 
@@ -962,7 +981,10 @@ class Controller(Atom):
             signal_key=signal_key,
             position_id=position_id,
             params={} if params is None else params,
+            signed_total_quantity=signed_total_quantity,
         )
+        if submitted_reference is not None:
+            info.orderRef = submitted_reference
         try:
             self.book.save_order(info)
             if info.initial_stop and info.review_reason:
@@ -1002,6 +1024,42 @@ class Controller(Atom):
         """Cancel one live Trade through the broker gateway."""
 
         return self.trader.cancel(trade)
+
+    def modify(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
+        """Send an amendment for a known working order and record its requested size."""
+        info = self.book.orders.by_id(order.orderId)
+        if (
+            self._trading_disabled
+            or info is None
+            or not info.active
+            or info.review_reason
+            or info.discrepancy
+            or info.role in {"ROLL", "MANUAL", "UNKNOWN"}
+            or contract != info.trade.contract
+        ):
+            raise ValueError("Order is unavailable for amendment")
+        quantity = submitted_quantity(order)
+        accounted, _ = info._execution_totals(info.fills)
+        if quantity * info.signed_total_quantity <= 0 or abs(quantity) < max(
+            accounted, info.required_quantity
+        ):
+            raise ValueError("Amendment changes side or is smaller than the executions")
+        if (
+            order.permId not in (0, info.permId)
+            or order.account != info.trade.order.account
+            or order.orderRef != info.orderRef
+        ):
+            raise ValueError("Amendment changes identity or account")
+        self.book.check_writable()
+        # placeOrder emits its local Modify event before returning.
+        self._amending_order_id = info.orderId
+        try:
+            trade = self.trader.modify(contract, order)
+        finally:
+            self._amending_order_id = None
+        info.signed_total_quantity = quantity
+        self.onOrderStatusEvent(trade)
+        return trade
 
     async def onNewOrderEvent(self, trade: ibi.Trade) -> None:
         """Report a broker order that lacks immediate Book registration."""
@@ -1057,7 +1115,13 @@ class Controller(Atom):
             if info.restoration_rejected:
                 self._report_restoration_rejection(info)
             if self.broker_ready and (
-                info.execution_gap() or info.pending_partial_entry
+                info.execution_gap()
+                or info.pending_partial_entry
+                or (
+                    info.protective_exit
+                    and info.active
+                    and info.quantity_conflict(trade)
+                )
             ):
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
@@ -1065,7 +1129,8 @@ class Controller(Atom):
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
-        self.onOrderStatusEvent(trade)
+        if self._amending_order_id != trade.order.orderId:
+            self.onOrderStatusEvent(trade)
 
     def register_position(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Apply one execution idempotently to Book projections."""
@@ -1513,6 +1578,7 @@ class Controller(Atom):
             signal_key=signal_key,
             position_id=position_id,
             params={"original_quantity": quantity, "account": account},
+            signed_total_quantity=submitted_quantity(order),
         )
         self.book.admit_manual_close(info, close, fill)
         return info

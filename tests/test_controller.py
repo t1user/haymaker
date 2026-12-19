@@ -2992,8 +2992,15 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
         asyncio.get_running_loop().call_soon(result.filledEvent.emit, result)
         return result
 
+    def modify(contract, order):
+        result = trader.trades[-1]
+        result.order = order
+        runtime.ib.orderModifyEvent.emit(result)
+        return result
+
     monkeypatch.setattr(order_saver, "save", stalled_save)
     monkeypatch.setattr(trader, "trade", send)
+    monkeypatch.setattr(trader, "modify", modify, raising=False)
     try:
         result = controller.trade(
             contract(),
@@ -3008,9 +3015,15 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
         assert await wait_for_condition(started.is_set)
         assert await wait_for_condition(lambda: callback.called)
         callback.assert_called_once_with(result)
-        result.order.totalQuantity = 2
+        amended = deepcopy(result.order)
+        amended.totalQuantity = 2
+        assert controller.modify(result.contract, amended) is result
+        assert info.signed_total_quantity == 2
+        result.order.totalQuantity = 3
         runtime.ib.orderModifyEvent.emit(result)
         assert info.orderRef == result.order.orderRef == seen[0]
+        assert info.signed_total_quantity == 2
+        assert controller._trading_disabled
         assert "Unknown broker trade" not in caplog.text
     finally:
         release.set()
@@ -3018,7 +3031,9 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
-    assert restored.orders.by_id(result.order.orderId).orderRef == seen[0]
+    saved = restored.orders.by_id(result.order.orderId)
+    assert saved.orderRef == seen[0]
+    assert saved.signed_total_quantity == 2
 
 
 def test_rejected_send_leaves_no_registration(controller_runtime, monkeypatch):

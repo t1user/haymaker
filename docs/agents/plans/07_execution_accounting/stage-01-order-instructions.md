@@ -1,7 +1,8 @@
 # Stage 1. Retain the submitted quantity independently of Trade
 
 This stage has no dependency. Plan 07 covers production code and its
-documentation only. Keep `ib_insync` unchanged.
+documentation. Update existing tests that exercise removed APIs or changed
+behavior with the operator's approval. Keep `ib_insync` unchanged.
 Keep one signed quantity because IB can update the Order in place or
 return a sparse Trade. The instruction records what Haymaker sent.
 Use `Trade.isDone()` to determine whether the order has finished working.
@@ -28,6 +29,11 @@ Use `Trade.isDone()` to determine whether the order has finished working.
   account a resize as a fill. Keep evidence of an OCA sibling's current
   working size separate from its submitted size. Never infer a sibling resize
   from another order's fill. An unresolved size conflict prevents new exposure.
+  `Controller.modify()` validates amendments to resident orders and records
+  the requested quantity after `Trader.modify()` returns. An untracked
+  Modify callback cannot change the submitted instruction.
+  Keep disputed protective orders available to the configured bracket policy.
+  Block new exposure while the dispute remains open.
 
 ## Persistence
 

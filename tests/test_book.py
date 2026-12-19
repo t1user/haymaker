@@ -129,8 +129,10 @@ def order_info(trade_: ibi.Trade, **kwargs) -> OrderInfo:
     )
 
 
-def test_order_info_persists_complete_trade_identifiers_and_fill():
-    trade_ = trade()
+@pytest.mark.parametrize("side, quantity", [("BUY", 1), ("SELL", -1)])
+def test_order_info_persists_complete_trade_identifiers_and_fill(side, quantity):
+    trade_ = trade(quantity=abs(quantity))
+    trade_.order.action = side
     record = FillRecord.from_fill(trade_, fill(trade_))
     info = order_info(trade_, fills=(record,))
 
@@ -142,6 +144,9 @@ def test_order_info_persists_complete_trade_identifiers_and_fill():
     assert encoded["permId"] == 101
     assert encoded["fills"][0]["deduplication_key"] == "exec-1"
     assert encoded["trade"]["Trade"]["order"]["Order"]["permId"] == 101
+    assert OrderInfo.decode(encoded).signed_total_quantity == quantity
+    del encoded["signed_total_quantity"]
+    assert OrderInfo.decode(encoded).signed_total_quantity == quantity
 
 
 @pytest.mark.parametrize("problem", ["duplicate", "mismatched", "missing"])

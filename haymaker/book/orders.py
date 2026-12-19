@@ -311,7 +311,45 @@ class FillRecord:
 
 
 @dataclass(kw_only=True)
-class OrderInfo:
+class OrderAttribution:
+    role: str
+    execution_model_name: str
+    contract_spec_key: str | None = None
+    signal_key: str | None = None
+    position_id: str | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.role = non_empty_string(self.role, "role")
+        self.execution_model_name = non_empty_string(
+            self.execution_model_name, "execution_model_name"
+        )
+        if self.signal_key is not None:
+            self.signal_key = non_empty_string(self.signal_key, "signal_key")
+        if self.position_id is not None:
+            self.position_id = non_empty_string(self.position_id, "position_id")
+        if not isinstance(self.params, Mapping):
+            raise TypeError("params must be a mapping")
+        params = dict(self.params)
+        if "roll_signals" in params:
+            params["roll_signals"] = deepcopy(params["roll_signals"])
+        self.params = readonly_mapping(params, "params")
+
+
+def submitted_quantity(order: ibi.Order, *, unknown: bool = False) -> float:
+    """Read the signed instruction when the source supplies a valid side and size."""
+    if not isinstance(order, ibi.Order):
+        raise TypeError("order must be an ib_insync.Order")
+    size = finite_number(order.totalQuantity, "totalQuantity")
+    if order.action in {"BUY", "SELL"} and 0 < size < ibi.util.UNSET_DOUBLE:
+        return size * action_to_signal(order.action)
+    if unknown:
+        return 0.0
+    raise ValueError("Order requires a BUY or SELL action and a positive quantity")
+
+
+@dataclass(kw_only=True)
+class OrderInfo(OrderAttribution):
     """Attribute one live or historical IB Trade to framework execution.
 
     Args:
@@ -324,6 +362,7 @@ class OrderInfo:
         signal_key: Optional signal execution input identity.
         position_id: Optional independently managed position identity.
         params: Diagnostic inputs captured at submission.
+        signed_total_quantity: Signed local instruction, independent of the Trade.
         partial_entry_finalized: A cancelled partial OPEN has been reconciled.
         fills: Normalized execution evidence already observed.
         pending_commissions: Fee callbacks waiting for independent execution evidence.
@@ -335,14 +374,9 @@ class OrderInfo:
     """
 
     trade: ibi.Trade
-    role: str
     submitted_at: datetime
-    execution_model_name: str
-    contract_spec_key: str | None = None
     legacy_accounted_exec_ids: frozenset[str] = frozenset()
-    signal_key: str | None = None
-    position_id: str | None = None
-    params: Mapping[str, Any] = field(default_factory=dict)
+    signed_total_quantity: float = 0.0
     fills: Sequence[FillRecord] = field(default_factory=tuple)
     pending_commissions: dict[str, FillRecord] = field(default_factory=dict)
     review_reason: str | None = None
@@ -365,7 +399,6 @@ class OrderInfo:
     clientId: int = field(init=False)
     permId: int = field(init=False)
     orderRef: str = field(init=False)
-    _roll_size: tuple[str, float] | None = field(default=None, init=False, repr=False)
     _persistence_priority: int = field(default=0, repr=False)
     _captured_status: ibi.OrderStatus | None = field(
         default=None, init=False, repr=False
@@ -373,6 +406,7 @@ class OrderInfo:
     _captured_log_length: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         if not isinstance(self.trade, ibi.Trade):
             raise TypeError("trade must be an ib_insync.Trade")
         order = self.trade.order
@@ -380,27 +414,23 @@ class OrderInfo:
         self.clientId = order.clientId
         self.permId = order.permId
         self.orderRef = order.orderRef
-        self.required_quantity = max(
-            finite_number(self.required_quantity, "required_quantity"),
-            self.observed_quantity(self.trade),
+        quantity = finite_number(self.signed_total_quantity, "signed_total_quantity")
+        if abs(quantity) == ibi.util.UNSET_DOUBLE:
+            raise ValueError("Invalid signed_total_quantity")
+        self.signed_total_quantity = quantity or submitted_quantity(
+            order, unknown=self.role == "UNKNOWN"
         )
-        self.role = non_empty_string(self.role, "role")
-        if self.role == "ROLL":
-            self._roll_size = order.action, order.totalQuantity
+        self.required_quantity = finite_number(
+            self.required_quantity, "required_quantity"
+        )
+        if self.signed_total_quantity:
+            self.required_quantity = max(
+                self.required_quantity,
+                self.observed_quantity(
+                    self.trade, submitted_size=abs(self.signed_total_quantity)
+                ),
+            )
         aware_datetime(self.submitted_at, "submitted_at")
-        self.execution_model_name = non_empty_string(
-            self.execution_model_name, "execution_model_name"
-        )
-        if self.signal_key is not None:
-            self.signal_key = non_empty_string(self.signal_key, "signal_key")
-        if self.position_id is not None:
-            self.position_id = non_empty_string(self.position_id, "position_id")
-        if "roll_signals" in self.params:
-            self.params = {
-                **self.params,
-                "roll_signals": deepcopy(self.params["roll_signals"]),
-            }
-        self.params = readonly_mapping(self.params, "params")
         if self.report_ready_at is not None:
             aware_datetime(self.report_ready_at, "report_ready_at")
         self.fills = tuple(self.fills)
@@ -418,9 +448,11 @@ class OrderInfo:
             raise ValueError(f"Unproven accounted quantity on orderId={self.orderId}")
 
     @staticmethod
-    def observed_quantity(trade: ibi.Trade) -> float:
+    def observed_quantity(trade: ibi.Trade, *, submitted_size: float = 0.0) -> float:
         """Return the minimum execution quantity proved by IB order evidence."""
-        total = finite_number(trade.order.totalQuantity, "totalQuantity")
+        total = (
+            finite_number(trade.order.totalQuantity, "totalQuantity") or submitted_size
+        )
         filled = finite_number(trade.orderStatus.filled, "filled")
         completed = finite_number(trade.order.filledQuantity, "filledQuantity")
         if completed == ibi.util.UNSET_DOUBLE:
@@ -437,22 +469,42 @@ class OrderInfo:
         return max(filled, completed)
 
     def observe_trade(self, trade: ibi.Trade) -> float:
-        """Supply the resident size for a sparse completed order before rebinding."""
-        if trade.isDone() and trade.order.totalQuantity == 0:
-            trade.order.totalQuantity = (
-                self._roll_size[1]
-                if self._roll_size
-                else self.trade.order.totalQuantity
-            )
-        if (
-            self._roll_size
-            and (trade.order.action, trade.order.totalQuantity) != self._roll_size
-        ):
-            raise OrderIdentityError("Changed roll order size or side")
+        """Check broker size evidence before rebinding an attributed order."""
+        quantity = self.signed_total_quantity
+        if self.role == "UNKNOWN":
+            return self.observed_quantity(trade) if quantity else 0.0
+        order = trade.order
+        total = abs(quantity)
+        if trade.isDone() and order.totalQuantity == 0:
+            order.totalQuantity = total
+        if self.quantity_conflict(trade) and not self.protective_exit:
+            kind = "roll " if self.role == "ROLL" else ""
+            raise OrderIdentityError(f"Changed {kind}order size or side")
         observed = self.observed_quantity(trade)
-        if self.required_quantity > trade.order.totalQuantity:
-            raise ValueError("Order size below verified filled quantity")
+        if self.required_quantity > total:
+            raise OrderIdentityError("Order size below verified filled quantity")
         return observed
+
+    @property
+    def protective_exit(self) -> bool:
+        return self.role in {"STOP_LOSS", "TAKE_PROFIT"}
+
+    def quantity_conflict(self, trade: ibi.Trade) -> bool:
+        """Check the broker's side and size against the accepted instruction."""
+        order = trade.order
+        quantity = self.signed_total_quantity
+        total = abs(quantity)
+        action = "BUY" if quantity > 0 else "SELL"
+        oca_reduction = (
+            (self.protective_exit or self.role == "CLOSE")
+            and order.ocaGroup
+            and order.ocaGroup == self.trade.order.ocaGroup
+            and order.ocaType in {2, 3}
+            and 0 < order.totalQuantity < total
+        )
+        return (bool(order.action) and order.action != action) or (
+            order.totalQuantity != total and not oca_reduction
+        )
 
     def execution_gap(self) -> bool:
         """Check normalized executions against all verified quantity observations."""
@@ -696,14 +748,6 @@ class OrderInfo:
         return max(self._persistence_priority, int(timestamp.timestamp() * 1000))
 
     @property
-    def signed_total_quantity(self) -> float:
-        """Return the signed submitted order quantity."""
-
-        return self.trade.order.totalQuantity * action_to_signal(
-            self.trade.order.action
-        )
-
-    @property
     def signed_working_quantity(self) -> float:
         """Return the unfilled signed quantity still working at IB."""
 
@@ -801,7 +845,7 @@ class OrderInfo:
                 raise ValueError("Execution shares must be positive")
             quantity += shares
             cost += shares * price
-        if quantity > self.trade.order.totalQuantity:
+        if quantity > abs(self.signed_total_quantity):
             raise ValueError("Execution quantity exceeds submitted order quantity")
         return quantity, cost
 
@@ -857,6 +901,7 @@ class OrderInfo:
             "clientId": self.clientId,
             "orderRef": self.orderRef,
             "permId": self.permId,
+            "signed_total_quantity": self.signed_total_quantity,
             "trade": tree(self.trade),
             "trade_log": tree(self.trade_log),
             "role": self.role,
@@ -898,6 +943,21 @@ class OrderInfo:
         ):
             raise ValueError("Invalid Book order schema")
         trade = decode_tree(data["trade"])
+        legacy_quantity = "signed_total_quantity" not in data
+        try:
+            quantity = (
+                submitted_quantity(trade.order, unknown=data["role"] == "UNKNOWN")
+                if legacy_quantity
+                else finite_number(
+                    data["signed_total_quantity"], "signed_total_quantity"
+                )
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Order {data['orderId']} has invalid side or size"
+            ) from exc
+        if not quantity and data["role"] != "UNKNOWN":
+            raise ValueError(f"Order {data['orderId']} has no submitted quantity")
         params = dict(data.get("params", {}))
         if data["role"] in {"OPEN", "CLOSE"} and isinstance(
             params.get("metadata"), Mapping
@@ -908,6 +968,7 @@ class OrderInfo:
             params = decode_tree(params)
         info = cls(
             trade=trade,
+            signed_total_quantity=quantity,
             trade_log=tuple(
                 decode_tree(data["trade_log"]) if "trade_log" in data else trade.log
             ),
@@ -940,6 +1001,27 @@ class OrderInfo:
             _persistence_priority=int(data.get("priority", 0)),
         )
         info.clientId = data["clientId"]
+        if legacy_quantity and info.role != "UNKNOWN":
+            try:
+                if info.required_quantity > abs(quantity):
+                    raise ValueError("Verified quantity exceeds the saved size")
+                info._execution_totals(info.fills)
+                if not isinstance(trade.contract, ibi.Bag) and any(
+                    fill_direction(record) * quantity <= 0
+                    or record.contract != trade.contract
+                    for record in info.fills
+                ):
+                    raise ValueError("Accounted executions disagree with the order")
+                if (
+                    info.role == "MANUAL"
+                    and "original_quantity" in info.params
+                    and info.params.get("original_quantity") != -quantity
+                ):
+                    raise ValueError("Manual close disagrees with the original holding")
+            except ValueError as exc:
+                raise ValueError(
+                    f"Order {info.orderId} has ambiguous submitted quantity or side"
+                ) from exc
         if (info.orderId, info.permId, info.orderRef) != (
             data["orderId"],
             data["permId"],
@@ -988,7 +1070,7 @@ class OrderStore:
             )
         info._accept_identity(info.trade)
         info.required_quantity = max(
-            info.required_quantity, info.observed_quantity(info.trade)
+            info.required_quantity, info.observe_trade(info.trade)
         )
         info._persistence_priority = info.priority
         if (
@@ -1104,6 +1186,17 @@ class OrderStore:
         """Fall back to broker permanent-id order lookup."""
 
         return self._by_perm_id.get(perm_id)
+
+    def disputed_protection(self) -> OrderInfo | None:
+        """Find a working protective exit whose broker instruction needs review."""
+        return next(
+            (
+                info
+                for info in self.active()
+                if info.protective_exit and info.quantity_conflict(info.trade)
+            ),
+            None,
+        )
 
     def query(
         self,

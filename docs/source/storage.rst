@@ -200,6 +200,18 @@ use memory. The archive stays in ``orders`` for offline inspection. A rejected
 insert or revision conflict requires operator review. Preserve the archive
 and check broker identity before resuming.
 
+Each attributed order stores its signed instruction in
+``signed_total_quantity``. Broker diagnostics record the size IB supplies
+at the time of observation. A deliberate local amendment updates the
+instruction. An OCA reduction can change the broker's working size
+independently. Book can restore earlier schema 2 records from the saved
+order when its side and size agree with accounted executions and ownership.
+Review ambiguous records offline before resuming.
+
+After sparse broker diagnostics are persisted, older readers can reject
+records with omitted size or identity fields. Check stored records and
+reconcile with the broker before deploying an older version.
+
 The ordered ``fills`` on each order identify the executions Book has
 accounted for. Each ``deduplication_key`` must be unique within the order.
 Converted ``legacy_accounted_exec_ids`` record which executions the source

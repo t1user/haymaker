@@ -37,7 +37,7 @@ from haymaker.book import (
 from haymaker.misc import decode_tree, tree
 from haymaker.saver import AbstractBaseSaver, create_order_indexes
 from haymaker.book.persistence import book_metadata
-from haymaker.book.orders import execution_totals
+from haymaker.book.orders import execution_totals, submitted_quantity
 
 BATCH_SIZE = 256
 UTC_CODEC = CodecOptions(tz_aware=True)
@@ -171,6 +171,7 @@ def convert_order(
     role = order_role(action)
     if role == "TARGET_ADJUSTMENT":
         raise ValueError("TARGET_ADJUSTMENT is not a dev execution action")
+    quantity = submitted_quantity(trade.order, unknown=role == "UNKNOWN")
     fills = [FillRecord.from_fill(trade, fill).encode() for fill in trade.fills]
     source_id = document.get("_id", trade.order.orderId)
     migration = provenance(
@@ -210,7 +211,7 @@ def convert_order(
         "fills": fills,
         "pending_commissions": [],
         "review_reason": None,
-        "required_quantity": OrderInfo.observed_quantity(trade),
+        "required_quantity": OrderInfo.observed_quantity(trade) if quantity else 0.0,
         "discrepancy": None,
         "execution_resolution": None,
         "report_ready_at": None,
@@ -223,7 +224,9 @@ def convert_order(
         if not isinstance(document["accounted_exec_ids"], (list, tuple)):
             raise ValueError("Invalid legacy fill keys")
         result["legacy_accounted_exec_ids"] = list(document["accounted_exec_ids"])
-    result["terminated"] = OrderInfo.decode(result)._incomplete_reason() is None
+    info = OrderInfo.decode(result)
+    result["signed_total_quantity"] = info.signed_total_quantity
+    result["terminated"] = info._incomplete_reason() is None
     return result
 
 

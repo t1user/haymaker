@@ -335,6 +335,10 @@ class SyncCoordinator:
             settled = await sync_brackets(self.controller)
         except BracketSyncError as exc:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
+        if settled and (disputed := book.orders.disputed_protection()) is not None:
+            raise SyncBrokenStateError(
+                f"Protective order {disputed.orderId} has unresolved size or side"
+            )
         self.needs_snapshot = not settled or before != book.mutation_number
         return (
             not self.needs_snapshot and self.controller.comparison_interrupted() is None

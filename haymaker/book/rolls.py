@@ -21,12 +21,14 @@ from ..validators import (
     qualified_contract,
 )
 from ..saver import AbstractBaseSaver
-from .orders import OrderInfo, execution_totals, fill_direction
+from .orders import OrderAttribution, OrderInfo, execution_totals, fill_direction
 from .persistence import utc_now, PersistenceWriter
 from .targets import ContractTarget
 
 
-def roll_endpoints(info: OrderInfo) -> tuple[ibi.Contract, ibi.Contract]:
+def roll_endpoints(
+    contract: ibi.Contract, info: OrderAttribution
+) -> tuple[ibi.Contract, ibi.Contract]:
     """Verify that the declared endpoints match the actual calendar spread."""
     old, new = info.params.get("old_contract"), info.params.get("new_contract")
     if (
@@ -35,7 +37,7 @@ def roll_endpoints(info: OrderInfo) -> tuple[ibi.Contract, ibi.Contract]:
         or not isinstance(new, ibi.Contract)
     ):
         raise ValueError("BAG requires registered roll endpoints")
-    legs = info.trade.contract.comboLegs
+    legs = contract.comboLegs
     if (
         old.conId == new.conId
         or not legs
@@ -47,7 +49,9 @@ def roll_endpoints(info: OrderInfo) -> tuple[ibi.Contract, ibi.Contract]:
     return old, new
 
 
-def shared_signals(info: OrderInfo) -> list[dict[str, Any]]:
+def shared_signals(
+    contract: ibi.Contract, info: OrderAttribution, signed_quantity: float
+) -> list[dict[str, Any]]:
     """Validate detached membership even after the roll has been released."""
     members = info.params.get("roll_signals")
     if (
@@ -57,7 +61,7 @@ def shared_signals(info: OrderInfo) -> list[dict[str, Any]]:
         or info.position_id is not None
         or info.contract_spec_key is not None
         or "roll_participant" in info.params
-        or not isinstance(info.trade.contract, ibi.Bag)
+        or not isinstance(contract, ibi.Bag)
         or info.role != "ROLL"
     ):
         raise ValueError("Invalid shared roll ownership")
@@ -82,19 +86,14 @@ def shared_signals(info: OrderInfo) -> list[dict[str, Any]]:
         signals.add(key)
         positions.add(position)
         quantity += amount
-    if (
-        not quantity
-        or info.trade.order.action not in {"BUY", "SELL"}
-        or info.trade.order.totalQuantity <= 0
-        or info.signed_total_quantity != quantity
-    ):
+    if not quantity or signed_quantity != quantity:
         raise ValueError("Shared roll size or side differs from its members")
     return members
 
 
 def roll_movements(info: OrderInfo) -> tuple[float, float]:
     """Count explicit legs when present, otherwise use the aggregate BAG."""
-    old, new = roll_endpoints(info)
+    old, new = roll_endpoints(info.trade.contract, info)
     quantity = info.signed_total_quantity
     aggregate = old_leg = new_leg = 0.0
     for record in info.fills:

@@ -33,6 +33,7 @@ from ..saver import AbstractBaseSaver, MongoSaver
 from .manual import ExecutionSafety, ManualClose
 from .orders import (
     EMERGENCY_CLOSE,
+    OrderAttribution,
     OrderInfo,
     FillRecord,
     OrderStore,
@@ -323,14 +324,21 @@ class Book:
             contract_spec_key=key, contract_spec=registry.contract_spec_for(contract)
         )
 
-    def _verify_shared_roll(self, info: OrderInfo, *, registering: bool) -> None:
-        members = shared_signals(info)
-        old, new = roll_endpoints(info)
+    def _verify_shared_roll(
+        self,
+        contract: ibi.Contract,
+        order: ibi.Order,
+        info: OrderAttribution,
+        signed_quantity: float,
+        resident: OrderInfo | None,
+    ) -> None:
+        members = shared_signals(contract, info, signed_quantity)
+        old, new = roll_endpoints(contract, info)
         registry = self.contract_registry
         if (
             self.execution_mode is not ExecutionMode.SIGNAL
             or not self.account
-            or info.trade.order.account not in ("", self.account)
+            or order.account not in ("", self.account)
             or registry is None
             or not isinstance(old, ibi.Future)
             or not isinstance(new, ibi.Future)
@@ -341,9 +349,9 @@ class Book:
             raise ValueError("Shared roll account, mode or series mismatch")
         roll = self.rolls.for_series(info.params["roll_state_key"])
         if (
-            not registering
-            and info.terminal
-            and not info.execution_gap()
+            resident is not None
+            and resident.terminal
+            and not resident.execution_gap()
             and (
                 roll is None
                 or roll.stage is FutureRollStage.COMPLETE
@@ -360,11 +368,11 @@ class Book:
                 info.params.get(key) != value
                 for key, value in roll._bag_params().items()
             )
-            or (registering and roll.stage is not FutureRollStage.SUBMITTING_ROLL)
-            or (not registering and roll.roll_order_id != info.orderId)
+            or (resident is None and roll.stage is not FutureRollStage.SUBMITTING_ROLL)
+            or (resident is not None and roll.roll_order_id != resident.orderId)
         ):
             raise ValueError("Shared roll differs from the reserved group")
-        if registering:
+        if resident is None:
             if self.safety.for_contract(old) or self.safety.for_contract(new):
                 raise ValueError("Shared roll endpoint reserved for manual close")
             for member in members:
@@ -381,32 +389,49 @@ class Book:
                     raise ValueError("Shared roll position unavailable")
 
     def order_owner(self, info: OrderInfo) -> ContractExecutionState | None:
-        """Resolve contract execution attribution before broker submission."""
+        """Resolve the ownership of a registered or restored order."""
+        resident = self.orders.by_id(info.orderId)
+        if resident is None:
+            info.observe_trade(info.trade)
+        return self._order_owner(
+            info.trade.contract,
+            info.trade.order,
+            info,
+            info.signed_total_quantity,
+            resident,
+        )
+
+    def _order_owner(
+        self,
+        contract: ibi.Contract,
+        order: ibi.Order,
+        info: OrderAttribution,
+        signed_quantity: float,
+        resident: OrderInfo | None = None,
+    ) -> ContractExecutionState | None:
         if "roll_signals" in info.params:
-            self._verify_shared_roll(
-                info, registering=self.orders.by_id(info.orderId) is None
-            )
+            self._verify_shared_roll(contract, order, info, signed_quantity, resident)
             return None
         if info.signal_key and info.contract_spec_key is not None:
             raise ValueError("Conflicting order attribution")
         if info.role == "UNKNOWN":
             return None
-        if info.signal_key and not isinstance(info.trade.contract, ibi.Bag):
+        if info.signal_key and not isinstance(contract, ibi.Bag):
             return None
         if info.role == "LIQUIDATION":
             return next(
                 (
                     owner
                     for owner in self.positions._contracts.values()
-                    if info.trade.contract.conId in owner.positions
-                    and owner.positions[info.trade.contract.conId].filled_quantity
-                    == -info.signed_total_quantity
+                    if contract.conId in owner.positions
+                    and owner.positions[contract.conId].filled_quantity
+                    == -signed_quantity
                 ),
                 None,
             )
-        if not isinstance(info.trade.contract, ibi.Bag):
-            return self._owner(info.trade.contract)
-        old, new = roll_endpoints(info)
+        if not isinstance(contract, ibi.Bag):
+            return self._owner(contract)
+        old, new = roll_endpoints(contract, info)
         if (
             self.execution_mode is ExecutionMode.SIGNAL
             and not info.signal_key
@@ -437,7 +462,7 @@ class Book:
                 self._member_key(signal.target_contract)
         for info in self.orders.query():
             if "roll_signals" in info.params:
-                self._verify_shared_roll(info, registering=False)
+                self.order_owner(info)
                 continue
             if info._incomplete_reason() is None:
                 continue
@@ -1112,8 +1137,7 @@ class Book:
         quantity = close.original_quantity
         remaining = abs(quantity) - sum(item.execution.shares for item in info.fills)
         if (
-            trade.order.totalQuantity != abs(quantity)
-            or trade.order.action != ("SELL" if quantity > 0 else "BUY")
+            info.signed_total_quantity != -quantity
             or info.position_id != close.position_id
             or info.signal_key != close.signal_key
             or self.positions.filled_quantity(trade.contract)
@@ -1378,7 +1402,10 @@ class Book:
         signals = [(info.signal_key, info.position_id)] if info.signal_key else []
         if "roll_signals" in info.params:
             signals = [
-                (m["signal_key"], m["position_id"]) for m in shared_signals(info)
+                (m["signal_key"], m["position_id"])
+                for m in shared_signals(
+                    info.trade.contract, info, info.signed_total_quantity
+                )
             ]
         for key, position_id in signals:
             state = self.positions._for_signal(key)
