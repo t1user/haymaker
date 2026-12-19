@@ -1309,3 +1309,43 @@ async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defe
     assert controller._trading_disabled
     assert fresh.book.targets.for_signal("alpha").target_quantity == 2
     assert len(session.submitted) == 3 and not session.cancellations
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("net", [3, 2])
+async def test_missing_entry_status_after_disconnect(
+    entry_path, restart_entry, order_saver, state_saver, monkeypatch, cold, net
+):
+    """Executions and a matching net cannot prove a missing order's status."""
+    runtime, broker, _, _ = entry_path
+    runtime.book.publish_identity(
+        mode=runtime.controller.execution_mode, account="test"
+    )
+    (entry,) = broker.submitted
+    assert await wait_for_condition(lambda: entry.orderStatus.status == "Submitted")
+    item = broker.execute(entry)
+    assert runtime.book.positions.filled_quantity(entry.contract) == 3
+    assert entry.orderStatus.status == "Submitted"
+    broker.quantities[entry.contract] = net
+    if cold:
+        order_saver.round_trip_bson()
+        state_saver.round_trip_bson()
+        runtime, broker, controller, _ = restart_entry(runtime, broker)
+    else:
+        controller = runtime.controller
+        controller.suspend_broker_work()
+        broker.reconnect()
+        monkeypatch.setattr(broker, "isConnected", lambda: True)
+    broker.completed_orders = []
+    controller.sync_resync_delay = 0
+    assert not broker.trades()
+    assert [f.execution.execId for f in broker.fills()] == [item.execution.execId]
+    outcome = await (controller.run() if cold else controller.sync())
+    assert outcome is SyncOutcome.FAILED and controller._trading_disabled
+    assert not broker.openTrades() and len(broker.submitted) == 1
+    owner = runtime.book.orders.by_id(entry.order.orderId)
+    assert owner.trade.orderStatus.status == "Submitted"
+    assert owner.discrepancy["broker_quantity"] == net
+    assert owner.discrepancy["book_quantity"] == 3
+    assert [f.execution.execId for f in owner.fills] == [item.execution.execId]
+    assert runtime.book.positions.filled_quantity(entry.contract) == 3

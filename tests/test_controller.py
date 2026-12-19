@@ -3308,8 +3308,13 @@ async def test_one_adjustment_check_for_multiple_owners(controller_runtime, stat
         execution_model_name="serial",
     )
     callbacks = []
+
+    def observe(owner):
+        quantity = runtime.book.positions.filled_quantity(trade.contract)
+        callbacks.append((owner, quantity))
+
     for owner in ("model", "roll", "roll"):
-        controller.bind_adjustment(trade, owner, partial(callbacks.append, owner))
+        controller.bind_adjustment(trade, owner, partial(observe, owner))
     if status == "Filled":
         item = fill(trade)
         item.commissionReport.execId = ""
@@ -3320,11 +3325,9 @@ async def test_one_adjustment_check_for_multiple_owners(controller_runtime, stat
     controller.onOrderStatusEvent(trade)
     controller.onOrderStatusEvent(trade)
     assert not callbacks
-    assert controller._scheduled_adjustments == {trade.order.orderId}
+    assert controller.execution_in_progress
     if status != "Filled":
         assert runtime.book.orders.by_id(trade.order.orderId) is None
-    await asyncio.sleep(0)
-    assert callbacks == ["model", "roll"]
-    assert (
-        not controller._adjustment_callbacks and not controller._scheduled_adjustments
-    )
+    assert await wait_for_condition(lambda: not controller.execution_in_progress)
+    quantity = 1 if status == "Filled" else 0
+    assert sorted(callbacks) == [("model", quantity), ("roll", quantity)]

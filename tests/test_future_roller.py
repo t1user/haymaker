@@ -115,7 +115,7 @@ class FakeTrader:
 
 
 class FakeController:
-    """Register roll orders in Book while recording broker side effects."""
+    """Exercise roll decisions with immediate outcomes and synchronous callbacks."""
 
     def __init__(
         self,
@@ -217,11 +217,11 @@ class FakeController:
             self.book.bind_order_events(trade, owner, statusEvent=completed)
 
     def cancel(self, trade: ibi.Trade) -> ibi.Trade:
-        """Make cancellation immediate while preserving normal callbacks."""
+        """Complete the cancellation inside this policy test."""
 
         self.cancelled.append(trade)
         trade.orderStatus.status = ibi.OrderStatus.Cancelled
-        # Keep both broker events in the same turn before acknowledgement.
+        # Keep the order resident while both test callbacks inspect it.
         with self.book._writer.operation():
             self.book.rebind_trade(trade)
             trade.statusEvent.emit(trade)

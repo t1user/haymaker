@@ -585,7 +585,10 @@ async def test_close_copies_surviving_oca(position, cancel):
     signal.onData(observation(1))
     await broker.fill(broker.submitted[0])
     model.oca_type = default
+    group = broker.submitted[1].order.ocaGroup
+    assert group
     for i, trade in enumerate(broker.submitted[1:], 1):
+        assert trade.order.ocaGroup == group
         assert trade.order.ocaType == kind
         if cancel in (i, "both"):
             broker.confirm_cancel(trade)
@@ -593,14 +596,14 @@ async def test_close_copies_surviving_oca(position, cancel):
     close = broker.submitted[-1]
     assert len(broker.submitted) == 4
     assert close.order.ocaType == (0 if cancel == "both" else kind)
-    assert close.order.ocaGroup == (
-        "" if cancel == "both" else broker.submitted[1].order.ocaGroup
-    )
+    assert close.order.ocaGroup == ("" if cancel == "both" else group)
+    assert (close.order.action, close.order.totalQuantity) == ("SELL", 2)
     assert not broker.cancellations
     await broker.fill(close)
     assert not broker.cancellations
     assert not broker.openTrades()
     assert broker.quantities[close.contract] == 0
+    assert runtime.book.positions.filled_quantity(close.contract) == 0
 
 
 @pytest.mark.parametrize(

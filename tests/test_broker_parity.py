@@ -338,9 +338,9 @@ def test_terminal_fallback_recovers_offsetting_executions_even_when_net_matches(
         for info in archived
     } == {1: ["1"], 2: ["2"]}
     assert book.positions.by_contract() == {}
-    assert saves.call_count == 4
+    saves.reset_mock()
     assert not OrderSync(broker, book).run().recovered_fills
-    assert saves.call_count == 4
+    saves.assert_not_called()
 
 
 @pytest.mark.parametrize("in_place", [False, True])
@@ -899,7 +899,14 @@ async def test_resident_offsetting_gaps_share_one_refresh(
     ib = runtime.ib
     ib.reqCompletedOrdersAsync.return_value = session
     monkeypatch.setattr(ib, "fills", lambda: cache)
-    monkeypatch.setattr(ib, "reqPositionsAsync", AsyncMock(return_value=[]))
+    reads = []
+
+    async def positions():
+        accounted = sorted(row["orderId"] for row in order_saver.read() if row["fills"])
+        reads.append((ib.reqExecutionsAsync.await_count, accounted))
+        return []
+
+    monkeypatch.setattr(ib, "reqPositionsAsync", AsyncMock(side_effect=positions))
     controller.sync_resync_delay = 0
     controller.sync_max_attempts = 1 if returned == 2 else 3
 
@@ -917,7 +924,9 @@ async def test_resident_offsetting_gaps_share_one_refresh(
     )
     ib.reqExecutionsAsync.assert_awaited_once_with()
     assert ib.reqCompletedOrdersAsync.await_count == int(history)
-    assert ib.reqPositionsAsync.await_count == 3
+    assert 2 <= len(reads) <= 3
+    assert reads[0] == (0, [])
+    assert reads[-1] == (1, list(range(1, returned + 1)))
     restored = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )

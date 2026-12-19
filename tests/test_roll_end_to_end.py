@@ -1863,8 +1863,10 @@ async def test_full_roll_exit_cancels_sibling_before_fill_status(
 
 
 @pytest.mark.parametrize("rejected", [False, True])
-async def test_roll_sibling_cancel_disconnect(rolling, monkeypatch, rejected):
-    """A synchronous disconnect stops cancellation and invalidates the timeout."""
+async def test_roll_sibling_cancel_disconnect(
+    rolling, monkeypatch, rejected, restart_group, state_saver
+):
+    """Inject suspension inside a local call to check the generation guard."""
     runtime, broker, controller, _ = rolling
     state, stop, profit = await _pending_roll_exits(rolling, rejected)
     beta = state.brackets["beta"].replacements
@@ -1890,6 +1892,21 @@ async def test_roll_sibling_cancel_disconnect(rolling, monkeypatch, rejected):
     assert requests == [profit]
     assert state.generation not in controller.future_roller.executor._waits
     assert runtime.book.rolls.for_series(state.series_key).stage is state.stage
+    resumed = restart_group(rolling)
+    fresh, session, restarted, _ = resumed
+    # The first comparison schedules a separate verification of both expiries.
+    await restarted.sync()
+    expected = FutureRollStage.BLOCKED if rejected else FutureRollStage.COMPLETE
+    assert await wait_for_condition(
+        lambda: fresh.book.rolls.for_series(state.series_key).stage is expected
+    )
+    assert await restarted.sync() is (
+        SyncOutcome.FAILED if rejected else SyncOutcome.OK
+    )
+    assert restarted._trading_disabled is rejected
+    _check_endpoints(resumed, state_saver, 4, -1)
+    assert len(_spreads(session)) == 1
+    assert len(session.submitted) == len(broker.submitted)
 
 
 @pytest.mark.parametrize("policy", ["ignore", "warn", "restore", "remove"])
@@ -1953,7 +1970,7 @@ async def test_roll_batch_waits_for_all_acknowledgements(
     assert controller.execution_in_progress
     pending = runtime.book.rolls.for_signal("alpha")
     controller.future_roller.recover()
-    assert len(batch) == 4
+    assert broker.submitted[before:] == batch
     gate = asyncio.Event()
     started = asyncio.Event()
     request = broker.reqPositionsAsync
@@ -1969,16 +1986,16 @@ async def test_roll_batch_waits_for_all_acknowledgements(
         broker.acknowledge(trade, "PreSubmitted")
         await settle_events()
         assert runtime.book.rolls.for_signal("alpha") == pending
-    assert started.is_set()
+    assert await wait_for_condition(started.is_set)
+    assert broker.submitted[before:] == batch
     gate.set()
-    await settle_events()
-    assert len(batch) == 4
-    state = runtime.book.rolls.for_series(pending.series_key)
-    assert state.stage is (
-        FutureRollStage.BLOCKED if rejected else FutureRollStage.COMPLETE
+    expected = FutureRollStage.BLOCKED if rejected else FutureRollStage.COMPLETE
+    assert await wait_for_condition(
+        lambda: runtime.book.rolls.for_series(pending.series_key).stage is expected
     )
     if controller._extra_sync:
         await controller._extra_sync
+    assert broker.submitted[before:] == batch
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -2015,7 +2032,16 @@ async def test_restart_pending_cancel(rolling, restart_group, state_saver, missi
 
 @pytest.mark.parametrize("rejected", [False, True])
 @pytest.mark.parametrize(
-    "interrupt", ["uncertain", "waiting", "bad_oca", "oversized", "tif", "outsideRth"]
+    "interrupt",
+    [
+        "uncertain",
+        "waiting",
+        "bad_oca",
+        "oversized",
+        "conflicting_status",
+        "tif",
+        "outsideRth",
+    ],
 )
 async def test_recover_batch(
     rolling, restart_group, state_saver, monkeypatch, rejected, interrupt
@@ -2048,9 +2074,16 @@ async def test_recover_batch(
     batch = [t for t in session.openTrades() if t.orderStatus.status == "PendingSubmit"]
     if interrupt == "bad_oca":
         batch[-1].order.ocaGroup = "unrelated"
-    if interrupt == "oversized":
-        batch[-1].orderStatus.remaining = batch[-1].order.totalQuantity + 1
-        batch[-1].orderStatus.status = "Submitted"
+    if interrupt in {"oversized", "conflicting_status"}:
+        last = batch[-1]
+        submitted_size = last.order.totalQuantity
+        if interrupt == "oversized":
+            session.resize(last, submitted_size + 1)
+            assert last.order.totalQuantity == submitted_size + 1
+        else:
+            last.orderStatus.remaining = submitted_size + 1
+            assert last.order.totalQuantity == submitted_size
+        last.orderStatus.status = "Submitted"
     if interrupt in {"tif", "outsideRth"}:
         stop = batch[0].order
         assert stop.tif == "GTC" and stop.outsideRth
@@ -2145,6 +2178,7 @@ async def test_old_expiry_recovery_after_disconnect(
 
 
 async def test_roll_cancel_disconnect_stops_loop(rolling, monkeypatch, restart_group):
+    """Inject suspension during the first local request and resume the rest once."""
     await _open_group(rolling)
     runtime, broker, controller, _ = rolling
     cancel = controller.cancel
