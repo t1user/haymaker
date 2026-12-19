@@ -605,8 +605,13 @@ class Book:
             and info._same_trade_facts(trade)
         )
         log_length = len(info.trade_log)
+        previous_required = info.required_quantity
         self.orders._rebind(info, trade)
-        if not unchanged or len(info.trade_log) != log_length:
+        if (
+            not unchanged
+            or info.required_quantity != previous_required
+            or len(info.trade_log) != log_length
+        ):
             self.save_order(info)
 
     def unbind_order_events(self, order_id: int, owner: object) -> None:
@@ -1373,7 +1378,7 @@ class Book:
                 reason="Full execution evidence",
             )
             info.discrepancy = None
-            info.required_quantity = abs(info.signed_total_quantity)
+            info.retain_required_quantity(abs(info.signed_total_quantity))
         for record in additions:
             info.pending_commissions.pop(record.deduplication_key, None)
         info.fills = merged

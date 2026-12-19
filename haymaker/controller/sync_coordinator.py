@@ -88,7 +88,7 @@ class SyncRequests:
     """Broker history shared by the passes of one serialized sync cycle."""
 
     completed: list[ibi.Trade] | None = None
-    executions: bool = False
+    executions: list[ibi.Fill] | None = None
     flex: bool = False
 
 
@@ -180,7 +180,10 @@ class SyncCoordinator:
 
         try:
             order_sync = OrderSync(
-                self.controller.ib, book, self.controller._broker_account
+                self.controller.ib,
+                book,
+                self.controller._broker_account,
+                history=self.requests.executions or (),
             )
             order_sync.run()
             if order_sync.unresolved:
@@ -204,7 +207,7 @@ class SyncCoordinator:
         if order_sync.unresolved or order_sync.terminal_gaps:
             for gap in order_sync.terminal_gaps:
                 log.warning(gap)
-            if not self.requests.executions:
+            if self.requests.executions is None:
                 await self._refresh_executions(position_snapshot.positions)
             elif not self.requests.flex:
                 await self._recover_flex()
@@ -447,7 +450,7 @@ class SyncCoordinator:
 
     async def _refresh_executions(self, positions: tuple[ibi.Position, ...]) -> None:
         """IB caches historical responses without emitting a live event."""
-        self.requests.executions = True
+        self.requests.executions = []
         try:
             fills = await asyncio.wait_for(
                 self.controller.ib.reqExecutionsAsync(),
@@ -459,6 +462,7 @@ class SyncCoordinator:
             return
         if self.controller.comparison_interrupted() is None:
             self.controller.verify_broker_account(positions, fills)
+            self.requests.executions = fills
             self.refreshed = True
 
     def _verify_manual_closes(self, ready: set[ManualClose]) -> bool:

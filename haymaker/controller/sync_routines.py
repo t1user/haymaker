@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Iterable
+from itertools import chain
 from typing import Self
 
 import ib_insync as ibi
@@ -19,7 +20,14 @@ log = logging.getLogger(__name__)
 class OrderSync:
     """Compare resident orders with one snapshot of broker session evidence."""
 
-    def __init__(self, ib: ibi.IB, book: Book, account: str | None = None) -> None:
+    def __init__(
+        self,
+        ib: ibi.IB,
+        book: Book,
+        account: str | None = None,
+        *,
+        history: Iterable[ibi.Fill] = (),
+    ) -> None:
         self.book = book
         self.account = account
         self.unknown: list[ibi.Trade] = []
@@ -30,7 +38,7 @@ class OrderSync:
         self.open_ids: set[int] = set()
         self._session: dict[int, ibi.Trade] = {}
         self._fills: dict[int, list[ibi.Fill]] = defaultdict(list)
-        self._expected: dict[int, float] = defaultdict(float)
+        self._observed_quantities: dict[int, list[float]] = defaultdict(list)
         self._open: list[tuple[OrderInfo, ibi.Trade]] = []
         for trade in ib.openTrades():
             info = self._observe(trade)
@@ -46,7 +54,7 @@ class OrderSync:
             info = self._observe(trade)
             if info is not None:
                 self._session[info.orderId] = trade
-        for fill in ib.fills():
+        for fill in chain(ib.fills(), history):
             execution = fill.execution
             candidate = book.orders.by_perm_id(execution.permId)
             if candidate is None:
@@ -72,7 +80,8 @@ class OrderSync:
             self._check_account(trade.order.account)
             key = info.orderId
             observed = info.observe_trade(trade)
-            self._expected[key] = max(self._expected[key], observed)
+            if observed > info.required_quantity:
+                self._observed_quantities[key].append(observed)
             if trade is not info.trade:
                 self._fills[key].extend(trade.fills)
         return info
@@ -143,9 +152,9 @@ class OrderSync:
                     accepted_order_id=info.orderId,
                 ):
                     self._check_account(fill.execution.acctNumber)
-            expected = max(info.observe_trade(info.trade), self._expected[key])
-            if expected > info.required_quantity:
-                info.required_quantity = expected
+            if info.retain_required_quantity(
+                info.observe_trade(info.trade), *self._observed_quantities.pop(key, ())
+            ):
                 self.book.save_order(info)
             received = len(info.fills)
             self.book.recover_terminal_executions(info, fills)

@@ -438,9 +438,12 @@ and distinguish pre-existing failures from regressions.
   Callback accounting is always active; do not reintroduce a callback hold.
   Share history requests across retries. Check completed orders for missing
   terminal status and refresh executions once per cycle for all known gaps.
-  Rebuild from the IB cache and compare fresh positions after recovery or a
-  concurrent Book mutation. Keep the highest verified required quantity on
-  OrderInfo. Missing orders retain broker status and discrepancy evidence.
+  Import the history response alongside session fills with the same attribution
+  and deduplication used for callbacks. Rebuild the comparison using fresh
+  positions after recovery or a concurrent Book mutation. Keep the highest
+  verified `required_quantity` on OrderInfo as recovery evidence. Accepted
+  fills move holdings and supply execution prices. Missing orders retain broker
+  status and discrepancy evidence.
   Never infer cancellation from absence or correct through a gap, partial
   reduction, reversal or ambiguous ownership. Scheduled roll discovery runs
   after the same serialized sync. A cache mismatch defers

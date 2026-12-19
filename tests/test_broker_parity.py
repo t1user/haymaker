@@ -933,8 +933,10 @@ async def test_resident_offsetting_gaps_share_one_refresh(
         for observed in session:
             observed.orderStatus.filled = 0
             observed.order.filledQuantity = 0
-        cache.extend(executions[:returned])
-        return cache
+        response = executions[:returned]
+        if not history:
+            cache.extend(response)
+        return response
 
     ib.reqExecutionsAsync.side_effect = refresh
     assert await controller.sync() is (

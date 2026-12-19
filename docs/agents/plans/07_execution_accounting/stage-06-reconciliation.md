@@ -19,6 +19,8 @@ Consult completed orders for missing terminal evidence and refresh executions
 for known gaps. Rebuild the comparison after a recovered fill or concurrent
 Book mutation. Compare Book's aggregate signed holdings with fresh IB
 positions by account and concrete Contract. Keep callbacks active.
+Keep the execution history response for the current sync cycle and merge it
+with the session cache by the same execution keys.
 
 | Evidence | Decision |
 | --- | --- |
@@ -48,6 +50,8 @@ holdings and ambiguous ownership. Never infer a strategy from the net.
   accounted totals. Preserve genuine shortfalls across restart, including
   offsetting orders whose net matches IB. Keep conversion strict about
   unproved executions.
+  `OrderInfo.retain_required_quantity()` applies the verified observations from
+  the current and outgoing Trade and the available history.
 - Preserve the existing lifecycle gate for reporting, commission timeout
   and retirement. Recheck after sync imports a fee. Keep the session
   comparison, manual and roll dependencies and latest-write confirmation.

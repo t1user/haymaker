@@ -66,12 +66,20 @@ Order evidence
 --------------
 
 A **resident order** is available through ``book.orders``. It can still be
-working, awaiting evidence or waiting for durable confirmation. A broker
-terminal status can arrive before executions and fees. The separate
-``terminated`` flag records completed accounting. After confirmation Book
-releases the order. The archived document remains available for offline
-audit. A saved Trade describes the last observed broker status even when
-full execution evidence resolves a disappearance.
+working, awaiting evidence or waiting for durable confirmation.
+
+The **broker lifecycle** follows the Trade status interpreted by
+``Trade.isDone()``. A completed order can still owe executions or fees.
+**Accounted executions** are the normalized fills Book has applied to the
+holding. **Required quantity** is the strongest verified expectation that
+guides recovery of missing executions. A later status with omitted quantities
+can leave that expectation in place.
+
+**Reconciled positions** are Book holdings whose aggregate quantities agree
+with a fresh broker snapshot by account and concrete Contract. Agreement
+alone leaves any missing order history unresolved. The ``terminated`` flag
+marks completion of the Book order record. After durable confirmation Book
+releases it from memory. The archived record remains available for offline audit.
 
 Target intent
 -------------

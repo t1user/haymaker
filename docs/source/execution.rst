@@ -1206,9 +1206,9 @@ See :ref:`storage:Accounting persistence` for reset markers and recovery.
 
 .. _terminal-order:
 
-A **broker terminal order** has a recorded IB order status of ``Filled``,
-``Cancelled``, or ``ApiCancelled``. A cancelled order may have partial
-fills, and commission reports can still be pending when an order becomes
+A **broker terminal order** has an IB Trade for which ``Trade.isDone()``
+returns true. A cancelled order may have partial fills, and commission
+reports can still be pending when an order becomes
 terminal. Book can also resolve a missing order by full execution evidence
 under :ref:`flex-recovery`. Its saved Trade retains the observed IB status.
 
@@ -1418,6 +1418,17 @@ remaining position and broker orders before resuming.
 Only one account/subaccount is supported per process. Broker position comparison
 uses account and concrete conId. Multiple managed accounts, snapshots or order
 records spanning accounts, and account changes across reconnects are rejected.
+During reconciliation, Haymaker uses session and completed Trades for
+lifecycle evidence. It imports known executions and fees from those Trades,
+the session cache, and the execution history response. The library can
+populate cache entries during a history request without emitting a live
+execution or commission event. Each sync cycle requests completed orders for
+missing terminal status and refreshes execution history once for known gaps.
+``OrderInfo.required_quantity`` keeps the strongest verified quantity for
+recovery. Book calculates the executed amount and price from the imported
+executions. A matching position snapshot leaves a missing order's last status
+and discrepancy available for review.
+
 Unknown active broker orders fail reconciliation when
 ``cancel_unknown_trades=False``; those orders remain untouched. Setting it to
 ``True`` permits cancellation. Reconciliation requires confirmation of the

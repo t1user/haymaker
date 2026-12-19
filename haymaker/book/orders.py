@@ -387,11 +387,10 @@ class OrderInfo(OrderAttribution):
             self.required_quantity, "required_quantity"
         )
         if self.signed_total_quantity:
-            self.required_quantity = max(
-                self.required_quantity,
+            self.retain_required_quantity(
                 self.observed_quantity(
                     self.trade, submitted_size=abs(self.signed_total_quantity)
-                ),
+                )
             )
         aware_datetime(self.submitted_at, "submitted_at")
         if self.report_ready_at is not None:
@@ -440,10 +439,21 @@ class OrderInfo(OrderAttribution):
         if self.quantity_conflict(trade) and not self.protective_exit:
             kind = "roll " if self.role == "ROLL" else ""
             raise OrderIdentityError(f"Changed {kind}order size or side")
-        observed = self.observed_quantity(trade, submitted_size=total)
-        if self.required_quantity > total:
-            raise OrderIdentityError("Order size below verified filled quantity")
-        return observed
+        return self.observed_quantity(trade, submitted_size=total)
+
+    def retain_required_quantity(self, *observations: float) -> bool:
+        """Retain the strongest verified expectation for execution recovery."""
+        required = max((self.required_quantity, *observations))
+        if self.role != "UNKNOWN" and not 0 <= required <= abs(
+            self.signed_total_quantity
+        ):
+            raise OrderIdentityError(
+                f"Order {self.orderId} size is below the verified filled quantity"
+            )
+        if required == self.required_quantity:
+            return False
+        self.required_quantity = required
+        return True
 
     @property
     def protective_exit(self) -> bool:
@@ -1049,8 +1059,6 @@ class OrderInfo(OrderAttribution):
             raise OrderIdentityError("Stored order identity disagrees with Trade")
         if legacy_quantity and info.role != "UNKNOWN":
             try:
-                if info.required_quantity > abs(quantity):
-                    raise ValueError("Verified quantity exceeds the saved size")
                 info._execution_totals(info.fills)
                 if (
                     info.role == "MANUAL"
@@ -1103,9 +1111,7 @@ class OrderStore:
                 "Cannot replace an existing order record; rebind its Trade"
             )
         info._accept_identity(info.trade)
-        info.required_quantity = max(
-            info.required_quantity, info.observe_trade(info.trade)
-        )
+        info.retain_required_quantity(info.observe_trade(info.trade))
         info._persistence_priority = info.priority
         if (
             info.is_restoration
@@ -1193,7 +1199,14 @@ class OrderStore:
 
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         """Bind a verified Trade without changing the saved key or executions."""
-        info.observe_trade(trade)
+        observed = info.observe_trade(trade)
+        if info.trade is not trade and info.signed_total_quantity:
+            previous = info.observed_quantity(
+                info.trade, submitted_size=abs(info.signed_total_quantity)
+            )
+            info.retain_required_quantity(previous, observed)
+        else:
+            info.retain_required_quantity(observed)
         info._accept_identity(trade)
         # Recovered Trades can have shorter logs. Their newer evidence must not
         # lose MongoSaver's priority comparison against the prior document.
