@@ -194,6 +194,7 @@ async def test_differing_contract_exit_and_reversal(
         "metadata": {"atr": 5},
     }
     assert runtime.book.orders.by_id(close.order.orderId).params == {
+        "target_created_at": accepted.target_created_at,
         "atr": 5,
         "metadata": {"atr": 9},
     }
@@ -275,6 +276,7 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
     resumed = BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
     assert recovered.targets.for_signal("alpha") == decision
     assert recovered.orders.by_id(close_id).params == {
+        "target_created_at": decision.target_created_at,
         "atr": 5,
         "metadata": {"atr": 9, "decision": "C"},
     }
@@ -410,6 +412,7 @@ async def test_invalid_or_stale_decision_leaves_accepted_target(position):
         assert len(broker.submitted) == 3
     assert model.accept(close)
     assert runtime.book.orders.by_id(broker.submitted[-1].order.orderId).params == {
+        "target_created_at": close.created_at,
         "atr": 5,
         "metadata": {},
     }
@@ -636,3 +639,39 @@ async def test_incompatible_exit_blocks_regular_close(position, field, value):
             )
         )
     assert len(broker.submitted) == 3
+
+
+@pytest.mark.parametrize("reject", [True, False])
+async def test_unfilled_entry_does_not_retry_the_same_decision(position, reject):
+    runtime, broker, signal, model, _ = position
+    broker.delay_submissions = True
+    signal.onData(observation(1))
+    (first,) = broker.submitted
+    if reject:
+        broker.reject(first, 111)
+    else:
+        broker.acknowledge(first)
+        broker.confirm_cancel(first)
+    await settle_events()
+    model.recover()
+    assert broker.submitted == [first]
+    assert runtime.book.orders.rejection_count("brackets") == int(reject)
+    assert runtime.book.positions.for_signal("alpha").position_id is None
+    signal.onData(observation(-1))
+    assert len(broker.submitted) == 2 and broker.submitted[-1].order.action == "SELL"
+
+
+async def test_day_preset_does_not_release_entry_before_real_submission(position):
+    runtime, broker, signal, _, _ = position
+    broker.delay_submissions = True
+    signal.onData(observation(1))
+    (first,) = broker.submitted
+    broker.wrapper.error(first.order.orderId, 10349, "Preset applied DAY", "")
+    await settle_events()
+    assert first.isDone()
+    assert runtime.book.orders.by_id(first.order.orderId).unsettled
+    assert broker.submitted == [first]
+    broker.acknowledge(first, status="PreSubmitted")
+    await broker.fill(first)
+    assert runtime.book.positions.filled_quantity(first.contract) == 2
+    assert [t.order.orderType for t in broker.submitted] == ["MKT", "STP", "LMT"]

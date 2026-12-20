@@ -14,6 +14,8 @@ from haymaker.book import Book, OrderInfo
 from haymaker.components.messages import StandardOrderRole
 from haymaker.misc import fill_matches_trade
 
+from .order_events import bind_status
+
 log = logging.getLogger(__name__)
 
 
@@ -95,7 +97,7 @@ class OrderSync:
             self.book.orders.match_trade(info.trade)
             self._check_account(info.trade.order.account)
             if info.trade.isDone():
-                self.book.rebind_trade(info.trade, during_sync=True)
+                self._rebind(info, info.trade)
         for info, trade in self._open:
             self._rebind(info, trade)
         self.handle_inactive_trades()
@@ -111,17 +113,18 @@ class OrderSync:
             current = self._session.get(info.orderId)
             if current is not None and current.isDone():
                 self._bind_terminal(info, current)
-            else:
+            if not info.terminal:
                 self.unresolved.append(info.trade)
 
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         if trade is not info.trade:
             self._fills[info.orderId].extend(info.trade.fills)
-        self.book._rebind_known_trade(info, trade, during_sync=True)
+        bind_status(self.book, info, trade, during_sync=True)
 
     def _bind_terminal(self, info: OrderInfo, terminal: ibi.Trade) -> None:
         self._rebind(info, terminal)
-        self.done.append(terminal)
+        if info.terminal:
+            self.done.append(terminal)
 
     def resolve_completed_trades(self, completed: list[ibi.Trade]) -> None:
         """Validate completed orders before binding any replacement Trade."""
@@ -137,7 +140,8 @@ class OrderSync:
             terminal = known.get(info.orderId)
             if terminal is not None:
                 self._bind_terminal(info, terminal)
-                self.unresolved.remove(trade)
+                if info.terminal:
+                    self.unresolved.remove(trade)
         self.recover_terminal_orders()
         self.book.session_compared()
 
@@ -169,7 +173,7 @@ class OrderSync:
                     f"permId={info.permId} expected={info.required_quantity} "
                     f"normalized={info.executed_quantity}"
                 )
-            elif info.discrepancy and (info.trade.isDone() or key in self.open_ids):
+            elif info.discrepancy and (info.terminal or key in self.open_ids):
                 info.discrepancy = None
                 self.book.save_order(info)
 

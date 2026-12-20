@@ -181,10 +181,10 @@ class PositionBroker(ibi.IB):
     def acknowledge(
         self, trade: ibi.Trade, status: str = "Submitted", *, status_only: bool = False
     ) -> None:
-        if trade.isDone():
-            return
         order_id = trade.order.orderId
         facts = self._orders[order_id]
+        if facts.cancelled or not facts.remaining:
+            return
         facts.status = status
         if not status_only:
             self.wrapper.openOrder(
@@ -213,11 +213,11 @@ class PositionBroker(ibi.IB):
             "",
         )
 
-    def reject(self, trade: ibi.Trade) -> None:
-        """Let the installed wrapper deliver cancellation before the 201 message."""
+    def reject(self, trade: ibi.Trade, code: int = 201) -> None:
+        """Refuse transmission and let the installed wrapper deliver the events."""
         self._orders[trade.order.orderId].status = ibi.OrderStatus.Cancelled
         self.wrapper.lastTime = datetime.now(timezone.utc)
-        self.wrapper.error(trade.order.orderId, 201, "rejected", "")
+        self.wrapper.error(trade.order.orderId, code, "rejected", "")
 
     def cancelOrder(
         self, order: ibi.Order, manualCancelOrderTime: str = ""

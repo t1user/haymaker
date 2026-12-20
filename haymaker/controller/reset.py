@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import ib_insync as ibi
 
+from haymaker.book.orders import cancellation_error
 from haymaker.components.messages import StandardOrderRole
 
 if TYPE_CHECKING:
@@ -125,7 +126,11 @@ class Reset:
         non_flat = [position for position in final_positions or () if position.position]
         if non_flat:
             log.critical("Reset broker positions remain non-flat: %s", non_flat)
-        unresolved = [trade for trade in open_trades if not trade.isDone()]
+        unresolved = [
+            trade
+            for trade in open_trades
+            if not trade.isDone() or cancellation_error(trade)
+        ]
         for trade in unresolved:
             log.critical(
                 "Reset pre-existing order remains unresolved: "

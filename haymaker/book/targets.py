@@ -70,7 +70,7 @@ class ContractTarget:
             "conId": self.contract.conId,
             "contract": tree(self.contract),
             "target_quantity": self.target_quantity,
-            "target_created_at": self.target_created_at,
+            "target_created_at": self.target_created_at.isoformat(),
             "updated_at": self.updated_at,
         }
 
@@ -199,6 +199,14 @@ class TargetStore:
             replace(state, targets={**state.targets, target.contract.conId: target})
         )
         return target
+
+    def _withdraw(self, key: str, contract: ibi.Contract, created: datetime) -> None:
+        state = self._items[key]
+        targets = dict(state.targets)
+        current = targets.get(contract.conId)
+        if current and current.target_created_at == created:
+            del targets[contract.conId]
+            self._save(replace(state, targets=targets))
 
     def _move(self, key: str, deltas: Mapping[ibi.Contract, float]) -> None:
         state = self._items[key]

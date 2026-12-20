@@ -320,16 +320,24 @@ and distinguish pre-existing failures from regressions.
   protection inputs, preserving the direction block. Keep position and exit IDs
   in current state until confirmed cancellations and a fresh comparison. Resume
   flat until a new target. Require cancellation confirmation for unknown orders.
-- Use `Trade.isDone()` for the broker order lifecycle. Require broker
-  confirmation of cancellation. Account executions immediately, even while
+- Use `Trade.isDone()` for the broker order lifecycle. For cancellation
+  check the cause before releasing ownership. The library emits Cancelled
+  for some order errors before errorEvent. Controller interprets that
+  transition once for live orders and recovered evidence. A failed cancel
+  requires review. A preset notice can precede a working order. Rejection
+  ends only the decision that submitted the order. Preserve newer targets.
+  Account executions immediately, even while
   the Trade is working. Derive executed quantity and price from the accepted
   executions. Zero remaining quantity alone cannot release an adjustment.
   Controller dispatches deferred work once the order is done and the
   executions are accounted for. Book owns positions and reconciliation compares
   them with IB per concrete Contract. A matching net cannot establish an
   order's status.
-  Keep the original Trade for audit and recovery of missed evidence. Never
-  synthesize status or require status quantities to agree at every callback.
+  Keep the original Trade for audit and recovery of missed evidence. Use
+  public library events and methods. Never intercept broker messages, patch
+  the wrapper, synthesize status or require status quantities to agree at
+  every callback. Before adding a broker check, identify the observed or
+  documented behavior and the accounting failure it prevents.
 - Assume normal delivery while connected. The operator's logs show execution
   details before the corresponding fill status. Preserve that interval.
   Avoid live logic or tests based on arbitrary missing or reversed callbacks
@@ -471,8 +479,8 @@ and distinguish pre-existing failures from regressions.
 - Reserve a cancelled partial signal OPEN until immediate reconciliation
   verifies its executions and fresh broker net. Save `partial_entry_finalized`
   with the held entry basis and any reduction of the original target. Match
-  `params["target_created_at"]` at full precision. Save signal target times
-  as ISO strings because BSON dates truncate microseconds. A pending fee
+  `params["target_created_at"]` at full precision. Save signal and contract
+  target times as ISO strings because BSON dates truncate microseconds. A pending fee
   can keep the finalized order resident after its position closes.
 - After order/fill and position reconciliation, Controller invokes model-owned
   initial-protection recovery before missing-bracket remediation. Controller

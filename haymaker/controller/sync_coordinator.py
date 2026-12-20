@@ -47,7 +47,7 @@ from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
-from haymaker.book.orders import EMERGENCY_CLOSE
+from haymaker.book.orders import EMERGENCY_CLOSE, cancellation_confirmed
 from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncError, sync_brackets
@@ -153,9 +153,7 @@ class SyncCoordinator:
             for close in book.safety.pending()
             if close.flat
             and all(
-                (info := book.orders.by_id(key)) is not None
-                and info.trade.orderStatus.status
-                in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
+                (info := book.orders.by_id(key)) is not None and info.cancelled
                 for key in close.exit_ids
             )
         }
@@ -280,12 +278,7 @@ class SyncCoordinator:
             self.needs_snapshot = True
             return False
         awaiting = self.controller._unknown_cancellations
-        awaiting[:] = [
-            trade
-            for trade in awaiting
-            if trade.orderStatus.status
-            not in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
-        ]
+        awaiting[:] = [trade for trade in awaiting if not cancellation_confirmed(trade)]
         if awaiting:
             return False
 

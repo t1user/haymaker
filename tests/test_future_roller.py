@@ -1626,13 +1626,5 @@ def test_detached_bracket_decision(restoring):
     assert not pending.ready and not pending.reason and pending.cancel_id is None
     status.status = "Submitted"
     assert check().ready
-    status.status = "Cancelled"
-    trade.log.append(
-        ibi.TradeLogEntry(datetime.now(timezone.utc), "Cancelled", "Rejected", 201)
-    )
-    if restoring:
-        assert check().reason == "Unconfirmed STOP_LOSS for alpha"
-    else:
-        assert check().ready
     evidence.clear()
     assert check().reason == "Unverified STOP_LOSS for alpha"

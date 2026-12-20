@@ -29,19 +29,7 @@ def _same_terms(info: OrderInfo, expected: ibi.Order) -> bool:
 
 
 def _zero_rejection(info: OrderInfo) -> bool:
-    return (
-        info.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
-        and info.rejected
-        and not (
-            info.fills
-            or info.trade.fills
-            or info.required_quantity
-            or info.trade.orderStatus.filled
-            or info.execution_gap()
-            or info.review_reason
-            or info.discrepancy
-        )
-    )
+    return info.rejected and not info.fills and not info.unsettled
 
 
 def _replacement_order(
@@ -175,11 +163,7 @@ def _check_group(
         status = info.trade.orderStatus.status
         if _zero_rejection(info) and not group.restoring:
             continue
-        if (
-            filled
-            and status in {"Cancelled", "ApiCancelled"}
-            and not info.required_quantity
-        ):
+        if filled and info.cancelled and not info.required_quantity:
             continue
         if status in {"PendingCancel", "PendingSubmit"}:
             ready = False

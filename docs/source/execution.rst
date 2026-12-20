@@ -603,8 +603,11 @@ Contracts to trade; execution does not substitute another held expiry.
 :class:`~haymaker.components.BracketExecutionModel` manages one configured
 ``signal_key``. Initial targets require consistent intent, same-side non-zero
 resizing is rejected, and each opening position gets a fresh ``position_id``.
-A suppressed OPEN or confirmed cancellation without fills releases that ID.
-The next attempt uses the latest accepted target and its protection inputs.
+A suppressed OPEN releases that ID and permits a retry. A confirmed
+cancellation without fills releases the ID and withdraws the matching OPEN
+target. A rejection of an OPEN, CLOSE or contract adjustment also withdraws
+the decision that submitted it. A newer target remains in force. A later
+decision can try again within the model's rejection limit.
 A partial fill retains the original ID and inputs.
 Protective brackets are attached only after the entry is completely filled.
 The stop-loss is critical protection for every established position; a
@@ -1228,9 +1231,11 @@ See :ref:`storage:Accounting persistence` for reset markers and recovery.
 .. _terminal-order:
 
 A **broker terminal order** has an IB Trade for which ``Trade.isDone()``
-returns true. A cancelled order may have partial fills, and commission
-reports can still be pending when an order becomes
-terminal. Book can also resolve a missing order by full execution evidence
+returns true. Before releasing an order Haymaker checks the reason for
+cancellation. The library also emits Cancelled for order errors. A failed
+cancellation requires review before dependent orders can proceed. A DAY
+preset notice can precede a working order. A cancelled order may have
+partial fills, and commission reports can still be pending. Book can also resolve a missing order by full execution evidence
 under :ref:`flex-recovery`. Its saved Trade retains the observed IB status.
 
 Book queries return resident orders only. The stored ``active`` flag describes

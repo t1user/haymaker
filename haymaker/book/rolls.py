@@ -620,10 +620,7 @@ class RollState:
                         else "Old exit evidence conflict"
                     ),
                 )
-            if info.trade.orderStatus.status in {
-                ibi.OrderStatus.Cancelled,
-                ibi.OrderStatus.ApiCancelled,
-            }:
+            if info.cancelled:
                 return self._with_exits(
                     replace(
                         exits,

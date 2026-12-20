@@ -2516,3 +2516,20 @@ async def test_cancelled_partial_entry(rolling, direction, case):
         broker.orderStatusEvent.emit(entry)
         assert await controller.sync() is SyncOutcome.OK
         assert len(broker.submitted) == 3
+
+
+async def test_failed_cancel_cannot_authorize_roll(rolling):
+    await _open_group(rolling)
+    runtime, broker, controller, _ = rolling
+    broker.delay_cancellations = True
+    controller.future_roller.roll()
+    await settle_events()
+    stop = broker.cancellations[0]
+    assert stop.orderStatus.status == "PendingCancel"
+    broker.wrapper.error(stop.order.orderId, 161, "Order not cancellable", "")
+    await settle_events()
+    assert stop.isDone() and not _spreads(broker)
+    assert controller._trading_disabled
+    assert runtime.book.safety.review_reason
+    info = runtime.book.orders.by_id(stop.order.orderId)
+    assert info.unsettled and not info.cancelled

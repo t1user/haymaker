@@ -673,6 +673,7 @@ def test_order_rejection_is_visible_and_registered(controller_runtime, caplog):
 
     assert "ORDER REJECTED" in caplog.text
     assert runtime.book.orders.rejection_count("brackets") == 1
+    assert runtime.book.orders.rejection_count("other") == 0
 
 
 @pytest.mark.parametrize(
@@ -2962,25 +2963,6 @@ def test_controller_refuses_submission_after_persistence_halts(
     with pytest.raises(QueueProcessingError):
         controller.book.check_writable()
     assert len(trader.trades) == 1
-
-
-def test_rejections_are_scoped_by_execution_model(controller_runtime):
-    runtime, controller, _ = controller_runtime
-    trade = controller.trade(
-        contract(),
-        ibi.MarketOrder("BUY", 1),
-        role=StandardOrderRole.OPEN,
-        execution_model_name="brackets",
-    )
-
-    controller.onErrEvent(
-        trade.order.orderId,
-        201,
-        "rejected",
-        contract(),
-    )
-
-    assert runtime.book.orders.rejection_count("brackets") == 1
 
 
 async def test_submission_returns_before_stalled_write_and_deferred_event(

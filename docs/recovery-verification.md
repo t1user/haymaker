@@ -161,6 +161,13 @@ first to exercise fills during `PendingCancel`. Call
 confirmation, use `assert await wait_for_condition(trade.isDone)` from
 `tests/helpers.py` and check the terminal status.
 
+Use `broker.reject(trade, code)` for a refused submission. A cancel failure
+has a different effect. Delay cancellation and deliver the order error
+through the installed wrapper, leaving the simulated outcome unresolved.
+Check both the next submission and the durable review state. A DAY preset
+notice was followed by PreSubmitted and a fill in recorded trading. Test
+that sequence separately from the refusal cases.
+
 For a partial fill in an OCA group of type 2 or 3, specify the remaining
 quantity for each working sibling by order ID. Zero cancels a sibling.
 The broker enforces the new limits immediately. Deliver each change when

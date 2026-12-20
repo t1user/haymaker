@@ -35,6 +35,7 @@ from haymaker.supervisor.codes import SUPERVISOR_OWNED_BROKER_CODES
 from haymaker.trader import Trader
 
 from .future_roller import FutureRoller
+from .order_events import bind_status, record_failure, submission_rejected
 from .reset import EmergencyReset, Reset
 from .sync_brackets import MissingBracketsPolicy
 from ..flex import FlexClient
@@ -992,8 +993,6 @@ class Controller(Atom):
             info.orderRef = submitted_reference
         try:
             self.book.save_order(info)
-            if info.initial_stop and info.review_reason:
-                self.disable_trading(info.review_reason)
         except OrderIdentityError as exc:
             self.disable_trading(str(exc))
             raise
@@ -1109,7 +1108,9 @@ class Controller(Atom):
                     raise OrderIdentityError(
                         f"Conflicting account for orderId={info.orderId}"
                     )
-                self.book._rebind_known_trade(info, trade)
+                bind_status(self.book, info, trade, during_sync=False)
+                if reason := self.book.safety.review_reason:
+                    self.disable_trading(reason)
         except OrderIdentityError as exc:
             self.disable_trading(str(exc))
             self.book.require_execution_review(str(exc), trade)
@@ -1135,10 +1136,6 @@ class Controller(Atom):
         info = self.book.orders.by_id(info.orderId)
         if info is not None:
             self.check_commission_completion(info)
-            if info.initial_stop and info.review_reason:
-                self.disable_trading(info.review_reason)
-            if info.restoration_rejected:
-                self._report_restoration_rejection(info)
             if self.broker_ready and (
                 info.execution_gap()
                 or info.pending_partial_entry
@@ -1666,10 +1663,7 @@ class Controller(Atom):
                 self.disable_trading(reason)
                 self.book.require_execution_review(reason, trade, info=exit_info)
                 raise SyncBrokenStateError(reason)
-            if trade.orderStatus.status not in {
-                ibi.OrderStatus.Cancelled,
-                ibi.OrderStatus.ApiCancelled,
-            }:
+            if not exit_info.cancelled:
                 waiting = True
                 if (
                     trade.isActive()
@@ -1766,16 +1760,6 @@ class Controller(Atom):
             trade.order.permId,
         )
 
-    def _report_restoration_rejection(self, info: OrderInfo) -> None:
-        reason = f"Restored {info.role} rejected for {info.signal_key!r} position={info.position_id} orderId={info.orderId}"
-        if not info.review_reason:
-            info.review_reason = reason
-            self.book.save_order(info)
-        if info.role == StandardOrderRole.STOP_LOSS:
-            self.disable_trading(reason)
-        else:
-            log.error("%s. Check the surviving stop.", reason)
-
     def onErrEvent(
         self,
         reqId: int,
@@ -1790,40 +1774,21 @@ class Controller(Atom):
         role = info.role if info is not None else ""
         order = info.trade.order if info is not None else ""
         context = f"{contract=}, {model_name} | {role} | {order}"
-        if (
-            info
-            and info.is_restoration
-            and not info.review_reason
-            and (
-                errorCode == 201
-                or (errorCode == 202 and "YOUR ORDER IS NOT ACCEPTED" in errorString)
-            )
-        ):
-            self._report_restoration_rejection(info)
-        if (
-            info
-            and info.initial_stop
-            and (
-                errorCode == 201
-                or (errorCode == 202 and "YOUR ORDER IS NOT ACCEPTED" in errorString)
-            )
-        ):
-            if not info.review_reason:
-                reason = (
-                    f"Initial stop rejected for {info.signal_key!r} "
-                    f"position={info.position_id} orderId={info.orderId}: {errorString}"
+        if submission_rejected(errorCode, errorString):
+            if info and record_failure(
+                self.book, info, info.trade, code=errorCode, message=errorString
+            ):
+                if reason := self.book.safety.review_reason:
+                    self.disable_trading(reason)
+            if errorCode == 202:
+                log.error("ORDER NOT ACCEPTED: %s, %s", errorString, context)
+            else:
+                log.critical(
+                    "ORDER REJECTED: %s errorCode=%s, %s",
+                    errorString,
+                    errorCode,
+                    context,
                 )
-                self.book.require_execution_review(reason, info.trade, info=info)
-                self.book.orders.register_rejection(model_name)
-                self.disable_trading(reason)
-            return
-        if errorCode == 201:
-            log.critical(
-                "ORDER REJECTED: %s errorCode=%s, %s", errorString, errorCode, context
-            )
-            self.book.orders.register_rejection(model_name)
-        elif errorCode == 202 and "YOUR ORDER IS NOT ACCEPTED" in errorString:
-            log.error("ORDER NOT ACCEPTED: %s, %s", errorString, context)
         elif errorCode in self.ignore_errors:
             return
         elif errorCode == 202:

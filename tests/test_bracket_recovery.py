@@ -1078,17 +1078,18 @@ async def test_restart_after_unfilled_cancellation(entry_path, restart_entry):
     assert fresh.book.protection.for_signal("alpha").protection_inputs == {"atr": 12}
 
 
-@pytest.mark.parametrize("code", [201, 202])
+@pytest.mark.parametrize("code", [109, 201, 202])
 async def test_initial_stop_rejection_requires_review(entry_path, restart_entry, code):
     runtime, broker, model, pipe = entry_path
+    broker.delay_submissions = code == 109
     await broker.fill(broker.submitted[0])
     stop = broker.submitted[1]
     assert broker.submitted[2].order.orderType == "LMT"
     assert runtime.book.orders.by_id(broker.submitted[2].order.orderId) is not None
-    message = "rejected" if code == 201 else "YOUR ORDER IS NOT ACCEPTED"
-    if code == 201:
-        broker.reject(stop)
-        assert stop.log[-1].errorCode == 201 and stop.isDone()
+    message = "YOUR ORDER IS NOT ACCEPTED" if code == 202 else "rejected"
+    if code != 202:
+        broker.reject(stop, code)
+        assert stop.log[-1].errorCode == code and stop.isDone()
     else:
         broker.wrapper.error(stop.order.orderId, code, message, "")
         assert not stop.isDone() and not any(line.errorCode for line in stop.log)

@@ -315,6 +315,9 @@ class FutureRollExecutor(ABC):
             return
         if state.roll_order_id != self._roll_event_order_id(trade):
             return
+        info = self._roll_info(state)
+        if info and not info.terminal:
+            return
         if self._fully_filled(trade):
             self.onRollFilledEvent(trade, series_key)
         else:
@@ -1226,7 +1229,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
         state = self.book.rolls.for_series(series_key)
         if state and state.roll_order_id == self._roll_event_order_id(trade):
-            self._defer(self._resume, state)
+            info = self._roll_info(state)
+            if info and info.terminal:
+                self._defer(self._resume, state)
 
     def _observe_bag(self, state: RollState) -> None:
         info = self._roll_info(state)
@@ -1372,7 +1377,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if not state._cancelled() or any(
             not (original := self.book.orders.by_id(term.order.orderId))
             or not state._matches_old_exit(original)
-            or original.trade.orderStatus.status not in {"Cancelled", "ApiCancelled"}
+            or not original.cancelled
             for group in state.brackets.values()
             for term in group.terms.values()
         ):

@@ -822,6 +822,7 @@ class BracketExecutionModel(ExecutionModel):
             position_id=state.position_id,
             params={
                 **self._current_protection_inputs(state),
+                "target_created_at": accepted.target_created_at,
                 "metadata": dict(accepted.metadata),
             },
         )

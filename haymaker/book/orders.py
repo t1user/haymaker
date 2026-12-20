@@ -306,6 +306,31 @@ def _completed_quantity(order: ibi.Order, total: float) -> float:
     return completed
 
 
+def cancellation_error(trade: ibi.Trade) -> int:
+    """Return the error attached to this cancellation by ib_insync.
+
+    Wrapper.error logs the reason before it emits orderStatusEvent. Only
+    the current transition matters. An earlier error can precede a real
+    submission, fill or cancellation on the same Trade.
+    """
+    if trade.orderStatus.status == ibi.OrderStatus.Cancelled:
+        for entry in reversed(trade.log):
+            if entry.status != ibi.OrderStatus.Cancelled:
+                break
+            # A Fill log entry uses the previous status without changing it.
+            if entry.errorCode or not entry.message:
+                return entry.errorCode
+    return 0
+
+
+def cancellation_confirmed(trade: ibi.Trade) -> bool:
+    """Require a cancellation status independent of a wrapper error."""
+    return trade.orderStatus.status in {
+        ibi.OrderStatus.Cancelled,
+        ibi.OrderStatus.ApiCancelled,
+    } and not cancellation_error(trade)
+
+
 def submitted_quantity(order: ibi.Order, *, unknown: bool = False) -> float:
     """Read the signed instruction when the source supplies a valid side and size."""
     if not isinstance(order, ibi.Order):
@@ -351,6 +376,7 @@ class OrderInfo(OrderAttribution):
     fills: Sequence[FillRecord] = field(default_factory=tuple)
     pending_commissions: dict[str, FillRecord] = field(default_factory=dict)
     review_reason: str | None = None
+    rejection_code: int | None = None
     required_quantity: float = 0.0
     discrepancy: dict[str, Any] | None = None
     execution_resolution: dict[str, Any] | None = None
@@ -523,6 +549,7 @@ class OrderInfo(OrderAttribution):
             self.role == "OPEN"
             and self.signal_key
             and not self.partial_entry_finalized
+            and self.terminal
             and self.trade.orderStatus.status in {"Cancelled", "ApiCancelled"}
             and 0 < self.executed_quantity < abs(self.signed_total_quantity)
         )
@@ -541,7 +568,15 @@ class OrderInfo(OrderAttribution):
     @property
     def terminal(self) -> bool:
         """Full execution evidence can resolve an absence without an IB status."""
-        return self.trade.isDone() or self.execution_resolution is not None
+        return self.execution_resolution is not None or (
+            self.trade.isDone()
+            and (self.rejected or not cancellation_error(self.trade))
+        )
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the requested order was confirmed cancelled."""
+        return not self.rejected and cancellation_confirmed(self.trade)
 
     @property
     def is_restoration(self) -> bool:
@@ -565,32 +600,7 @@ class OrderInfo(OrderAttribution):
 
     @property
     def rejected(self) -> bool:
-        """Require affirmative non-acceptance evidence for a cancellation."""
-        return any(
-            entry.status == ibi.OrderStatus.Cancelled
-            and (
-                entry.errorCode == 201
-                or (
-                    entry.errorCode == 202
-                    and "YOUR ORDER IS NOT ACCEPTED" in entry.message
-                )
-            )
-            for entry in (*self.trade_log, *self.trade.log)
-        )
-
-    @property
-    def restoration_rejected(self) -> bool:
-        """IB can report rejection on the status event before the error event."""
-        return self.is_restoration and (
-            self.trade.orderStatus.status == ibi.OrderStatus.Inactive
-            or (
-                self.trade.orderStatus.status == ibi.OrderStatus.Cancelled
-                and any(
-                    entry.status == ibi.OrderStatus.Cancelled and entry.errorCode
-                    for entry in self.trade.log
-                )
-            )
-        )
+        return self.rejection_code is not None
 
     def chargeable_fills(self, quantity: float | None = None) -> Sequence[FillRecord]:
         """Return the executions that carry fees once required quantities are present."""
@@ -974,6 +984,7 @@ class OrderInfo(OrderAttribution):
             "trade_log": tree(self.trade_log),
             "role": self.role,
             "review_reason": self.review_reason,
+            "rejection_code": self.rejection_code,
             "required_quantity": self.required_quantity,
             "discrepancy": self.discrepancy,
             "execution_resolution": self.execution_resolution,
@@ -1043,6 +1054,7 @@ class OrderInfo(OrderAttribution):
             role=str(data["role"]),
             generated_reference=data["generated_reference"],
             review_reason=data["review_reason"],
+            rejection_code=data.get("rejection_code"),
             required_quantity=data["required_quantity"],
             partial_entry_finalized=data.get("partial_entry_finalized", False),
             discrepancy=data["discrepancy"],
@@ -1139,19 +1151,6 @@ class OrderStore:
         # amendment can be saved before openOrder updates the cached Order.
         info.retain_required_quantity(info.recorded_quantity())
         info._persistence_priority = info.priority
-        if (
-            info.is_restoration
-            and not info.review_reason
-            and (
-                info.restoration_rejected
-                or (
-                    previous is None
-                    and info.trade.orderStatus.status
-                    in {ibi.OrderStatus.Cancelled, ibi.OrderStatus.ApiCancelled}
-                )
-            )
-        ):
-            info.review_reason = f"Restored {info.role} rejected for {info.signal_key!r} position={info.position_id}"
         if (
             info.report_ready_at is None
             and info.trade.isDone()

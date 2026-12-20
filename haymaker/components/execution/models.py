@@ -242,6 +242,7 @@ class SerialTargetExecutionModel(ExecutionModel):
             order,
             role=StandardOrderRole.TARGET_ADJUSTMENT,
             execution_model_name=self.name,
+            params={"target_created_at": state.target_created_at},
         )
         if trade is not None:
             self._bind_adjustment(trade)

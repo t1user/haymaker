@@ -526,23 +526,7 @@ class Book:
             if info.contract_spec_key not in (None, owner.contract_spec_key):
                 raise ValueError("Order owner changed")
             info.contract_spec_key = owner.contract_spec_key
-        failed_stop = (
-            info.initial_stop
-            and not info.review_reason
-            and (
-                info.rejected
-                or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
-            )
-        )
-        if failed_stop:
-            info.review_reason = (
-                f"Initial stop rejected for {info.signal_key!r} "
-                f"position={info.position_id} orderId={info.orderId}"
-            )
         self.orders._put(info)
-        if failed_stop and info.review_reason:
-            self.safety._fault(info.review_reason, info.trade, None)
-            self.orders.register_rejection(info.execution_model_name)
         if (
             owner is not None
             and owner.contract_spec_key not in self.positions._contracts
@@ -571,6 +555,44 @@ class Book:
                 if updated != roll:
                     self.update_roll(replace(updated, updated_at=utc_now()))
         return info
+
+    @_operation
+    def record_order_failure(
+        self,
+        info: OrderInfo,
+        trade: ibi.Trade,
+        *,
+        rejection_code: int | None,
+        review_reason: str | None,
+        unsafe: bool,
+    ) -> None:
+        """Save Controller's decision before releasing any dependent work."""
+        self.orders._rebind(info, trade)
+        if rejection_code is not None and not info.rejected:
+            info.rejection_code = rejection_code
+            self.orders.register_rejection(info.execution_model_name)
+            self._withdraw_target(info)
+        if review_reason:
+            info.review_reason = review_reason
+            if unsafe:
+                self.safety._fault(review_reason, trade, None)
+        self.save_order(info)
+
+    def _withdraw_target(self, info: OrderInfo) -> None:
+        """End this attempt while preserving newer decisions and any holding."""
+        created = info.params.get("target_created_at")
+        if created is None:
+            return
+        if info.role in {"OPEN", "CLOSE"} and info.signal_key:
+            state = self.positions._for_signal(info.signal_key)
+            if (
+                state
+                and state.position_id == info.position_id
+                and state.target_created_at == created
+            ):
+                self._update_signal_state(replace(state, target=None))
+        elif info.role == "TARGET_ADJUSTMENT" and info.contract_spec_key:
+            self.targets._withdraw(info.contract_spec_key, info.trade.contract, created)
 
     @_operation
     def record_amendment(self, info: OrderInfo, quantity: float) -> None:
@@ -1047,6 +1069,7 @@ class Book:
             )
         ).position
 
+    @_operation
     def _release_cancelled_entry(self, info: OrderInfo) -> None:
         # A completed Trade can omit executions held separately in the IB cache.
         if (
@@ -1058,6 +1081,7 @@ class Book:
             and not info.fills
             and not info.pending_commissions
         ):
+            self._withdraw_target(info)
             self.release_unfilled_entry(info.signal_key, info.position_id)
 
     def release_unfilled_entry(self, signal_key: str, position_id: str) -> None:

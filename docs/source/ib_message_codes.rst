@@ -82,9 +82,15 @@ These commonly affect logging and user attention rather than socket recovery.
    * - Code
      - Meaning
      - Haymaker logging interpretation
-   * - ``201``
-     - Order rejected.
-     - Critical; user attention required.
+   * - ``109``, ``111``, ``201``
+     - Price outside the permitted range, incompatible time in force or order rejection.
+     - A refusal ends the matching decision. A refused initial stop requires review.
+   * - ``161``
+     - Attempt to cancel an order that cannot be cancelled.
+     - Review the order and its executions before releasing dependent work.
+   * - ``10349``
+     - The order preset supplied DAY.
+     - Wait for the order outcome. A local Cancelled event can precede a fill.
    * - ``202``
      - Order cancelled.
      - Usually expected because Haymaker cancels orders frequently.

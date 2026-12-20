@@ -163,9 +163,10 @@ a shared Portfolio or make execution models own contract allocation policy.
 - After a partial protective exit, converge on the remainder saved by Book.
   Verify each surviving exit against normalized fills and available broker
   status. A rebound Trade can lack earlier fills. Never infer a sibling resize.
-- Give each fresh OPEN its own position ID and accepted inputs. Release
-  the unused identity on confirmed zero-fill cancellation or suppression.
-  Keep the latest target, direction block and accounting cutoff. Rebind
+- Give each fresh OPEN its own position ID and accepted inputs. A suppressed
+  submission releases that ID and permits a retry. A confirmed zero-fill
+  cancellation releases the ID and withdraws the matching decision. Preserve
+  any newer target, direction block and accounting cutoff. Rebind
   working entries and retain their identity through partial fills.
 - Snapshot decision metadata at signal target acceptance. Keep it in
   `target_metadata` and copy it to OPEN and CLOSE `params["metadata"]`.
