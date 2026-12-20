@@ -254,8 +254,11 @@ a shared Portfolio or make execution models own contract allocation policy.
   block replaced positions. Submit one BAG for the signed sum of eligible
   quantities. A zero net needs one quote unless every signal is flat.
   Compare both endpoints including unrelated and opted-out holders.
-- Freeze identities and sizes before cancelling any exit. Confirm the whole
-  group checkpoint, then cancel and verify every old exit before the BAG.
+- Before cancellation save each old exit ID, already accounted quantity
+  and intended replacement terms. A partial exit can roll its remainder.
+  Wait for a sibling resize or cancellation when its size still disagrees.
+  Confirm the group checkpoint before cancelling. A new execution after
+  that checkpoint blocks the transfer.
   Keep the writer guard across reconnects. Resume cancellation from current
   evidence after confirmation. Retain outstanding exits of a participant
   that closed while waiting only for cancellation. Never restore or copy them.
@@ -283,10 +286,10 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Add the signed spread once to absolute exit prices, including fixed
   stop prices, triggers and any explicit trailing stop level. Keep distances
   and offsets unchanged, including TRAIL `auxPrice`.
-  Copy and verify only applicable prices. LMT uses the limit, STP the stop
-  and STP LMT both. TRAIL uses its explicit stop level. Adjustments use
-  the trigger and adjusted stop, plus the adjusted limit for STP LMT.
-  Zero and negative levels count as prices.
+  Use only applicable prices. Zero and negative levels are valid. A TRAIL
+  can expose a distance without its moving level. Preserve an explicit
+  level when available. Derive a FIX PEGGED trail from the saved adjusted
+  amount or its original inputs before cancelling.
 - Book transfers the position and adds the signed spread to
   `ProtectionState.price_adjustment` once. Preserve the original entry facts.
   Move a matching nonzero target on the old Contract with its holding.
@@ -295,10 +298,12 @@ a shared Portfolio or make execution models own contract allocation policy.
 - For established holdings, confirm old cancellations before transferring
   the logical holding. After the batch checkpoint, send captured exits
   consecutively in one turn, stop first per signal, with default transmit.
-  Verify OCA, type, quantity, time in force, outsideRth, prices and broker
-  acknowledgement for every survivor. Cancel any live sibling on complete
-  execution evidence, then wait for Filled and confirmed cancellation. Recheck
-  both expiries with fresh positions before completing the group.
+  Verify identity, acknowledgement, side and working size. Use the saved
+  placement options for the new orders. The wrapper can retain local TIF,
+  outsideRth, OCA and adjustment settings on acknowledgement. Comparing
+  them with our request cannot prove acceptance of those settings.
+  Cancel a live sibling on full execution, then wait for terminal accounting
+  and confirmed cancellation. Recheck both expiries before release.
   A lone take-profit gets a fresh OCA group. With neither exit, transfer
   the holding alone. Controller applies policy after group completion.
 

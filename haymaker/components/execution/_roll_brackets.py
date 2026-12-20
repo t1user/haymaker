@@ -1,91 +1,51 @@
 """Construct and verify one participant's roll exits using supplied evidence."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import ib_insync as ibi
 
 from ... import misc
 from ...book import OrderInfo, RollParticipant, RollState, SignalPosition
 from ...book.rolls import ProtectionTerms, RollBrackets
-from ._exit_prices import _exit_fields, _filter_exit_prices, _translate_exit_prices
-
-
-def _same_terms(info: OrderInfo, expected: ibi.Order) -> bool:
-    order = info.trade.order
-    return info.broker_size(info.trade) == expected.totalQuantity and all(
-        getattr(order, name) == getattr(expected, name)
-        for name in (
-            "action",
-            "orderType",
-            "tif",
-            "outsideRth",
-            "ocaGroup",
-            "ocaType",
-            "adjustedOrderType",
-            *_exit_fields(expected.orderType, expected.adjustedOrderType),
-        )
-    )
+from ._exit_prices import _filter_exit_prices, _translate_exit_prices
 
 
 def _zero_rejection(info: OrderInfo) -> bool:
     return info.rejected and not info.fills and not info.unsettled
 
 
+def _transfer_terms(term: ProtectionTerms) -> ProtectionTerms:
+    """Resolve the distance of an adjusted IB trail before cancelling it."""
+    if term.options.get("orderType") != "FIX PEGGED":
+        return term
+    options = dict(term.options)
+    params = term.params
+    amount = options.get("adjustedTrailingAmount")
+    if amount in (None, 0, ibi.util.UNSET_DOUBLE):
+        multiple = params.get("trail_multiple") or params.get("adjusted_multiple")
+        if not multiple or not params.get("sl_points") or not params.get("min_tick"):
+            raise ValueError("Missing FIX PEGGED trailing distance")
+        amount = misc.round_tick(multiple * params["sl_points"], params["min_tick"])
+    options.update(orderType="TRAIL", auxPrice=amount)
+    options.pop("adjustedOrderType", None)
+    _filter_exit_prices(options)
+    return replace(term, options=options)
+
+
 def _replacement_order(
     info: ProtectionTerms,
     roll_price: float,
     oca_group: str,
-    tick: float,
+    tick: float | None,
 ) -> ibi.Order:
-    options = ibi.util.dataclassNonDefaults(info.order)
-    for key in (
-        "orderId",
-        "permId",
-        "softDollarTier",
-        "clientId",
-        "orderRef",
-        "transmit",
-        "parentId",
-        "parentPermId",
-    ):
-        options.pop(key, None)
-    options["ocaGroup"] = oca_group
-    if info.order.ocaType:
-        options["ocaType"] = info.order.ocaType
-    if options.get("orderType") == "FIX PEGGED":
-        options["orderType"] = "TRAIL"
-        options["auxPrice"] = misc.round_tick(
-            (info.params.get("trail_multiple") or info.params.get("adjusted_multiple"))
-            * info.params["sl_points"],
-            info.params["min_tick"],
-        )
+    """Prepare a fresh exit from the instructions frozen before cancellation."""
+    options = dict(_transfer_terms(info).options, ocaGroup=oca_group)
+    if tick is None:
+        _filter_exit_prices(options)
+        return ibi.Order(**options)
     _translate_exit_prices(options, roll_price, tick)
     return ibi.Order(**options)
-
-
-def _expected_order(
-    group: RollBrackets, term: ProtectionTerms, spread: float | None, tick: float | None
-) -> ibi.Order:
-    if group.restoring:
-        options = ibi.util.dataclassNonDefaults(term.order)
-        _filter_exit_prices(options)
-        return ibi.Order(
-            **{
-                **options,
-                "orderId": 0,
-                "permId": 0,
-                "clientId": 0,
-                "orderRef": "",
-                "parentId": 0,
-                "parentPermId": 0,
-                "ocaGroup": group.oca_group,
-                "transmit": True,
-            }
-        )
-    if tick is None or spread is None:
-        raise ValueError("Missing destination tick or spread")
-    return _replacement_order(term, spread, group.oca_group, tick)
 
 
 def _holding_matches(
@@ -116,13 +76,12 @@ def _check_group(
     position: SignalPosition | None,
     adjusting: bool,
     evidence: Mapping[int, OrderInfo],
-    tick: float | None,
 ) -> _GroupDecision:
     key = group.participant.signal_key
     contract = state.old_contract if group.restoring else state.new_contract
     size = abs(group.participant.filled_quantity)
     orders = []
-    for role, term in group.terms.items():
+    for role in group.terms:
         info = evidence.get(group.replacements.get(role, 0))
         if (
             not info
@@ -130,10 +89,7 @@ def _check_group(
             or info.execution_gap()
             or info.review_reason
             or info.discrepancy
-            or not _same_terms(
-                info,
-                _expected_order(group, term, state.reference_price, tick),
-            )
+            or info.signal_key != key
         ):
             return _GroupDecision(reason=f"Unverified {role} for {key}")
         orders.append(info)
@@ -141,22 +97,20 @@ def _check_group(
     if filled:
         if (
             len(filled) != 1
-            or (filled[0].terminal and not group.filled)
             or not position
             or position.filled_quantity
             or position.contract != contract
-            or sum(f.execution.shares for f in filled[0].fills) != size
+            or filled[0].executed_quantity != size
         ):
-            remaining = {i.orderId: i.trade.remaining() for i in orders}
+            remaining = {i.orderId: i.signed_working_quantity for i in orders}
             return _GroupDecision(
                 reason=f"Partial or conflicting exit for {key}, check excess working quantities {remaining}"
             )
     elif not _holding_matches(group.participant, contract, position, adjusting):
         return _GroupDecision(reason=f"Holding changed for {key}")
-    # Execution accounting precedes Filled. Cancel the sibling now, but
-    # keep the roll until the winner's status also confirms completion.
+    # Cancel a sibling on full execution. Release only after both orders settle.
     cancel_id = None
-    ready = not filled or group.filled
+    ready = not filled or filled[0].terminal
     for info in orders:
         if info.fills:
             continue
@@ -169,8 +123,9 @@ def _check_group(
             ready = False
         elif (
             status not in {"Submitted", "PreSubmitted"}
-            or info.trade.orderStatus.remaining != size
-            or info.trade.remaining() != size
+            or info.signed_working_quantity != -group.participant.filled_quantity
+            or info.trade.order.action
+            != ("SELL" if group.participant.filled_quantity > 0 else "BUY")
         ):
             return _GroupDecision(reason=f"Unconfirmed {info.role} for {key}")
         if filled and status != "PendingCancel":

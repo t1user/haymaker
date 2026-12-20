@@ -16,7 +16,7 @@ import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
 from ...book.orders import OrderIdentityError
-from ...book.positions import STOP_TYPES, compatible_exits
+from ...book.positions import STOP_TYPES, compatible_exits, exit_covers_position
 from ...book.rolls import ProtectionTerms, RollBrackets
 from ...async_wrappers import create_background_task
 from ...enums import ExecutionMode
@@ -32,9 +32,9 @@ from ...validators import finite_number, non_empty_string
 from ..messages import StandardOrderRole
 from ._roll_brackets import (
     _check_group,
-    _expected_order,
+    _transfer_terms,
+    _replacement_order,
     _holding_matches,
-    _same_terms,
     _zero_rejection,
 )
 
@@ -719,22 +719,32 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     and protection.entry_quantity
                     and (
                         not protection.stop_installed
-                        or position.filled_quantity != participant.filled_quantity
+                        or abs(position.filled_quantity)
+                        > abs(participant.filled_quantity)
                     )
                 ):
                     self._verify_waiting_stop(position)
             pending.append(
                 replace(participant, filled_quantity=position.filled_quantity)
             )
-        submitting = [
-            info
-            for member in remaining
-            for info in self.book.orders.unsettled_exits(member.signal_key or "")
-            if info.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
-        ]
-        if submitting:
+        # A partial exit and its sibling's resize are separate observations.
+        # Leave both orders in place until their working quantities agree.
+        for member in pending:
+            exits = self.book.orders.unsettled_exits(member.signal_key or "")
+            resizing = (
+                member.filled_quantity
+                and any(i.fills for i in exits)
+                and any(
+                    i.signed_working_quantity != -member.filled_quantity for i in exits
+                )
+            )
+            if not resizing and not any(
+                i.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
+                for i in exits
+            ):
+                continue
             waiting = self._waiting(state)
-            for info in submitting:
+            for info in exits:
                 self._listen(info, waiting)
             self._wait(waiting)
             return None
@@ -768,17 +778,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if len(stops) == 1:
             stop = stops[0]
             if (
-                stop.position_id == position.position_id
-                and stop.execution_model_name == position.execution_model_name
-                and stop.trade.contract == position.contract
-                and stop.signed_total_quantity == -position.filled_quantity
+                exit_covers_position(position, stop)
                 and stop.trade.order.orderType in STOP_TYPES
-                and not (
-                    stop.fills
-                    or stop.execution_gap()
-                    or stop.review_reason
-                    or stop.discrepancy
-                )
                 and self.book.positions.for_signal(key) == position
             ):
                 return
@@ -1011,19 +1012,22 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 or not self._held(member, state.old_contract)
                 or not compatible_exits(position, exits)
                 or any(
-                    info.fills
-                    or info.trade.orderStatus.status
-                    not in {"Submitted", "PreSubmitted"}
+                    info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}
                     for info in exits
                 )
             ):
                 self._block(state, "Ambiguous old roll protection or changed holding")
                 return
+            try:
+                terms = {
+                    info.role: _transfer_terms(ProtectionTerms.capture(info))
+                    for info in exits
+                }
+            except ValueError as exc:
+                self._block(state, f"Cannot transfer exits for {key}: {exc}")
+                return
             groups[key] = RollBrackets(
-                member,
-                state.generation,
-                {info.role: ProtectionTerms.capture(info) for info in exits},
-                tuple(info.orderId for info in exits),
+                member, state.generation, terms, tuple(info.orderId for info in exits)
             )
         if not groups:
             self._complete(state)
@@ -1092,16 +1096,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             if not group:
                 continue
             for term in group.terms.values():
-                info = self.book.orders.by_id(term.order.orderId)
+                info = self.book.orders.by_id(term.order_id)
                 if (
                     not info
                     or not state._matches_old_exit(info)
-                    or not _same_terms(info, term.order)
-                    or info.trade.orderStatus.status
-                    not in (
-                        {"Submitted", "PreSubmitted", "PendingCancel"}
-                        if info.orderId in group.pending
-                        else {"Cancelled", "ApiCancelled"}
+                    or (
+                        info.trade.orderStatus.status
+                        not in {"Submitted", "PreSubmitted", "PendingCancel"}
+                        if term.order_id in group.pending
+                        else not info.cancelled
                     )
                 ):
                     self._block(state, "Old protection cancellation is unconfirmed")
@@ -1284,10 +1287,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         state, "Holding or order changed during roll bracket submission"
                     )
                     return
-                order = _expected_order(
-                    group,
+                order = _replacement_order(
                     term,
-                    state.reference_price,
+                    state.reference_price or 0,
+                    group.oca_group,
                     self._destination_tick(state, group),
                 )
                 trade = self.controller.trade(
@@ -1330,7 +1333,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if not restoring and not self._ready_to_transfer(state):
             return
         if not state._cancelled() or any(
-            not (original := self.book.orders.by_id(term.order.orderId))
+            not (original := self.book.orders.by_id(term.order_id))
             or not state._matches_old_exit(original)
             or not original.cancelled
             for group in state.brackets.values()
@@ -1340,6 +1343,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         generation = self.controller.broker_generation
         waiting = False
+        exit_filled = False
         for member in state.participants:
             key = member.signal_key or ""
             if not member.filled_quantity:
@@ -1372,12 +1376,12 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 self.book.positions.for_signal(key),
                 bool(self.book.orders.outstanding_adjustments(signal_key=key)),
                 evidence,
-                self._destination_tick(state, group),
             )
             if outcome.reason:
                 self._block(state, outcome.reason)
                 return
             for info in evidence.values():
+                exit_filled |= bool(info.fills)
                 self._listen(info, state)
             if outcome.cancel_id is not None:
                 self.controller.cancel(evidence[outcome.cancel_id].trade)
@@ -1395,7 +1399,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         elif restoring:
             reason = (
                 "BAG rejected, restored exit filled, remaining brackets verified"
-                if any(g.filled for g in state.brackets.values())
+                if exit_filled
                 else "BAG rejected, original brackets restored"
             )
             self._block(state, reason)

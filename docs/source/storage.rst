@@ -208,6 +208,11 @@ independently. Book can restore earlier schema 2 records from the saved
 order when its side and size agree with accounted executions and ownership.
 Review ambiguous records offline before resuming.
 
+Unfinished signal rolls store the exit order IDs, accounted quantities and
+replacement options. The reader accepts earlier checkpoints with an Order
+and a zero-fill baseline. Earlier readers cannot resume the new checkpoints.
+Complete or resolve in-progress rolls before downgrading.
+
 After sparse broker diagnostics are persisted, older readers can reject
 records with omitted size or identity fields. Check stored records and
 reconcile with the broker before deploying an older version.

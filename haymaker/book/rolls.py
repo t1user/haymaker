@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
@@ -23,6 +22,7 @@ from ..validators import (
 from ..saver import AbstractBaseSaver
 from .orders import FillRecord, OrderAttribution, OrderInfo, fill_direction
 from .persistence import utc_now, PersistenceWriter
+from .positions import sum_quantities
 from .targets import ContractTarget
 
 
@@ -209,21 +209,75 @@ class RollParticipant:
 
 @dataclass(frozen=True)
 class ProtectionTerms:
-    """Detached order terms needed after the original exit is cancelled."""
+    """One old exit's identity, accounted baseline and replacement inputs."""
 
-    order: ibi.Order
+    order_id: int
+    executed_quantity: float
+    options: Mapping[str, Any]
     params: Mapping[str, Any]
+
+    @staticmethod
+    def order_options(order: ibi.Order) -> dict[str, Any]:
+        """Retain local exit instructions without identity or transmission fields."""
+        options = ibi.util.dataclassNonDefaults(order)
+        for key in (
+            "orderId",
+            "permId",
+            "clientId",
+            "orderRef",
+            "parentId",
+            "parentPermId",
+            "ocaGroup",
+            "transmit",
+            "softDollarTier",
+            "filledQuantity",
+        ):
+            options.pop(key, None)
+        return options
 
     @classmethod
     def capture(cls, info: OrderInfo) -> ProtectionTerms:
-        return cls(deepcopy(info.trade.order), deepcopy(dict(info.params)))
+        params = dict(info.params)
+        local = params.pop("exit_options", None)
+        order = info.trade.order
+        # Older orders have no saved placement inputs. Use only what is
+        # available. The wrapper can refresh the type and working prices.
+        options = dict(local) if local is not None else cls.order_options(order)
+        options.update(
+            orderType=order.orderType, totalQuantity=abs(info.signed_working_quantity)
+        )
+        if (
+            order.orderType == "FIX PEGGED"
+            and order.adjustedTrailingAmount != ibi.util.UNSET_DOUBLE
+        ):
+            options.setdefault("adjustedTrailingAmount", order.adjustedTrailingAmount)
+        for name in ("auxPrice", "lmtPrice", "trailStopPrice"):
+            price = getattr(order, name)
+            if price != ibi.util.UNSET_DOUBLE:
+                options[name] = price
+        return cls(info.orderId, info.executed_quantity, options, params)
 
     def encode(self) -> dict[str, Any]:
-        return {"order": tree(self.order), "params": tree(dict(self.params))}
+        return {
+            "order_id": self.order_id,
+            "executed_quantity": self.executed_quantity,
+            "options": tree(dict(self.options)),
+            "params": tree(dict(self.params)),
+        }
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> ProtectionTerms:
-        return cls(decode_tree(data["order"]), decode_tree(data["params"]))
+        params = decode_tree(data["params"])
+        if "order" in data:
+            # Previous checkpoints admitted only unfilled exits.
+            order = decode_tree(data["order"])
+            return cls(order.orderId, 0, cls.order_options(order), params)
+        return cls(
+            data["order_id"],
+            finite_number(data["executed_quantity"], "executed_quantity"),
+            decode_tree(data["options"]),
+            params,
+        )
 
 
 @dataclass(frozen=True)
@@ -238,7 +292,6 @@ class RollBrackets:
     replacements: Mapping[str, int] = field(default_factory=dict)
     transferred: bool = False
     restoring: bool = False
-    filled: bool = False
 
     def __post_init__(self) -> None:
         ids = self.order_ids()
@@ -252,22 +305,19 @@ class RollBrackets:
             or len(ids) != len(self.terms) + len(self.replacements)
             or any(type(i) is not int or i <= 0 for i in ids)
             or len(set(self.pending)) != len(self.pending)
-            or not set(self.pending) <= {t.order.orderId for t in self.terms.values()}
-            or any(
-                type(v) is not bool
-                for v in (self.transferred, self.restoring, self.filled)
-            )
+            or not set(self.pending) <= {t.order_id for t in self.terms.values()}
+            or any(type(v) is not bool for v in (self.transferred, self.restoring))
             or self.transferred
             and self.restoring
             or not self.participant.filled_quantity
-            and (self.transferred or self.restoring or self.filled or not self.terms)
+            and (self.transferred or self.restoring or not self.terms)
             or self.replacements
             and not (self.transferred or self.restoring)
         ):
             raise ValueError("Invalid signal roll bracket checkpoint")
 
     def order_ids(self) -> set[int]:
-        return {t.order.orderId for t in self.terms.values()} | set(
+        return {t.order_id for t in self.terms.values()} | set(
             self.replacements.values()
         )
 
@@ -281,7 +331,6 @@ class RollBrackets:
             replacements=dict(self.replacements),
             transferred=self.transferred,
             restoring=self.restoring,
-            filled=self.filled,
         )
 
     @classmethod
@@ -292,7 +341,6 @@ class RollBrackets:
                 "oca_group",
                 "transferred",
                 "restoring",
-                "filled",
                 "replacements",
                 "pending",
                 "participant",
@@ -305,7 +353,7 @@ class RollBrackets:
             )
         return cls(
             **{
-                **data,
+                **{k: v for k, v in data.items() if k != "filled"},
                 "participant": RollParticipant.decode(data["participant"]),
                 "terms": {
                     role: ProtectionTerms.decode(t) for role, t in data["terms"].items()
@@ -560,7 +608,7 @@ class RollState:
             and info.params.get("roll_generation") == self.generation
             and info.params.get("roll_state_key") == self.series_key
             and info.params.get("roll_participant") == self.participants.index(member)
-            and info.trade.order.ocaGroup == exits.oca_group
+            and info.trade.order.ocaGroup in ("", exits.oca_group)
         )
 
     @property
@@ -580,26 +628,25 @@ class RollState:
         if not exits or info.role not in exits.terms:
             return False
         member = exits.participant
-        order = exits.terms[info.role].order
+        term = exits.terms[info.role]
         return (
-            order.orderId == info.orderId
-            and order.action == info.trade.order.action
-            and order.totalQuantity == info.broker_size(info.trade)
-            and (
-                not member.filled_quantity
-                or info.signed_total_quantity == -member.filled_quantity
-            )
+            term.order_id == info.orderId
             and info.trade.contract == self.old_contract
             and info.execution_model_name == member.execution_model_name
             and info.position_id == member.position_id
-            and not (
-                info.fills
-                or info.trade.fills
-                or info.required_quantity
-                or info.discrepancy
-                or info.review_reason
-                or info.execution_gap()
+            and info.executed_quantity == term.executed_quantity
+            and (
+                not member.filled_quantity
+                or info.terminal
+                or (
+                    info.trade.order.action == term.options["action"]
+                    and info.working_size
+                    == sum_quantities(
+                        (abs(member.filled_quantity), term.executed_quantity)
+                    )
+                )
             )
+            and not (info.discrepancy or info.review_reason or info.execution_gap())
         )
 
     def _with_order(self, info: OrderInfo) -> RollState:
@@ -609,14 +656,15 @@ class RollState:
         exits = self.brackets.get(info.signal_key or "")
         if not exits:
             return self
-        if any(t.order.orderId == info.orderId for t in exits.terms.values()):
+        term = exits.terms.get(info.role)
+        if term and term.order_id == info.orderId:
             if not self._matches_old_exit(info):
                 return replace(
                     self,
                     stage=FutureRollStage.BLOCKED,
                     failure_reason=(
                         "Old exit filled during roll cancellation"
-                        if info.fills
+                        if info.executed_quantity != term.executed_quantity
                         else "Old exit evidence conflict"
                     ),
                 )
@@ -632,15 +680,10 @@ class RollState:
             return self
         if exits.replacements.get(info.role, info.orderId) != info.orderId:
             raise ValueError("Ambiguous roll replacement")
-        filled = info.trade.orderStatus.status == ibi.OrderStatus.Filled and not (
-            info.discrepancy or info.review_reason or info.execution_gap()
-        )
+        if info.role in exits.replacements:
+            return self
         return self._with_exits(
-            replace(
-                exits,
-                replacements={**exits.replacements, info.role: info.orderId},
-                filled=exits.filled or filled,
-            )
+            replace(exits, replacements={**exits.replacements, info.role: info.orderId})
         )
 
     def _with_bag(self, info: OrderInfo) -> RollState:

@@ -22,6 +22,7 @@ from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.metadata import DecisionMetadata
 from haymaker.book.positions import compatible_exits
+from haymaker.book.rolls import ProtectionTerms
 from haymaker.book.orders import (
     EMERGENCY_CLOSE,
     OrderAttribution,
@@ -944,6 +945,11 @@ class Controller(Atom):
         if not isinstance(contract, ibi.Bag):
             qualified_contract(contract)
         quantity = submitted_quantity(order)
+        if role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}:
+            params = {
+                **(params or {}),
+                "exit_options": ProtectionTerms.order_options(order),
+            }
         metadata = OrderAttribution(
             role=role,
             execution_model_name=execution_model_name,

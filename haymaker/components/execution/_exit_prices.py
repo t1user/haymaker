@@ -1,4 +1,4 @@
-"""Applicable broker fields for exit verification, restoration and transfer."""
+"""Applicable order prices for initial, restored and rolled exits."""
 
 from typing import Any
 
@@ -41,6 +41,8 @@ def _exit_fields(kind: str, adjustment: str) -> dict[str, bool]:
 
 
 def _filter_exit_prices(options: dict[str, Any]) -> dict[str, bool]:
+    if options.get("adjustedOrderType") in (None, "None"):
+        options.pop("adjustedOrderType", None)
     fields = _exit_fields(options["orderType"], options.get("adjustedOrderType", ""))
     for name in _EXIT_PRICES - fields.keys():
         options.pop(name, None)

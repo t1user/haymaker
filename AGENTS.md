@@ -377,7 +377,9 @@ and distinguish pre-existing failures from regressions.
   participating position, both registered endpoints and the signed net.
   Keep single-owner fields empty. Preserve one actual order, its executions
   and fees through reporting and audit, even after the roll is released.
-- Confirm all signal roll exit terms through the writer before cancellation.
+- Persist signal roll exit instructions and accounted quantities through
+  the writer before cancellation. See the [components guide](haymaker/components/AGENTS.md)
+  for what the broker acknowledgement establishes.
   Preserve that requirement across reconnects. Verify every cancellation,
   including exits of signals that closed while waiting, and compare fresh
   positions on both expiries. Serialize these reads with sync.

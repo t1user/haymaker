@@ -1456,7 +1456,7 @@ async def test_group_exit_race(rolling, restart_group, state_saver, expiry, role
     group = state.brackets["alpha"]
     orders = {
         key: runtime.book.orders.by_id(
-            term.order.orderId if expiry == "old" else group.replacements[key]
+            term.order_id if expiry == "old" else group.replacements[key]
         ).trade
         for key, term in group.terms.items()
     }
@@ -1855,7 +1855,13 @@ async def test_roll_rejects_competing_broker_only_exit(rolling, phase):
             await broker.fill(combo, price=1)
     state = runtime.book.rolls.for_signal("alpha")
     group = state.brackets["alpha"]
-    oca = group.terms["STOP_LOSS"].order.ocaGroup if phase == "old" else group.oca_group
+    oca = (
+        runtime.book.orders.by_id(
+            group.terms["STOP_LOSS"].order_id
+        ).trade.order.ocaGroup
+        if phase == "old"
+        else group.oca_group
+    )
     extra = broker.placeOrder(
         active if phase == "new" else old,
         ibi.StopOrder("SELL", 5, 90, ocaGroup=oca, ocaType=1),
@@ -2001,7 +2007,7 @@ async def test_rejected_bag_restores_old_group(rolling, state_saver, policy):
         for role, order_id in group.replacements.items():
             info = runtime.book.orders.by_id(order_id)
             assert info.active and info.trade.contract == old
-            original = group.terms[role].order
+            original = runtime.book.orders.by_id(group.terms[role].order_id).trade.order
             order = info.trade.order
             assert order.ocaGroup == group.oca_group != original.ocaGroup
             assert info.signed_total_quantity == -quantity
@@ -2068,8 +2074,7 @@ async def test_roll_batch_waits_for_all_acknowledgements(
     assert broker.submitted[before:] == batch
 
 
-@pytest.mark.parametrize("reported_size", [0, 99])
-async def test_restart_with_completed_exit_size(rolling, restart_group, reported_size):
+async def test_restart_with_omitted_cancelled_exit_size(rolling, restart_group):
     await _open_group(rolling)
     _, broker, controller, _ = rolling
     broker.delay_cancellations = True
@@ -2081,17 +2086,102 @@ async def test_restart_with_completed_exit_size(rolling, restart_group, reported
     _, session, restarted, _ = restart_group(rolling)
     completed = await session.reqCompletedOrdersAsync(apiOnly=False)
     exit_trade = next(t for t in completed if t.orderStatus.status == "Cancelled")
-    exit_trade.order.totalQuantity = reported_size
+    exit_trade.order.totalQuantity = 0
 
     outcome = await restarted.sync()
     await settle_events()
-    assert exit_trade.order.totalQuantity == reported_size
-    if reported_size:
-        assert outcome is SyncOutcome.FAILED
+    assert exit_trade.order.totalQuantity == 0
+    assert outcome is SyncOutcome.OK
+    assert len(_spreads(session)) == 1
+
+
+async def test_roll_waits_for_observed_oca_reduction(rolling):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = _group_models(runtime)["alpha"]
+    model.oca_type = 2
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    stop, profit = broker.openTrades()
+    await broker.fill(stop, 1)
+    broker.apply_oca(stop, remaining={profit.order.orderId: 2})
+    controller.future_roller.roll()
+    await settle_events()
+    assert not broker.cancellations and not _spreads(broker)
+    assert (
+        runtime.book.rolls.for_signal("alpha").stage
+        is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+    )
+    broker.deliver_oca(profit)
+    await settle_events()
+    (spread,) = _spreads(broker)
+    assert spread.order.totalQuantity == 2
+    await broker.fill(spread, price=1)
+    assert runtime.book.rolls.for_signal("alpha") is None
+    assert [(t.contract, t.order.totalQuantity) for t in broker.openTrades()] == [
+        (active, 2),
+        (active, 2),
+    ]
+
+
+@pytest.mark.parametrize("another_fill", [False, True])
+async def test_transfer_partial_stop_remainder_after_restart(
+    rolling, restart_group, state_saver, another_fill
+):
+    runtime, broker, controller, (old, active, _) = rolling
+    model = _group_models(runtime)["alpha"]
+    model.take_profit = None
+    controller.verify_broker_account(())
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=old,
+            target_quantity=3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    (stop,) = broker.openTrades()
+    await broker.fill(stop, 1)
+    assert runtime.book.positions.filled_quantity(old) == broker.quantities[old] == 2
+
+    broker.delay_cancellations = True
+    controller.future_roller.roll()
+    await settle_events()
+    assert broker.cancellations == [stop]
+    controller.suspend_broker_work()
+    state_saver.round_trip_bson()
+    fresh, session, restarted, _ = restart_group(rolling, cached_fills=[])
+    assert await restarted.sync() is SyncOutcome.OK
+    (pending,) = session.openTrades()
+    state = fresh.book.rolls.for_signal("alpha")
+    term = state.brackets["alpha"].terms["STOP_LOSS"]
+    assert term.executed_quantity == 1 and term.options["totalQuantity"] == 2
+    if another_fill:
+        await session.fill(pending, 1)
+        assert fresh.book.rolls.for_signal("alpha").stage is FutureRollStage.BLOCKED
+        assert fresh.book.positions.filled_quantity(old) == session.quantities[old] == 1
         assert not _spreads(session)
-    else:
-        assert outcome is SyncOutcome.OK
-        assert len(_spreads(session)) == 1
+        return
+    session.confirm_cancel(pending)
+    await settle_events()
+    (spread,) = _spreads(session)
+    assert spread.order.totalQuantity == 2
+    await session.fill(spread, price=1.5)
+    (replacement,) = session.openTrades()
+    assert replacement.contract == active
+    assert replacement.order.totalQuantity == 2
+    assert replacement.order.auxPrice == 91.5
+    assert not restarted._trading_disabled
+    assert fresh.book.rolls.for_signal("alpha") is None
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -2134,9 +2224,6 @@ async def test_restart_pending_cancel(rolling, restart_group, state_saver, missi
         "waiting",
         "bad_oca",
         "oversized",
-        "conflicting_status",
-        "tif",
-        "outsideRth",
     ],
 )
 async def test_recover_batch(
@@ -2170,22 +2257,12 @@ async def test_recover_batch(
     batch = [t for t in session.openTrades() if t.orderStatus.status == "PendingSubmit"]
     if interrupt == "bad_oca":
         batch[-1].order.ocaGroup = "unrelated"
-    if interrupt in {"oversized", "conflicting_status"}:
+    if interrupt == "oversized":
         last = batch[-1]
         submitted_size = last.order.totalQuantity
-        if interrupt == "oversized":
-            session.resize(last, submitted_size + 1)
-            assert last.order.totalQuantity == submitted_size + 1
-        else:
-            last.orderStatus.remaining = submitted_size + 1
-            assert last.order.totalQuantity == submitted_size
-        last.orderStatus.status = "Submitted"
-    if interrupt in {"tif", "outsideRth"}:
-        stop = batch[0].order
-        assert stop.tif == "GTC" and stop.outsideRth
-        setattr(stop, interrupt, "DAY" if interrupt == "tif" else False)
-        for trade in batch:
-            trade.orderStatus.status = "Submitted"
+        session.resize(last, submitted_size + 1)
+        assert last.order.totalQuantity == submitted_size + 1
+        session.acknowledge(last)
     result = await restarted.sync()
     if interrupt == "waiting":
         assert result is SyncOutcome.OK

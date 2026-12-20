@@ -880,11 +880,11 @@ The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages
 and offsets stay unchanged.
-Copy and verify only applicable prices. LMT uses the limit, STP the stop
-and STP LMT both. TRAIL uses its explicit stop level. Adjustments use
-the trigger and adjusted stop, plus the adjusted limit for STP LMT.
-Zero and negative levels count as prices. A normal roll preserves the working trail level
-when IB supplies it. Book keeps the original entry price and a cumulative
+Zero and negative levels count as prices. A trailing exit carries its
+distance and any explicit stop level available to Haymaker. IB can move
+the trail without exposing its new level on the Trade. A replacement can
+therefore start a new trail. Check the working stop in TWS if continuity
+of the trail matters. Book keeps the original entry price and a cumulative
 signed adjustment. To recover entry-relative terms, calculate the original
 leg first, then translate its absolute prices by that adjustment.
 
@@ -941,10 +941,17 @@ ambiguous submission, or explicit ``BLOCKED`` state fails closed. Process
 shutdown warns about incomplete roll work; preserve the mode and executor name
 until it completes or is reviewed.
 
-Each signal gets a separate OCA group. Both restoration and transfer wait
-for every working exit to reach PreSubmitted or Submitted with matching
-terms and quantity, including time in force and permission to trade outside
-regular hours. An unverified working order on either expiry blocks the roll.
+Each signal gets a separate OCA group. A partially executed exit transfers
+only its working remainder. If a sibling still covers the original size,
+the roll waits for a resize or cancellation. A new fill during cancellation
+blocks the roll. Both transfer and restoration check ownership, working
+quantity and direction and wait for PreSubmitted or Submitted. A conflicting
+group or unknown working order on either expiry blocks the roll.
+
+Haymaker submits the saved exit settings. For an existing Trade,
+``ib_insync`` can retain the original time in force, permission to trade
+outside regular hours, OCA settings and adjustable parameters. The cached
+values cannot confirm which settings IB accepted.
 Once executions close the position, the executor requests cancellation of
 any live sibling even if the Filled status has yet to arrive. It verifies
 both outcomes and compares fresh positions on both expiries before release.
