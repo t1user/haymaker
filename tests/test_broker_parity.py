@@ -296,97 +296,43 @@ async def test_status_permanent_id_precedes_cached_execution_fallback(
     assert info.permId == 101
 
 
-@pytest.mark.parametrize("restart", [False, True])
-def test_copied_amendment_precedes_broker_acknowledgement(
-    controller, book, order_saver, state_saver, monkeypatch, restart
+def test_amendment_cannot_change_fill_capacity(
+    controller, book, order_saver, monkeypatch
 ):
     ib = controller.ib
     send = Mock()
     monkeypatch.setattr(ib.client, "placeOrder", send)
     current = trade()
+    current.order.orderType = "LMT"
+    current.order.lmtPrice = 101
     current.order.orderRef = "original"
     info = book.save_order(order_info(current))
-    ib.wrapper.clientId = 0
-    ib.wrapper.trades[0, 1] = current
+    wrapper = ib.wrapper
+    wrapper.clientId = 0
+    wrapper.trades[0, 1] = current
+    wrapper.permId2Trade[101] = current
+    wrapper.lastTime = datetime.now(timezone.utc)
     amended = deepcopy(current.order)
-    amended.totalQuantity = 3
-    assert controller.modify(current.contract, amended) is current
-    send.assert_called_once_with(1, current.contract, amended)
-    assert not controller._trading_disabled
-    assert info.signed_total_quantity == 3 and current.order.totalQuantity == 2
-    assert info.trade_log[-1].message == "Modify"
-    saved = OrderInfo.decode(order_saver.read()[0])
-    assert saved.signed_total_quantity == 3 and saved.trade.order.totalQuantity == 2
-    assert saved.orderRef == "original"
-    assert not OrderSync(ib, book).run().is_error
-    if restart:
-        restored = Book(
-            order_saver=order_saver,
-            state_saver=state_saver,
-            save_async=False,
-            restore=True,
-        )
-        session = ibi.IB()
-        session.wrapper.openOrder(
-            1, current.contract, amended, ibi.OrderState(status="Submitted")
-        )
-        assert not OrderSync(session, restored).run().is_error
-        assert restored.orders.by_id(1).trade.order.totalQuantity == 3
-        assert not restored.positions.by_contract()
-        return
-    ib.wrapper.openOrder(
-        1, current.contract, amended, ibi.OrderState(status="Submitted")
-    )
-    ib.wrapper.orderStatus(1, "Submitted", 0, 3, 0, 101, 0, 0, 0, "")
-    assert not controller._trading_disabled and current.order.totalQuantity == 3
-    assert not book.positions.by_contract()
-    current.order.totalQuantity = 2
-    ib.orderModifyEvent.emit(current)
-    assert controller._trading_disabled and info.signed_total_quantity == 3
-
-
-@pytest.mark.parametrize("role", ["OPEN", "TARGET_ADJUSTMENT"])
-def test_disputed_protection_prevents_an_increase(controller, book, monkeypatch, role):
-    current = trade()
-    info = book.save_order(
-        order_info(current, role=role, signal_key="alpha" if role == "OPEN" else None)
-    )
-    stop = trade(order_id=2, side="SELL")
-    book.save_order(order_info(stop, role="STOP_LOSS", signal_key="beta"))
-    stop.order.totalQuantity = 3
-    controller.onOrderStatusEvent(stop)
-    send = Mock()
-    monkeypatch.setattr(controller.ib.client, "placeOrder", send)
-    controller.ib.wrapper.clientId = 0
-    controller.ib.wrapper.trades[0, 1] = current
-    amended = deepcopy(current.order)
-    amended.totalQuantity = 3
-    with pytest.raises(ValueError, match="disputed"):
+    amended.totalQuantity = 1
+    with pytest.raises(ValueError, match="side or quantity"):
         controller.modify(current.contract, amended)
     send.assert_not_called()
-    assert info.signed_total_quantity == 2
-    amended.totalQuantity = 1
-    controller.modify(current.contract, amended)
-    send.assert_called_once()
-    assert info.signed_total_quantity == 1 and not controller._trading_disabled
 
+    amended.totalQuantity = 2
+    amended.lmtPrice = 100
+    assert controller.modify(current.contract, amended) is current
+    send.assert_called_once_with(1, current.contract, amended)
+    assert current.order.lmtPrice == 101
+    saved = OrderInfo.decode(order_saver.read()[0])
+    assert saved.trade_log[-1].message == "Modify"
+    assert saved.orderRef == "original" and saved.signed_total_quantity == 2
 
-def test_local_modify_log_persists_before_ib_acknowledgement(controller_runtime):
-    runtime, _, _ = controller_runtime
-    current = trade()
-    runtime.book.save_order(order_info(current))
-    wrapper = runtime.ib.wrapper
-    wrapper.trades[(0, 1)] = current
-    time = datetime.now(timezone.utc)
-    wrapper.lastTime = time
-    current.orderStatus.permId = current.order.permId
-    current.log.append(ibi.TradeLogEntry(time, "Submitted", "Modify"))
-    runtime.ib.orderModifyEvent.emit(current)
-    info = runtime.book.orders.by_id(1)
-    assert [entry.message for entry in info.trade_log] == ["Modify"]
-    wrapper.orderStatus(1, "Submitted", 0, 2, 0, current.order.permId, 0, 0, 0, "", 0)
-    assert [entry.message for entry in current.log] == ["Modify", "Modified"]
-    assert [entry.message for entry in info.trade_log] == ["Modify", "Modified"]
+    wrapper.execDetails(-1, current.contract, fill(current, quantity=2).execution)
+    wrapper.orderStatus(1, "Filled", 2, 0, 101, 101, 0, 101, 0, "")
+    assert not controller._trading_disabled
+    assert (
+        info.executed_quantity == book.positions.filled_quantity(current.contract) == 2
+    )
 
 
 def test_terminal_fallback_recovers_offsetting_executions_even_when_net_matches(

@@ -127,16 +127,6 @@ STOP_TYPES = frozenset({"STP", "STP LMT", "TRAIL", "FIX PEGGED"})
 
 def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
     """Verify one exit against the holding and its accounted executions."""
-    # Trade.fills can omit earlier sessions. An execution can also arrive
-    # before orderStatus catches up. A lagging status must still describe
-    # the same submitted size.
-    status = info.trade.orderStatus
-    size = abs(state.filled_quantity)
-    lagging = (
-        status.remaining > size
-        and sum_quantities((status.filled, status.remaining))
-        == info.trade.order.totalQuantity
-    )
     return (
         info.signal_key == state.signal_key
         and info.position_id == state.position_id
@@ -145,11 +135,6 @@ def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
         and info.trade.order.action == ("SELL" if state.filled_quantity > 0 else "BUY")
         and info.active
         and info.signed_working_quantity == -state.filled_quantity
-        and (
-            status.filled == status.remaining == 0
-            or status.remaining == size
-            or lagging
-        )
         and not (info.discrepancy or info.review_reason or info.execution_gap())
     )
 

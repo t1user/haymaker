@@ -841,10 +841,18 @@ async def test_restore_original_terms_after_eviction(
     runtime, broker, model, _ = entry_path
     model.stop = stop
     (entry,) = broker.submitted
-    item = await broker.fill(entry, price=100)
-    await broker.commission(item)
+    first = await broker.fill(entry, 1, price=100)
+    last = await broker.fill(entry, 2, price=100.25)
+    await broker.commission(first)
+    await broker.commission(last)
     assert not runtime.book.orders.by_id(1)
+    assert runtime.book.protection.for_signal("alpha").entry_price == pytest.approx(
+        100 + 1 / 6
+    )
     original = [replace(t.order) for t in broker.submitted[1:]]
+    if isinstance(stop, AdjustableTrailingStop):
+        assert original[0].triggerPrice == 120.25
+        assert original[0].adjustedStopPrice == 110.25
     if missing != "profit":
         # A previous trail or adjustment has already moved at IB.
         old = broker.submitted[1].order
@@ -1364,6 +1372,34 @@ async def test_partial_stop_after_sibling_cancel(
     assert fresh.book.positions.filled_quantity(stop.contract) == 0
 
 
+@pytest.mark.parametrize(
+    "broker_net, policy", [(0, "fail"), (3, "fail"), (-3, "fail"), (-3, "correct")]
+)
+async def test_partial_entry_only_defers_explainable_positions(
+    entry_path, monkeypatch, broker_net, policy
+):
+    runtime, broker, _, _ = entry_path
+    controller = runtime.controller
+    controller.position_mismatch_policy = policy
+    controller.sync_resync_delay = 0
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    (entry,) = broker.submitted
+    await broker.fill(entry, 1)
+    broker.quantities[entry.contract] = broker_net
+    outcome = await controller.sync()
+    assert runtime.book.positions.filled_quantity(entry.contract) == 1
+    if broker_net < 0:
+        assert outcome is SyncOutcome.FAILED
+        assert controller._trading_disabled
+    else:
+        assert outcome is SyncOutcome.OK
+        assert controller._scheduled and controller._deadline
+        broker.quantities[entry.contract] = 1
+        await broker.fill(entry, 2)
+        assert await wait_for_condition(lambda: broker.position_requests >= 2)
+        assert not controller._trading_disabled
+
+
 async def test_partial_stop_before_status(entry_path):
     runtime, broker, model, _ = entry_path
     model.take_profit = None
@@ -1374,28 +1410,17 @@ async def test_partial_stop_before_status(entry_path):
     assert stop.orderStatus.remaining == 3
     findings = BracketSync(runtime.controller)
     broker.report_status(stop)
-    assert not findings.missing_brackets
+    assert not findings.exposed_positions and not findings.missing_brackets
 
 
-@pytest.mark.parametrize("defect", ["oversized", "conflicting_status"])
-async def test_partial_exit_incompatible_sibling(entry_path, restart_entry, defect):
+async def test_partial_exit_oversized_sibling(entry_path, restart_entry):
     runtime, broker, model, _ = entry_path
     model.oca_type = 2
     await broker.fill(broker.submitted[0])
     _, stop, profit = broker.submitted
     await broker.fill(stop, 1)
-    if defect == "conflicting_status":
-        assert broker.apply_oca(stop, remaining={profit.order.orderId: 2}) == [profit]
-        broker.deliver_oca(profit)
-        assert profit.order.totalQuantity == 2
-    else:
-        assert profit.order.totalQuantity == 3
+    assert profit.order.totalQuantity == 3
     fresh, session, controller, _ = restart_entry(runtime, broker)
-    profit = session.submitted[2]
-    if defect == "conflicting_status":
-        # Inject stale client evidence after a genuine reduction.
-        profit.orderStatus.remaining = 3
-    assert profit.orderStatus.remaining == 3
     controller.missing_brackets = "restore"
     assert await controller.run() is SyncOutcome.FAILED
     assert controller._trading_disabled

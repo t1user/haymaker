@@ -11,6 +11,7 @@ from typing import Self
 import ib_insync as ibi
 
 from haymaker.book import Book, OrderInfo
+from haymaker.book.positions import sum_quantities
 from haymaker.components.messages import StandardOrderRole
 from haymaker.misc import fill_matches_trade
 
@@ -92,8 +93,6 @@ class OrderSync:
         """Rebind verified Trades and account only resident executions."""
         self.book.compare_session()
         for info in self.book.orders.query():
-            # A saved active Trade can still show the pre-amendment size.
-            # Validate the working instruction against the session above.
             self.book.orders.match_trade(info.trade)
             self._check_account(info.trade.order.account)
             if info.trade.isDone():
@@ -196,13 +195,14 @@ class PositionSync:
         self.broker_positions.clear()
         for position in self.positions:
             contract = position.contract
-            self.broker_positions[contract] = (
-                self.broker_positions.get(contract, 0.0) + position.position
+            self.broker_positions[contract] = sum_quantities(
+                (self.broker_positions.get(contract, 0.0), position.position)
             )
         logical = self.book.positions.by_contract()
         self.errors = {
-            contract: logical.get(contract, 0.0)
-            - self.broker_positions.get(contract, 0.0)
+            contract: sum_quantities(
+                (logical.get(contract, 0.0), -self.broker_positions.get(contract, 0.0))
+            )
             for contract in set(self.broker_positions) | set(logical)
             if logical.get(contract, 0.0) != self.broker_positions.get(contract, 0.0)
         }

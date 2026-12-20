@@ -403,7 +403,6 @@ class OrderInfo(OrderAttribution):
     _captured_log_length: int = field(default=0, init=False, repr=False)
     _rebind_candidates: tuple[ibi.Fill, ...] = field(default=(), init=False, repr=False)
     _rebind_source: ibi.Trade | None = field(default=None, init=False, repr=False)
-    _amending_from: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -463,7 +462,7 @@ class OrderInfo(OrderAttribution):
         return max(filled, completed)
 
     def recorded_quantity(self) -> float:
-        """Read saved evidence, which can predate a local amendment."""
+        """Read the execution quantity indicated by the retained Trade."""
         if not self.signed_total_quantity:
             return 0.0
         return self.observed_quantity(
@@ -476,13 +475,7 @@ class OrderInfo(OrderAttribution):
         if self.role == "UNKNOWN":
             return self.observed_quantity(trade) if quantity else 0.0
         total = abs(quantity)
-        pending = (
-            trade is self.trade
-            and trade.isActive()
-            and trade.order.totalQuantity == self._amending_from
-            and trade.order.action == ("BUY" if quantity > 0 else "SELL")
-        )
-        if not pending and self.quantity_conflict(trade) and not self.protective_exit:
+        if self.quantity_conflict(trade) and not self.protective_exit:
             kind = "roll " if self.role == "ROLL" else ""
             raise OrderIdentityError(f"Changed {kind}order size or side")
         return self.observed_quantity(trade, submitted_size=total)
@@ -789,18 +782,20 @@ class OrderInfo(OrderAttribution):
         )
 
     @property
+    def working_size(self) -> float:
+        """Return the magnitude of the order including any observed OCA resize."""
+        if self.protective_exit or self.trade.order.ocaGroup:
+            return self.trade.order.totalQuantity
+        return abs(self.signed_total_quantity)
+
+    @property
     def signed_working_quantity(self) -> float:
         """Return the unfilled signed quantity still working at IB."""
-
         if not self.active:
             return 0.0
-        if self.protective_exit or self.trade.order.ocaGroup:
-            remaining = float(
-                Decimal(str(self.trade.order.totalQuantity))
-                - Decimal(str(self.executed_quantity))
-            )
-        else:
-            remaining = self.remaining_quantity
+        remaining = float(
+            Decimal(str(self.working_size)) - Decimal(str(self.executed_quantity))
+        )
         return remaining if self.signed_total_quantity > 0 else -remaining
 
     def _unchanged_trade(self, trade: ibi.Trade) -> bool:
@@ -1147,8 +1142,6 @@ class OrderStore:
                 "Cannot replace an existing order record; rebind its Trade"
             )
         info._accept_identity(info.trade)
-        # Registration and rebind validate incoming instructions. A local
-        # amendment can be saved before openOrder updates the cached Order.
         info.retain_required_quantity(info.recorded_quantity())
         info._persistence_priority = info.priority
         if (
@@ -1225,8 +1218,6 @@ class OrderStore:
     def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
         """Bind a verified Trade without changing the saved key or executions."""
         observed = info.observe_trade(trade)
-        if trade is not info.trade or trade.order.totalQuantity != info._amending_from:
-            info._amending_from = None
         if info.trade is not trade and info.signed_total_quantity:
             info.retain_required_quantity(info.recorded_quantity(), observed)
         else:

@@ -380,7 +380,17 @@ async def test_contract_roll_late_leg_details(rolling, state_saver, old_first):
     controller.future_roller.roll()
     await settle_events()
     (combo,) = _spreads(broker)
-    spread = await broker.fill(combo, price=1.5)
+    spread = broker.execute(combo, price=1.5)
+    _check_endpoints(rolling, state_saver, 0, 2)
+    assert await controller.sync() is SyncOutcome.OK
+    await settle_events()
+    assert (
+        runtime.book.rolls.for_contract(active).stage
+        is FutureRollStage.ROLL_ORDER_ACTIVE
+    )
+    assert runtime.book.targets.for_contract(active) is None
+    broker.report_status(combo)
+    await settle_events()
     _check_endpoints(rolling, state_saver, 0, 2)
     assert runtime.book.targets.for_contract(active).target_quantity == 2
     first, second = broker.leg_evidence(spread, 100)
@@ -459,7 +469,17 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
         )
         assert runtime.book.signal_direction("alpha") == 1
         reverse_during_roll = False
-    await broker.fill(combo, settle=False)
+    broker.execute(combo)
+    assert await controller.sync() is SyncOutcome.OK
+    await settle_events()
+    assert runtime.book.positions.filled_quantity(active) == 2
+    assert runtime.book.positions.for_signal("alpha").contract == old
+    assert (
+        runtime.book.rolls.for_signal("alpha").stage
+        is FutureRollStage.ROLL_ORDER_ACTIVE
+    )
+    assert broker.submitted[-1] is combo
+    broker.report_status(combo)
     controller.future_roller.recover()
     await settle_events()
     state = runtime.book.positions._for_signal("alpha")
@@ -1602,7 +1622,7 @@ async def test_group_late_callback_and_fees_belong_to_previous_generation(
     assert state.roll_order_id == second.order.orderId
     assert state.reference_price is None
     broker.execDetailsEvent.emit(first, item)
-    roller.executor.onRollFilledEvent(first, state.series_key)
+    broker.orderStatusEvent.emit(first)
     await broker.commission(item)
     await broker.commission(item)
     assert runtime.book.rolls.for_signal("alpha") == state
@@ -2567,6 +2587,8 @@ async def test_blocked_contract_roll_reserves_both_expiries(rolling):
     combo = broker.submitted[-1]
     await broker.fill(combo, 1, price=2)
     broker.confirm_cancel(combo)
+    # Controller dispatches the settled order before the follow-up sync.
+    await asyncio.sleep(0)
     (state,) = runtime.book.rolls.all()
     assert state.stage is FutureRollStage.BLOCKED
     for contract in (old, new):

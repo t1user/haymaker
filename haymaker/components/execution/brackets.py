@@ -1156,12 +1156,17 @@ class BracketExecutionModel(ExecutionModel):
         for key in ("outsideRth", "tif"):
             if key in options:
                 fields[key] = options[key]
-        if restore:
-            details = self.contract_registry.get_details(state.contract)
-            if details is None or finite_number(details.minTick, "minimum tick") <= 0:
+        details = self.contract_registry.get_details(state.contract)
+        if details is None and restore:
+            raise RuntimeError("Held Contract minimum tick is unavailable")
+        tick = details.minTick if details is not None else memo.get("min_tick")
+        if tick is not None:
+            if finite_number(tick, "minimum tick") <= 0:
                 raise RuntimeError("Held Contract minimum tick is unavailable")
-            assert saved.price_adjustment is not None
-            _translate_exit_prices(fields, saved.price_adjustment, details.minTick)
+            adjustment = saved.price_adjustment if restore else 0
+            assert adjustment is not None
+            _translate_exit_prices(fields, adjustment, tick)
+        if restore:
             if fields["orderType"] == "TRAIL":
                 fields.pop("trailStopPrice", None)
             memo["restored_bracket"] = True

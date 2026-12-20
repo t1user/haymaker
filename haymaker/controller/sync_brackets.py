@@ -128,25 +128,16 @@ class BracketSync:
         ]
 
     def _position_is_protected(self, contract: ibi.Contract, quantity: float) -> bool:
-        action = "SELL" if quantity > 0 else "BUY"
         protected = sum_quantities(
-            self._stop_remaining(trade)
-            for trade in self.controller.ib.openTrades()
-            if trade.contract == contract
-            and trade.isActive()
-            and trade.order.action == action
-            and trade.order.orderType in STOP_TYPES
+            abs(info.signed_working_quantity)
+            for info in self.controller.book.orders.active(contract=contract)
+            if info.role == StandardOrderRole.STOP_LOSS
+            and info.trade.order.orderType in STOP_TYPES
+            and info.trade.order.action == ("SELL" if quantity > 0 else "BUY")
+            and info.signed_total_quantity * quantity < 0
+            and not (info.discrepancy or info.review_reason or info.execution_gap())
         )
         return protected >= abs(quantity)
-
-    def _stop_remaining(self, trade: ibi.Trade) -> float:
-        # openOrder can precede the first orderStatus. Book already has any
-        # executions accounted before reconnecting.
-        status = trade.orderStatus
-        if status.filled or status.remaining:
-            return status.remaining
-        info = self.controller.book.orders.match_trade(trade)
-        return abs(info.signed_working_quantity) if info else 0
 
     def report(self) -> None:
         for signal_key, info in self.obsolete_brackets:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar
 import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
-from ...book.orders import OrderIdentityError, _trade_order_id
+from ...book.orders import OrderIdentityError
 from ...book.positions import STOP_TYPES, compatible_exits
 from ...book.rolls import ProtectionTerms, RollBrackets
 from ...async_wrappers import create_background_task
@@ -157,8 +157,6 @@ class FutureRollExecutor(ABC):
             self._detach(state)
 
     def _detach(self, state: RollState) -> None:
-        if state.roll_order_id is not None:
-            self.book.unbind_order_events(state.roll_order_id, id(self))
         for group in state.brackets.values():
             for order_id in group.order_ids():
                 self.book.unbind_order_events(order_id, id(self))
@@ -232,15 +230,26 @@ class FutureRollExecutor(ABC):
         if trade is None:
             self._block(state, f"Roll submission failed for {state.series_key!r}")
             return
-        self._bind_roll(trade, state.series_key)
+        self._bind_roll(trade, state)
 
-    def _bind_roll(self, trade: ibi.Trade, series_key: str) -> None:
-        self.book.bind_order_events(
-            trade,
-            id(self),
-            filledEvent=partial(self.onRollFilledEvent, series_key=series_key),
-            cancelledEvent=partial(self.onRollCancelledEvent, series_key=series_key),
-        )
+    def _bind_roll(self, trade: ibi.Trade, state: RollState) -> None:
+        """Resume from Book after terminal accounting, even after eviction."""
+        series = state.series_key
+        generation = state.generation
+        order_id = state.roll_order_id or trade.order.orderId
+
+        def resume() -> None:
+            current = self.book.rolls.for_series(series)
+            if (
+                current
+                and current.generation == generation
+                and current.roll_order_id == order_id
+                and current.stage
+                in {FutureRollStage.ROLL_ORDER_ACTIVE, FutureRollStage.ROLL_FILLED}
+            ):
+                self.advance(current)
+
+        self.controller.bind_adjustment(trade, (id(self), series), resume)
 
     def _roll_info(self, state: RollState) -> OrderInfo | None:
         if state.roll_order_id is None:
@@ -248,43 +257,34 @@ class FutureRollExecutor(ABC):
         info = self.book.orders.by_id(state.roll_order_id)
         return info if info and state._matches(info, StandardOrderRole.ROLL) else None
 
-    def _roll_event_order_id(self, trade: ibi.Trade) -> int:
-        info = self.book.orders.match_trade(trade)
-        return info.orderId if info else _trade_order_id(trade)
-
-    @staticmethod
-    def _fully_filled(trade: ibi.Trade) -> bool:
-        return trade.orderStatus.status == ibi.OrderStatus.Filled or (
-            trade.order.totalQuantity > 0
-            and trade.filled() >= trade.order.totalQuantity
-        )
-
     def _recover_roll_order(self, state: RollState) -> bool:
         info = self._roll_info(state)
         if info is None:
             self._block(state, "Persisted roll order cannot be recovered")
-            return False
-        if self._fully_filled(info.trade):
-            self._block(state, "Roll lacks balanced normalized executions")
-        elif info.active:
-            self._bind_roll(info.trade, state.series_key)
+        elif not info.terminal:
+            self._bind_roll(info.trade, state)
+            return True
         else:
             self._block(state, "Roll order became terminal before complete Fill")
+        return False
+
+    def _ready_to_transfer(self, state: RollState) -> bool:
+        """Check the durable transfer evidence and any still resident order."""
+        if state.roll_order_id and self.book.orders.by_id(state.roll_order_id):
+            info = self._roll_info(state)
+            if info is None:
+                self._block(state, "Conflicting registered roll identity")
+                return False
+            if not info.terminal:
+                self._bind_roll(info.trade, state)
+                return False
+            if info.unsettled:
+                self.controller.request_reconciliation()
+                return False
+        if not state._balanced() or state.reference_price is None:
+            self._block(state, "Roll lacks complete normalized Fill evidence")
+            return False
         return True
-
-    def onRollFilledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Advance after IB reports a complete roll Fill."""
-
-        self._defer(
-            self._finish_roll_fill, self._roll_event_order_id(trade), series_key
-        )
-
-    def _finish_roll_fill(self, order_id: int, series_key: str) -> None:
-        state = self.book.rolls.for_series(series_key)
-        if state is None or state.stage is not FutureRollStage.ROLL_FILLED:
-            return
-        if state.roll_order_id == order_id:
-            self.advance(state)
 
     def _defer(self, callback: Callable[..., object], *args: object) -> None:
         """Run state advancement after current broker callbacks settle."""
@@ -306,22 +306,6 @@ class FutureRollExecutor(ABC):
                 self.controller.disable_trading(f"Deferred futures roll failed: {exc}")
 
         loop.call_soon(advance)
-
-    def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        """Block automatic repair when a roll terminates before full Fill."""
-
-        state = self.book.rolls.for_series(series_key)
-        if state is None or state.stage is not FutureRollStage.ROLL_ORDER_ACTIVE:
-            return
-        if state.roll_order_id != self._roll_event_order_id(trade):
-            return
-        info = self._roll_info(state)
-        if info and not info.terminal:
-            return
-        if self._fully_filled(trade):
-            self.onRollFilledEvent(trade, series_key)
-        else:
-            self._block(state, "Roll order cancelled before complete Fill")
 
     @abstractmethod
     def _after_roll_fill(self, state: RollState) -> None:
@@ -498,8 +482,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         current = self.book.rolls.for_series(state.series_key)
         if current is None or current.stage is not FutureRollStage.ROLL_FILLED:
             return
-        if not current._balanced():
-            self._block(current, "Contract roll lacks balanced normalized executions")
+        if not self._ready_to_transfer(current):
             return
         if self.book.positions.filled_quantity(current.old_contract):
             self._block(current, "Contract roll did not flatten its old Contract")
@@ -639,24 +622,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             self._request_reference_price(state)
         else:
             self._freeze(state)
-
-    def _ready_to_transfer(self, state: RollState) -> bool:
-        """Require complete roll movements and a spread price before transfer."""
-        info = self._roll_info(state)
-        if info and (info.execution_gap() or info.discrepancy or info.review_reason):
-            self.controller.request_reconciliation()
-            return False
-        if not state._balanced() or state.reference_price is None:
-            self._block(state, "Signal roll lacks complete normalized Fill evidence")
-            return False
-        if (
-            state.roll_order_id
-            and self.book.orders.by_id(state.roll_order_id)
-            and not info
-        ):
-            self._block(state, "Conflicting registered roll identity")
-            return False
-        return True
 
     def _checkpoint_submission(self, state: RollState) -> None:
         pending = replace(
@@ -1226,13 +1191,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         elif not any(p.filled_quantity for p in state.participants):
             self._complete(state)
 
-    def onRollCancelledEvent(self, trade: ibi.Trade, series_key: str) -> None:
-        state = self.book.rolls.for_series(series_key)
-        if state and state.roll_order_id == self._roll_event_order_id(trade):
-            info = self._roll_info(state)
-            if info and info.terminal:
-                self._defer(self._resume, state)
-
     def _observe_bag(self, state: RollState) -> None:
         info = self._roll_info(state)
         if info and info.terminal and info.rejected:
@@ -1241,11 +1199,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             else:
                 self._block(state, "Rejected BAG has conflicting execution evidence")
             return
-        if info and info.active:
-            self._bind_roll(info.trade, state.series_key)
+        if self._recover_roll_order(state):
             self._wait(state)
-        else:
-            self._recover_roll_order(state)
 
     def _zero_rejection_for(self, state: RollState) -> bool:
         info = self._roll_info(state)

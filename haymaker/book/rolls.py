@@ -662,12 +662,7 @@ class RollState:
         )
         if stage is FutureRollStage.BLOCKED:
             return state
-        if (
-            not state._balanced()
-            or info.execution_gap()
-            or info.discrepancy
-            or info.review_reason
-        ):
+        if not state._balanced() or info.unsettled:
             return state
         _, price = info.execution_totals()
         if price is None:

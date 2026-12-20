@@ -202,8 +202,8 @@ and check broker identity before resuming.
 
 Each attributed order stores its signed instruction in
 ``signed_total_quantity``. Broker diagnostics record the size IB supplies
-at the time of observation. A deliberate local amendment updates the
-instruction. An OCA reduction can change the broker's working size
+at the time of observation. A price amendment preserves the instruction's
+size. An OCA reduction can change the broker's working size
 independently. Book can restore earlier schema 2 records from the saved
 order when its side and size agree with accounted executions and ownership.
 Review ambiguous records offline before resuming.

@@ -648,10 +648,11 @@ is left untouched, and a missing optional take-profit alone is not repaired.
 A partial stop-loss or take-profit fill reduces a satisfied target to the
 signed quantity still held. Book retains the original entry basis and any
 superseding decision. A working GTC order can outlast the execution history
-available after reconnecting. Haymaker uses the fills saved in Book to
-calculate each exit's remaining quantity and checks it against IB's order
-status. Check each sibling separately. A partial fill alone does not confirm
-that IB reduced the other order.
+available after reconnecting. For each working exit Haymaker subtracts its
+accounted fills from the order size. Check each sibling separately. A partial
+fill alone does not confirm that IB reduced the other order. Initial and
+restored exits round absolute prices to the Contract tick. Book keeps the
+unrounded weighted entry price.
 
 An unfinished roll handles its own exits. A full protective exit sets the
 target to zero and blocks re-entry in that direction for lock-aware processors.
@@ -808,8 +809,10 @@ spread price unchanged.
 
 If recovery finds only leg executions, Book accounts for each observed
 movement on its own expiry. The roll can advance only when both legs
-account for the full spread quantity. A complete aggregate lets the roll
-advance while leg details and fees are still outstanding.
+account for the full spread quantity. The aggregate moves exposure immediately.
+Both execution modes wait for the order to finish and for the full spread
+quantity and price before transferring targets or installing replacement
+exits. Leg details and fees can arrive later.
 
 :class:`~haymaker.components.ContractFutureRollExecutor` waits for active
 TARGET_ADJUSTMENT work on both roll endpoints, reads the filled quantity,
@@ -1213,11 +1216,11 @@ permanent ID can identify the resident order for recovery. Book preserves
 the broker fields it receives. Cancellation requires the ID on the broker
 Order.
 
-``Controller.modify()`` records the requested quantity when the local send
-succeeds. With a copied Order, the cached Trade can still show the previous
-size until the broker updates it. A local Modify event alone cannot change
-the instruction. While a protective order's size or side is disputed,
-Controller refuses increases to OPEN and TARGET_ADJUSTMENT orders.
+Use ``Controller.modify()`` with a copy of the working Order to change prices.
+Preserve the order identity, account, side and quantity. A local Modify event
+records a request. Haymaker rejects size changes before sending them. To
+change exposure, submit a new target through the execution model. Wait for
+existing work to settle before placing an independent order.
 
 ``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
 ``execution_totals()`` gives the executed quantity and weighted price from
@@ -1473,9 +1476,13 @@ Each synchronization pass uses the successfully requested broker-position
 snapshot as its authoritative input. Cached/fresh disagreement is retried
 without reconnecting; request timeout or failure asks the supervisor to
 recover broker state. Known executions, including offline partial fills, are
-accounted before comparison. Decisions are deferred for Contracts with active
-OPEN, CLOSE, TARGET_ADJUSTMENT, or attributed roll orders. A pending roll plan
-alone does not excuse a mismatch. Standing protective orders do not defer it.
+accounted before comparison. For a working OPEN, CLOSE, TARGET_ADJUSTMENT
+or roll, IB can still show the starting position or include fills that Book
+has yet to receive. Haymaker calculates that range per Contract, including
+both roll expiries. A difference within the range triggers another comparison
+after settlement or the deferral deadline. A mismatch outside it stops trading
+even with automatic correction enabled. A pending plan or a standing exit
+does not defer a mismatch.
 Periodic checks and daily roll discovery wait for outstanding adjustments,
 deferred callbacks and roll execution. The first deferred request starts a
 ``controller.broker_request_timeout`` timer. Expiry requests reconciliation

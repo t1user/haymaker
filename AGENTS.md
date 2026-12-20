@@ -332,8 +332,10 @@ and distinguish pre-existing failures from regressions.
   transition once for live orders and recovered evidence. A failed cancel
   requires review. A preset notice can precede a working order. Rejection
   ends only the decision that submitted the order. Preserve newer targets.
-  Account executions immediately, even while
-  the Trade is working. Derive executed quantity and price from the accepted
+  Controller.modify preserves the submitted side and size. A local Modify
+  event records a request. Reject quantity changes before sending.
+  Account executions immediately, even while the Trade is working.
+  Derive executed quantity and price from the accepted
   executions. Zero remaining quantity alone cannot release an adjustment.
   Controller dispatches deferred work once the order is done and the
   executions are accounted for. Book owns positions and reconciliation compares
@@ -444,8 +446,9 @@ and distinguish pre-existing failures from regressions.
   In both modes, each aggregate BAG execution moves both expiries once.
   Use the aggregates for quantity and weighted spread price. Validate and
   retain leg details for fees and audit. Only use legs for movements when
-  no aggregate exists. Leg-only recovery requires balanced quantities
-  before transfer. Missing fee details alone never delay a transfer.
+  no aggregate exists. Use the same Controller settlement callback for
+  spreads and other adjustments. Transfer only after the order is done,
+  the movements balance and the spread price is known. Fees can follow.
 - Reconcile aggregate logical quantity against broker net quantity per concrete
   Contract, including opposing logical signal execution positions. Use one successful
   `reqPositionsAsync()` snapshot per pass. Cached/fresh disagreement retries
@@ -474,9 +477,11 @@ and distinguish pre-existing failures from regressions.
   skips strategy startup; the trading-disabled latch ends running strategy work
   and persists across reconnects. Keep genuine fill/commission accounting active.
   See the execution guide's position-mismatch and offline-repair contract.
-- Defer mismatch decisions while attributed OPEN/CLOSE/TARGET_ADJUSTMENT or
-  roll orders work, not merely because a roll plan exists. Applied opt-in
-  corrections align quantity and target; flattening clears position recovery
+- During explicit comparison, defer only differences within the possible
+  movement of working OPEN, CLOSE, TARGET_ADJUSTMENT and roll orders per
+  expiry. Recheck after settlement or the deadline. Fail outside those
+  bounds even under correct. Applied opt-in corrections align quantity
+  and target. Flattening clears position recovery
   inputs but preserves the direction block. Serialize full sync cycles.
 - On a partial protective exit, reduce a satisfied target with its holding
   in the fill operation. Preserve other decisions and skip exits captured

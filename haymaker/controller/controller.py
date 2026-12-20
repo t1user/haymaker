@@ -156,7 +156,6 @@ class Controller(Atom):
     _scheduled_adjustments: set[int] = field(
         default_factory=set, init=False, repr=False
     )
-    _amending_order_id: int | None = field(default=None, init=False, repr=False)
     _protection_recovery: dict[
         str, tuple[Callable[[], None], Callable[[], bool] | None]
     ] = field(default_factory=dict, init=False, repr=False)
@@ -517,8 +516,11 @@ class Controller(Atom):
             self._adjustment_callbacks
             or self.book.orders.outstanding_adjustments()
             or any(
-                info.role in {"STOP_LOSS", "TAKE_PROFIT"}
-                and info.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
+                (info.role == "ROLL" and not info.terminal)
+                or (
+                    info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+                    and info.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
+                )
                 for info in self.book.orders.query()
             )
             or any(
@@ -1069,50 +1071,40 @@ class Controller(Atom):
         return self.trader.cancel(trade)
 
     def modify(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
-        """Send an amendment for a known working order and record its requested size."""
+        """Amend a working order without changing its side or quantity.
+
+        A local Modify event only records the request. Submit a copy with
+        the new prices so the resident Trade retains the broker's fields.
+        """
         info = self.book.orders.by_id(order.orderId)
         if (
-            self._trading_disabled
+            not self.accepts_targets
             or info is None
             or not info.active
             or info.review_reason
             or info.discrepancy
             or info.role in {"ROLL", "MANUAL", "UNKNOWN"}
             or contract != info.trade.contract
+            or order.orderId != info.trade.order.orderId
         ):
             raise ValueError("Order is unavailable for amendment")
-        quantity = submitted_quantity(order)
-        if abs(quantity) > abs(
-            info.signed_total_quantity
-        ) and self._blocked_by_protection(info.role):
-            raise ValueError("Cannot increase exposure while protection is disputed")
-        accounted, _ = info._execution_totals(info.fills)
-        if quantity * info.signed_total_quantity <= 0 or abs(quantity) < max(
-            accounted, info.required_quantity
+        if (
+            submitted_quantity(order) != info.signed_total_quantity
+            or order.totalQuantity != info.trade.order.totalQuantity
+            or order.action != info.trade.order.action
         ):
-            raise ValueError("Amendment changes side or is smaller than the executions")
+            raise ValueError("Cannot amend order side or quantity")
         if (
             order.permId not in (0, info.permId)
             or order.account != info.trade.order.account
             or order.orderRef != info.orderRef
         ):
             raise ValueError("Amendment changes identity or account")
-        if order is not info.trade.order:
-            info.observe_trade(info.trade)
         self.book.check_writable()
-        # placeOrder emits its local Modify event before returning.
-        self._amending_order_id = info.orderId
-        try:
-            trade = self.trader.modify(contract, order)
-        finally:
-            self._amending_order_id = None
-        try:
-            if trade is not info.trade:
-                raise OrderIdentityError("Amendment returned a different Trade")
-            self.book.record_amendment(info, quantity)
-        except OrderIdentityError as exc:
-            self.disable_trading(str(exc))
-            raise
+        trade = self.trader.modify(contract, order)
+        if trade is not info.trade:
+            self.disable_trading("Amendment returned a different Trade")
+            raise OrderIdentityError("Amendment returned a different Trade")
         return trade
 
     async def onNewOrderEvent(self, trade: ibi.Trade) -> None:
@@ -1186,8 +1178,7 @@ class Controller(Atom):
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
-        if self._amending_order_id != _trade_order_id(trade):
-            self.onOrderStatusEvent(trade)
+        self.onOrderStatusEvent(trade)
 
     def register_position(self, trade: ibi.Trade, fill: ibi.Fill) -> None:
         """Apply one execution idempotently to Book projections."""
@@ -1271,6 +1262,9 @@ class Controller(Atom):
         if reason := self.book.safety.review_reason:
             self.disable_trading(reason)
         self.check_commission_completion(info)
+        if info.role == StandardOrderRole.ROLL and info.terminal:
+            # Final leg details can complete a terminal spread.
+            self._resume_adjustment(info.orderId)
         if info.role == StandardOrderRole.MANUAL:
             self._schedule_manual_check(info)
 

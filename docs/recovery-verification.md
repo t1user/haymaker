@@ -228,7 +228,9 @@ evidence on both paths.
   callbacks, late fees, old and destination exit races, rejected replacements
   and restart between transfers.
 - `test_future_roller.py` checks that late legs preserve BAG movements and
-  allow transfers to continue. It also checks recovery from legs alone.
+  covers recovery from legs alone. In both modes, run an explicit comparison
+  between the last execution and its status in `test_roll_end_to_end.py`.
+  Verify the new physical exposure and the reservation of both expiries.
   `test_book_recovery_boundaries.py`
   interrupts registration and execution writes and verifies marker replay.
   A saved submission intent without a verified order requires review.

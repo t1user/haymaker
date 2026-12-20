@@ -13,7 +13,7 @@ retaining that one broker-position snapshot. The ordered flow is:
    fills for known orders that executed while the process was disconnected,
    whether they remain working or completed.
 2. Compare local aggregate logical Book positions with the fresh broker
-   snapshot, deferring Contracts with active position-changing work.
+   snapshot. Defer only differences that working orders can explain.
 3. Fail on unexplained mismatches by default. With ``position_mismatch_policy``
    set to ``correct``, apply the existing position/target correction rules.
 4. Skip correction trades when unresolved unknown broker orders remain active.
@@ -47,6 +47,8 @@ from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
+from haymaker.book.positions import sum_quantities
+from haymaker.book.rolls import roll_movements
 from haymaker.book.orders import EMERGENCY_CLOSE, cancellation_confirmed
 from haymaker.components.messages import StandardOrderRole
 
@@ -546,40 +548,56 @@ class SyncCoordinator:
         self,
         errors: dict[ibi.Contract, float],
     ) -> dict[ibi.Contract, float]:
-        """Defer decisions for Contracts with attributed work still filling."""
+        """Bound Book minus broker by each working order's possible movement.
 
-        actionable: dict[ibi.Contract, float] = {}
-        for contract, difference in errors.items():
-            adjustments = tuple(
-                info
-                for info in self.controller.book.orders.active()
-                if (
-                    info.trade.contract == contract
-                    and info.role
-                    in {
-                        StandardOrderRole.OPEN,
-                        StandardOrderRole.CLOSE,
-                        StandardOrderRole.TARGET_ADJUSTMENT,
-                    }
-                )
-                or (
-                    info.role == StandardOrderRole.ROLL
-                    and contract
-                    in (
-                        info.params.get("old_contract"),
-                        info.params.get("new_contract"),
-                    )
-                )
+        The broker can still show the pre-fill position, or include executions
+        we have yet to receive. A BAG contributes separately on both expiries.
+        """
+        if not errors:
+            return {}
+        bounds: dict[ibi.Contract, tuple[float, float]] = {}
+
+        def include(contract: ibi.Contract, applied: float, total: float) -> None:
+            low, high = bounds.get(contract, (0.0, 0.0))
+            bounds[contract] = (
+                sum_quantities((low, applied, -max(0.0, total))),
+                sum_quantities((high, applied, -min(0.0, total))),
             )
-            if adjustments:
-                log.info(
-                    "Deferring position reconciliation for %s while "
-                    "position-changing order(s) remain active: %s",
-                    contract.localSymbol or contract.symbol,
-                    [info.orderId for info in adjustments],
+
+        for info in self.controller.book.orders.query():
+            if not (
+                info.active
+                or info.trade.orderStatus.status == ibi.OrderStatus.PendingCancel
+            ):
+                continue
+            if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT"}:
+                direction = misc.sign(info.signed_total_quantity)
+                include(
+                    info.trade.contract,
+                    direction * info.executed_quantity,
+                    direction * info.working_size,
                 )
-            else:
-                actionable[contract] = difference
+            elif info.role == "ROLL":
+                old, new = roll_movements(info)
+                include(info.params["old_contract"], old, -info.signed_total_quantity)
+                include(info.params["new_contract"], new, info.signed_total_quantity)
+
+        actionable = errors.copy()
+        for contract in errors.keys() & bounds.keys():
+            low, high = bounds[contract]
+            difference = errors[contract]
+            if not low <= difference <= high:
+                raise SyncBrokenStateError(
+                    f"Position mismatch for {contract.localSymbol or contract.symbol}: "
+                    f"Book minus broker {difference} outside working order range [{low}, {high}]"
+                )
+            log.info(
+                "Deferring position comparison for %s while orders settle",
+                contract.localSymbol or contract.symbol,
+            )
+            del actionable[contract]
+        if len(actionable) < len(errors):
+            self.controller.schedule_sync()
         return actionable
 
     def _report_position_errors(

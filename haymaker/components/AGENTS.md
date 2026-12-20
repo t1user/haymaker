@@ -155,8 +155,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Build initial and restored brackets from held inputs. For `outsideRth`
   and `tif`, constructor values override global defaults and leg fallbacks,
   including explicit false. Preserve other generated fields and set the
-  shared OCA identity. Round translated absolute prices to the destination
-  tick and keep the unrounded adjustment in Book.
+  shared OCA identity. Round absolute prices to the Contract tick for
+  initial, restored and rolled exits. Keep the unrounded basis in Book.
 - BracketExecutionModel owns one signal position: OPEN uses the incoming
   Contract; CLOSE uses Book's held/pending-entry Contract; REVERSE closes that
   position completely before opening the incoming Contract under a new
@@ -164,8 +164,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   `target_contract/target_protection_inputs`; target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
 - After a partial protective exit, converge on the remainder saved by Book.
-  Verify each surviving exit against normalized fills and available broker
-  status. A rebound Trade can lack earlier fills. Never infer a sibling resize.
+  Use `OrderInfo.signed_working_quantity` for exit coverage. It subtracts
+  normalized executions from the working order size, including observed
+  OCA reductions. A rebound Trade can lack earlier fills. Never infer a
+  sibling resize from another order's execution or from status remaining.
 - Give each fresh OPEN its own position ID and accepted inputs. A suppressed
   submission releases that ID and permits a retry. A confirmed zero-fill
   cancellation releases the ID and withdraws the matching decision. Preserve
@@ -264,7 +266,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Keep one BAG ID, spread and
   pair of signed movements on RollState across every transfer. Follow the
   [BAG accounting rules](../../AGENTS.md#book-controller-and-recovery-safety).
-  Wait for the full spread quantity and price, independently of leg fees.
+  Use Controller's adjustment callback for the BAG. Keep ROLL_ORDER_ACTIVE
+  through the execution to status interval, even when both movements balance.
   Preserve movements on BLOCKED. Use the cursor only to transfer each
   logical holding. Never re-net a partial group.
 - Keep roll bracket construction and verification in `_roll_brackets.py`.

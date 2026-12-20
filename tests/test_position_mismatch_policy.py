@@ -214,7 +214,9 @@ async def test_active_work_defers_decision_until_it_settles(
         contract=(
             FutureRollExecutor.make_combo(held, destination) if role == "ROLL" else held
         ),
-        order=ibi.MarketOrder("BUY", 2, orderId=77, permId=177),
+        order=ibi.MarketOrder(
+            "SELL" if role == "CLOSE" else "BUY", 2, orderId=77, permId=177
+        ),
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=2),
     )
     controller.register_order(
@@ -224,16 +226,26 @@ async def test_active_work_defers_decision_until_it_settles(
         params=params,
         signal_key=None if role == "TARGET_ADJUSTMENT" else "alpha",
     )
-    set_broker_state(controller, monkeypatch, open_trades=(working,))
-    monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
-    monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
+    if role == "ROLL":
+        positions = [ibi.Position("test", destination, 2, 100)]
+    elif role == "CLOSE":
+        positions = []
+    else:
+        positions = [ibi.Position("test", held, 4, 100)]
+    set_broker_state(
+        controller, monkeypatch, open_trades=(working,), positions=tuple(positions)
+    )
+    monkeypatch.setattr(
+        controller.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
+    )
     recover = Mock()
     monkeypatch.setattr(controller.future_roller, "recover", recover)
     assert await SyncCoordinator(controller).run()
     assert controller.book.positions.filled_quantity(held) == 2
 
+    assert controller._scheduled and controller._deadline is not None
     working.orderStatus.status = ibi.OrderStatus.Cancelled
-    set_broker_state(controller, monkeypatch)
+    set_broker_state(controller, monkeypatch, positions=tuple(positions))
     recover.reset_mock()
     assert await controller.sync() is SyncOutcome.FAILED
     recover.assert_not_called()

@@ -1024,20 +1024,20 @@ def test_bracket_sync_does_not_report_protected_broker_position(
 ):
     _, controller, _ = controller_runtime
     stock = ibi.Stock("TEST", conId=1, exchange="SMART", currency="USD")
-    protected = [
-        ibi.Trade(
+    for index, size in enumerate(sizes, 1):
+        stop = ibi.Trade(
             contract=stock,
-            order=ibi.StopOrder("SELL", size, stopPrice=100),
-            orderStatus=ibi.OrderStatus(
-                status=ibi.OrderStatus.Submitted, remaining=size
-            ),
+            order=ibi.StopOrder("SELL", size, stopPrice=100, orderId=index),
         )
-        for size in sizes
-    ]
+        save_active_order(
+            controller,
+            stop,
+            signal_key=f"owner-{index}",
+            role=StandardOrderRole.STOP_LOSS,
+        )
     controller.ib.positions = Mock(
         return_value=[ibi.Position("DU123", stock, quantity, 100)]
     )
-    controller.ib.openTrades = Mock(return_value=protected)
 
     assert BracketSync(controller).exposed_positions == []
 
@@ -1047,18 +1047,12 @@ def test_bracket_sync_take_profit_does_not_protect_broker_position(
 ):
     _, controller, _ = controller_runtime
     take_profit = ibi.Trade(
-        contract=contract(),
-        order=ibi.LimitOrder("SELL", 1, lmtPrice=110),
-        orderStatus=ibi.OrderStatus(
-            status=ibi.OrderStatus.Submitted,
-            remaining=1,
-        ),
+        contract=contract(), order=ibi.LimitOrder("SELL", 1, lmtPrice=110, orderId=1)
     )
+    save_active_order(controller, take_profit, role=StandardOrderRole.TAKE_PROFIT)
     controller.ib.positions = Mock(
-        return_value=[ibi.Position("DU123", contract(), 1, 100)]
+        return_value=[ibi.Position("test", contract(), 1, 100)]
     )
-    controller.ib.openTrades = Mock(return_value=[take_profit])
-
     assert len(BracketSync(controller).exposed_positions) == 1
 
 
@@ -2735,53 +2729,6 @@ async def test_sync_coordinator_allows_position_correction_after_restart(
 
 
 @pytest.mark.asyncio
-async def test_sync_defers_position_correction_while_open_order_is_active(
-    controller, monkeypatch
-):
-    target_contract = contract()
-    controller.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=target_contract,
-            filled_quantity=1,
-            target_quantity=1,
-            target_created_at=datetime.now(timezone.utc),
-            position_id="position",
-        )
-    )
-    open_trade = ibi.Trade(
-        contract=target_contract,
-        order=ibi.MarketOrder("BUY", 1, orderId=77, permId=177),
-    )
-    save_active_order(
-        controller,
-        open_trade,
-        role=StandardOrderRole.OPEN,
-    )
-    set_broker_state(
-        controller,
-        monkeypatch,
-        open_trades=(open_trade,),
-    )
-    monkeypatch.setattr(
-        controller.ib,
-        "reqPositionsAsync",
-        AsyncMock(return_value=[]),
-    )
-
-    coordinator = SyncCoordinator(controller, restart_before_correction=True)
-    result = await coordinator.run()
-
-    assert result
-    assert not coordinator.request_restart
-    state = controller.book.positions._for_signal("alpha")
-    assert state is not None
-    assert state.filled_quantity == 1
-    assert state.target_quantity == 1
-
-
-@pytest.mark.asyncio
 async def test_broker_flat_correction_supersedes_target_before_recovery(
     controller, monkeypatch
 ):
@@ -2995,8 +2942,6 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
 
     monkeypatch.setattr(order_saver, "save", stalled_save)
     monkeypatch.setattr(trader, "trade", send)
-    monkeypatch.setattr(runtime.ib.client, "placeOrder", Mock())
-    monkeypatch.setattr(trader, "modify", Trader(runtime.ib).modify, raising=False)
     try:
         result = controller.trade(
             contract(),
@@ -3013,14 +2958,10 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
         callback.assert_called_once_with(result)
         runtime.ib.wrapper.clientId = result.order.clientId
         runtime.ib.wrapper.trades[result.order.clientId, result.order.orderId] = result
-        amended = deepcopy(result.order)
-        amended.totalQuantity = 2
-        assert controller.modify(result.contract, amended) is result
-        assert info.signed_total_quantity == 2 and not controller._trading_disabled
         result.order.totalQuantity = 3
         runtime.ib.orderModifyEvent.emit(result)
         assert info.orderRef == result.order.orderRef == seen[0]
-        assert info.signed_total_quantity == 2
+        assert info.signed_total_quantity == 1
         assert controller._trading_disabled
         assert "Unknown broker trade" not in caplog.text
     finally:
@@ -3031,7 +2972,7 @@ async def test_submission_returns_before_stalled_write_and_deferred_event(
     )
     saved = restored.orders.by_id(result.order.orderId)
     assert saved.orderRef == seen[0]
-    assert saved.signed_total_quantity == 2
+    assert saved.signed_total_quantity == 1
 
 
 def test_rejected_send_leaves_no_registration(controller_runtime, monkeypatch):
