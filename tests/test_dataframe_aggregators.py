@@ -8,7 +8,6 @@ import ib_insync as ibi
 import pandas as pd
 import pytest
 from contract_details_for_registry import contract_specs, details
-from helpers import wait_for_condition
 from sample_barDataList import sample_barDataList
 
 from haymaker.base import ActiveNext, Atom
@@ -544,47 +543,22 @@ def test_contract_change_resets_dataframe_watermark() -> None:
 
 
 @pytest.mark.asyncio
-async def test_data_queued():
-    """
-    Test that rapidly emitted data will get processed in the right order.
-    """
-    first_batch = sample_barDataList[:-3]
-    second_batch = sample_barDataList[:-2]
-    third_batch = sample_barDataList[:-1]
-    last_batch = sample_barDataList[:]
-
-    class SourceAtom(Atom):
-        pass
-
-    class OutputAtom(Atom):
-        def onData(self, data, *args):
-            print(f"data on output: {len(data) if data else data}")
-
+async def test_data_queued_for_current_workload_only(atom_runtime):
     aggregator = make_aggregator()
-    source = SourceAtom()
-    aggregator.contract = source.contract = ibi.Future(symbol="ES", exchange="CME")
-    source += aggregator
-    aggregator += OutputAtom()
-
-    with patch.object(
-        aggregator._queue, "processing_func", new_callable=AsyncMock
-    ) as mock_process_data:
-        source.dataEvent.emit(first_batch)
-        source.dataEvent.emit(second_batch)
-        source.dataEvent.emit(third_batch)
-        source.dataEvent.emit(last_batch)
-
-        await wait_for_condition(lambda: aggregator._queue._queue.empty())
-        await asyncio.sleep(0.1)
-
-        assert mock_process_data.call_count == 4
-        for call, batch in zip(
-            mock_process_data.call_args_list,
-            [first_batch, second_batch, third_batch, last_batch],
-        ):
-            args, kwargs = call
-            expected = args[0]
-            assert expected == batch
+    stale = aggregator.onData(sample_barDataList[:-3])
+    atom_runtime.workload_generation += 1
+    batches = [sample_barDataList[:-2], sample_barDataList[:-1], sample_barDataList[:]]
+    try:
+        with patch.object(
+            aggregator, "process_data", new_callable=AsyncMock
+        ) as process:
+            await stale
+            for batch in batches:
+                await aggregator.onData(batch)
+            await asyncio.wait_for(aggregator._queue._queue.join(), 1)
+            assert [call.args[0] for call in process.await_args_list] == batches
+    finally:
+        await aggregator._queue.close()
 
 
 @pytest.mark.parametrize(

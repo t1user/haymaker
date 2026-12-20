@@ -151,7 +151,13 @@ class PortfolioWrapper(Atom):
             raise ValueError("PositionAllocator changed request Contract")
         if target.signal_key != request.signal.signal_key:
             raise ValueError("PositionAllocator changed request signal_key")
-        self.dataEvent.emit(replace(target, intent=request.intent))
+        self.dataEvent.emit(
+            replace(
+                target,
+                intent=request.intent,
+                respect_blocked_direction=request.respect_blocked_direction,
+            )
+        )
 
 
 class Portfolio(Atom, ABC):

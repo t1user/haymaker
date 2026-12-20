@@ -497,9 +497,11 @@ class BracketExecutionModel(ExecutionModel):
             )
         if target.intent is None:
             raise ValueError("BracketExecutionModel requires TargetIntent")
-        if self.book.safety.for_signal(
-            self.signal_key
-        ) or self.book.safety.for_contract(target.contract):
+        if (
+            not self.controller.accepts_targets
+            or self.book.safety.for_signal(self.signal_key)
+            or self.book.safety.for_contract(target.contract)
+        ):
             return False
         if self.book.orders.outstanding_adjustments(
             signal_key=self.signal_key, role=EMERGENCY_CLOSE
@@ -543,6 +545,7 @@ class BracketExecutionModel(ExecutionModel):
                 contract=target.contract,
                 target_quantity=target.target_quantity,
                 target_created_at=target.created_at,
+                respect_blocked_direction=target.respect_blocked_direction,
                 protection_inputs=inputs,
                 metadata=target.metadata,
             )
@@ -707,7 +710,8 @@ class BracketExecutionModel(ExecutionModel):
         # A reconciled OPEN can leave Book before its callback installs protection.
         # Accept newer targets, but let that callback resume convergence.
         if (
-            self.book.safety.for_signal(self.signal_key)
+            not self.controller.accepts_targets
+            or self.book.safety.for_signal(self.signal_key)
             or self.book.signal_deferred(self.signal_key)
             or self.book.rolls.for_signal(self.signal_key) is not None
         ):
@@ -756,7 +760,11 @@ class BracketExecutionModel(ExecutionModel):
 
     def _submit_open(self, state: SignalPosition, accepted: SignalTarget) -> None:
         target = accepted.target_quantity or 0.0
-        if target == 0:
+        # A reversal can become an OPEN after an unfilled opposite entry.
+        if target == 0 or (
+            accepted.respect_blocked_direction
+            and self.book.positions.blocked_direction(self.signal_key) == sign(target)
+        ):
             return
         contract = accepted.contract
         if contract is None:
@@ -769,6 +777,7 @@ class BracketExecutionModel(ExecutionModel):
             contract,
             target_quantity=target,
             target_created_at=accepted.target_created_at,
+            respect_blocked_direction=accepted.respect_blocked_direction,
             metadata=accepted.metadata,
             protection_inputs=accepted.protection_inputs,
         )

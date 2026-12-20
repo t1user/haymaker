@@ -246,6 +246,8 @@ async def test_offline_adjustment_history(
     portfolio.onData(signal("alpha", 101, 3))
     if suspended:
         runtime.controller.suspend_broker_work()
+        portfolio.onData(signal("alpha", 101, 4))
+        assert runtime.book.targets.for_contract(first.contract).target_quantity == 3
     item = broker.offline_fill(first)
     assert first.orderStatus.status == "Submitted" and not first.fills
     assert broker.quantities == {first.contract: 2}

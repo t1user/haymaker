@@ -170,6 +170,7 @@ class PositionRequest:
         signal: Original frozen signal envelope.
         target_direction: Desired short, flat, or long direction.
         intent: Mandatory position transition asserted at this boundary.
+        respect_blocked_direction: Recheck the direction block before opening.
         created_at: Time at which the request was created.
 
     Raises:
@@ -184,6 +185,7 @@ class PositionRequest:
     signal: Signal
     target_direction: Literal[-1, 0, 1]
     intent: TargetIntent
+    respect_blocked_direction: bool = False
     created_at: datetime = field(default_factory=utc_now)
     __hash__: ClassVar[Any] = None
 
@@ -197,6 +199,8 @@ class PositionRequest:
         if self.target_direction not in (-1, 0, 1):
             raise ValueError("target_direction must be -1, 0, or 1")
         object.__setattr__(self, "target_direction", int(self.target_direction))
+        if not isinstance(self.respect_blocked_direction, bool):
+            raise TypeError("respect_blocked_direction must be a bool")
         if not isinstance(self.intent, TargetIntent):
             raise TypeError("intent must be a TargetIntent")
         object.__setattr__(
@@ -215,6 +219,7 @@ class PositionTarget:
         signal_key: Optional signal execution input identity.
         intent: Optional initial signal execution lifecycle assertion. The numeric
             target remains authoritative after acceptance.
+        respect_blocked_direction: Honor the signal direction block on a deferred OPEN.
         metadata: Optional execution inputs or audit references. The mapping is
             copied and its top level is exposed read-only.
 
@@ -239,6 +244,7 @@ class PositionTarget:
     created_at: datetime = field(default_factory=utc_now)
     signal_key: str | None = None
     intent: TargetIntent | None = None
+    respect_blocked_direction: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
     __hash__: ClassVar[Any] = None
 
@@ -258,6 +264,8 @@ class PositionTarget:
                 "signal_key",
                 non_empty_string(self.signal_key, "signal_key"),
             )
+        if not isinstance(self.respect_blocked_direction, bool):
+            raise TypeError("respect_blocked_direction must be a bool")
         if self.intent is not None and not isinstance(self.intent, TargetIntent):
             raise TypeError("intent must be None or a TargetIntent")
         object.__setattr__(

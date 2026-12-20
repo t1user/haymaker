@@ -1052,6 +1052,7 @@ class Book:
         *,
         target_quantity: float,
         target_created_at: datetime | None,
+        respect_blocked_direction: bool = False,
         metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalPosition:
@@ -1064,6 +1065,7 @@ class Book:
                 contract,
                 target_quantity=target_quantity,
                 target_created_at=target_created_at,
+                respect_blocked_direction=respect_blocked_direction,
                 metadata=metadata,
                 protection_inputs=protection_inputs,
             )

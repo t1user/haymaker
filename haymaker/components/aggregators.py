@@ -72,7 +72,7 @@ class BarAggregator(Atom):
         self._last_data_point: datetime | date | None = None
         # data queued during long backfills
         self._queue: QueueRunner = QueueRunner(
-            self._process,
+            self._process_queued,
             f"{self!s}",
             shutdown_policy=QueueShutdownPolicy.DISCARD,
         )
@@ -125,14 +125,19 @@ class BarAggregator(Atom):
         if self._backfill_event.is_set():
             self.dataEvent.emit(bars)
 
-    async def onData(self, data: ibi.BarDataList, *args) -> None:
+    def onData(self, data: ibi.BarDataList, *args) -> Awaitable[None]:
         """
         The purpose of the queue is to avoid a race condition when
         `onData` receives several datapoints during a backfill and
         then has to process this data in the correct order when
         backfill is finished.
         """
-        await self._queue.put(data)
+        return self._queue.put((self._workload_generation, data))
+
+    async def _process_queued(self, item: tuple[int, ibi.BarDataList]) -> None:
+        generation, data = item
+        if generation == self._workload_generation:
+            await self._process(data)
 
     async def _process(self, data_: ibi.BarDataList) -> None:
         """
@@ -146,6 +151,7 @@ class BarAggregator(Atom):
         available data), it should be just passed to the filter.
         """
 
+        generation = self._workload_generation
         # Guard against empty data
         if len(data_) == 0:
             log.warning(f"{self!s} received empty BarDataList, skipping")
@@ -160,6 +166,8 @@ class BarAggregator(Atom):
 
         # wait for any ongoing backfill to complete
         await self._backfill_event.wait()
+        if generation != self._workload_generation:
+            return
 
         # this is a fresh start
         if len(self.filter.bars) == 0:
@@ -181,6 +189,8 @@ class BarAggregator(Atom):
             if len(accumulator) > 0:
                 await self.backfill(accumulator)
 
+        if generation != self._workload_generation:
+            return
         if self._last_data_point is None or last_bar.date > self._last_data_point:
             # always reflects last bar processed
             self._last_data_point = last_bar.date

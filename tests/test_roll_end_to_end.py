@@ -279,7 +279,7 @@ def rolling(atom_runtime_factory, monkeypatch):
 
 @pytest.mark.parametrize("newer_target", [False, True])
 async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
-    rolling, day_preset, newer_target, state_saver
+    rolling, day_preset, newer_target, state_saver, order_saver
 ):
     """Physical combo legs and concrete targets agree after resumed completion."""
     runtime, broker, controller, (old, active, next_) = rolling
@@ -309,8 +309,30 @@ async def test_contract_roll_transfers_once_and_respects_new_explicit_target(
     assert not controller._trading_disabled
     assert book.orders.by_id(combo.order.orderId).contract_spec_key == key
     if newer_target:
-        model.onData(PositionTarget(contract=active, target_quantity=5))
+        transfer = next(
+            t for t in book.rolls.all()[0].target_transfers if t.contract == active
+        )
+        newer = transfer.target_created_at + timedelta(microseconds=1)
+        model.onData(
+            PositionTarget(contract=active, target_quantity=5, created_at=newer)
+        )
         assert broker.submitted[-1] is combo
+        state_saver.round_trip_bson()
+        restored = Book(
+            state_saver=state_saver,
+            order_saver=order_saver,
+            contract_registry=runtime.contract_registry,
+            save_async=False,
+            restore=True,
+        )
+        assert restored.targets.for_contract(active).target_created_at == newer
+        (pending,) = restored.rolls.all()
+        assert (
+            next(
+                t for t in pending.target_transfers if t.contract == active
+            ).target_created_at
+            < newer
+        )
     await broker.fill(combo, 1)
     assert runtime.book.positions.filled_quantity(old) == broker.quantities[old] == 1
     assert notifications == []
@@ -2533,3 +2555,24 @@ async def test_failed_cancel_cannot_authorize_roll(rolling):
     assert runtime.book.safety.review_reason
     info = runtime.book.orders.by_id(stop.order.orderId)
     assert info.unsettled and not info.cancelled
+
+
+async def test_blocked_contract_roll_reserves_both_expiries(rolling):
+    runtime, broker, controller, (old, new, _) = rolling
+    model = SerialTargetExecutionModel(name="serial")
+    model.onData(PositionTarget(contract=old, target_quantity=2))
+    await broker.fill(broker.submitted[-1])
+    controller.future_roller.roll()
+    await settle_events()
+    combo = broker.submitted[-1]
+    await broker.fill(combo, 1, price=2)
+    broker.confirm_cancel(combo)
+    (state,) = runtime.book.rolls.all()
+    assert state.stage is FutureRollStage.BLOCKED
+    for contract in (old, new):
+        assert runtime.book.rolls.for_contract(contract) is state
+        model.onData(PositionTarget(contract=contract, target_quantity=3))
+    assert broker.submitted[-1] is combo
+    await settle_events()
+    assert controller._trading_disabled
+    assert not broker.openTrades()

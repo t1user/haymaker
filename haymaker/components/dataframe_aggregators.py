@@ -148,7 +148,7 @@ class FuturesPandasAggregator(Atom):
         if self.save_frequency < 0:
             raise ValueError(f"{self!s} save_frequency must not be negative")
         self._queue = QueueRunner(
-            self.process_data,
+            self._process_queued,
             f"{self!s}",
             shutdown_policy=QueueShutdownPolicy.DISCARD,
         )
@@ -239,11 +239,17 @@ class FuturesPandasAggregator(Atom):
             raise RuntimeError("FuturesPandasAggregator datastore was not initialized")
         return self._store
 
-    async def onData(self, data: ibi.BarDataList, *args: Any) -> None:
-        # processing may be slow so queue data before processing
-        await self._queue.put(data)
+    def onData(self, data: ibi.BarDataList, *args: Any) -> Awaitable[None]:
+        """Capture the workload at dispatch, before Eventkit schedules the write."""
+        return self._queue.put((self._workload_generation, data))
+
+    async def _process_queued(self, item: tuple[int, ibi.BarDataList]) -> None:
+        generation, data = item
+        if generation == self._workload_generation:
+            await self.process_data(data)
 
     async def process_data(self, data: ibi.BarDataList) -> None:
+        generation = self._workload_generation
         bars = self._unseen_bars(data)
         if not bars:
             return
@@ -260,6 +266,8 @@ class FuturesPandasAggregator(Atom):
             df = self.append_data(current_df)
         else:
             back_data = await self.acquire_back_data(raw_df)
+            if generation != self._workload_generation:
+                return
             if len(back_data) > 0:
                 assert back_data.index.is_monotonic_increasing
             df = self.append_data(back_data)

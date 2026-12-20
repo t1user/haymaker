@@ -80,7 +80,10 @@ a shared Portfolio or make execution models own contract allocation policy.
   directly reverses. Preserve the full transition matrices and paired input.
 - Lock-aware behavior is opt-in. A STOP_LOSS or TAKE_PROFIT fill that flattens
   the position blocks re-entry in that direction. The first actual fill of a
-  permitted opposite OPEN clears it; CLOSE and ROLL preserve it.
+  permitted opposite OPEN clears it. CLOSE and ROLL preserve it. Carry
+  `respect_blocked_direction` through allocation and persisted targets.
+  Recheck on each actual OPEN, including a reversal after cancellation
+  of an unfilled opposite entry.
 - Allocators implement `target_for(request) -> PositionTarget | None`, preserving
   signal, Contract and metadata. FixedSizeAllocator accepts a positive size,
   signal-keyed mapping or callable; missing mappings raise. Use None, not a zero
@@ -222,6 +225,8 @@ a shared Portfolio or make execution models own contract allocation policy.
 - Controller owns discovery and recovery coordination. One configured
   FutureRollExecutor family owns durable sequencing; contract and signal
   families cannot mix. Preserve mode/executor name while a roll is incomplete.
+  Reserve both contract endpoints through BLOCKED. Only COMPLETE releases
+  them for independent target adjustments.
 - Defer discovery on a cached endpoint mismatch until reconciliation succeeds.
   Keep callbacks and the workload generation active while adjustments settle.
   Only lifecycle suspension invalidates them.

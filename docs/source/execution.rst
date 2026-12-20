@@ -477,7 +477,9 @@ Either processor can set ``respect_blocked_direction=True``. A protective
 STOP_LOSS or TAKE_PROFIT that completely flattens a position establishes the
 block. Opening in the blocked direction is suppressed, opening in the opposite
 direction is allowed, and its first actual fill clears the old block. Ordinary
-CLOSE and ROLL fills do not alter it.
+CLOSE and ROLL fills do not alter it. The model checks the saved policy
+again before opening. If the opposite entry is cancelled without a fill,
+a pending reversal cannot reopen the blocked direction.
 
 .. autoclass:: haymaker.components.BinarySignalProcessor
    :members: process
@@ -813,8 +815,9 @@ advance while leg details and fees are still outstanding.
 TARGET_ADJUSTMENT work on both roll endpoints, reads the filled quantity,
 and submits a calendar-spread BAG. A durable target-transfer snapshot makes the
 old target zero and adds its target to the destination. Reapplying that snapshot
-after recovery is idempotent; newer explicit targets supersede it. Holdings in
-other expiries remain independent. Custom executors can override
+after recovery preserves newer explicit targets, including decisions made
+within the same millisecond. Both expiries stay reserved if the roll blocks.
+Holdings in other expiries remain independent. Custom executors can override
 ``target_transfers()`` without replacing the broker execution sequence.
 
 An optional Portfolio callback can subscribe to

@@ -23,6 +23,7 @@ from haymaker.book.manual import ManualClose
 from haymaker.book.metadata import DecisionMetadata
 from haymaker.book.positions import compatible_exits
 from haymaker.book.orders import (
+    EMERGENCY_CLOSE,
     OrderAttribution,
     OrderIdentityError,
     _trade_order_id,
@@ -112,6 +113,7 @@ class Controller(Atom):
     flex_client: FlexClient | None = field(default=None, init=False, repr=False)
     broker_generation: int = field(default=0, init=False)
     _broker_ready: bool = field(default=False, init=False, repr=False)
+    _suspended: bool = field(default=False, init=False, repr=False)
     _broker_account: str | None = field(default=None, init=False, repr=False)
     _unknown_cancellations: list[ibi.Trade] = field(
         default_factory=list, init=False, repr=False
@@ -336,7 +338,8 @@ class Controller(Atom):
         ]
 
     def suspend_broker_work(self) -> None:
-        """Defer roll discovery until reconciliation completes again."""
+        """Stop strategy decisions while accounting continues through cleanup."""
+        self._suspended = True
         self.broker_generation += 1
         for task in self._roll_checks.values():
             task.cancel()
@@ -371,6 +374,18 @@ class Controller(Atom):
         if accounts:
             self._broker_account = accounts.pop()
             self.book.publish_identity(account=self._broker_account)
+
+    @property
+    def accepts_targets(self) -> bool:
+        """Keep ordinary strategy work separate from broker recovery and reset."""
+        return not (
+            self._suspended
+            or self._trading_disabled
+            or self.reset
+            or self.zero
+            or self.nuke
+            or (self._sync_abort_event is not None and self._sync_abort_event.is_set())
+        )
 
     @property
     def broker_ready(self) -> bool:
@@ -663,13 +678,19 @@ class Controller(Atom):
                 # The deadline bounds deferral, not the broker request itself.
                 self._cancel_deadline()
             ready = self._broker_ready
+            generation = self.broker_generation
             self._scheduled_generation = scheduled
             try:
                 outcome = await self._sync_attempts()
             finally:
                 self._scheduled_generation = None
-            if outcome is SyncOutcome.DEFERRED and scheduled == self.broker_generation:
+            if generation != self.broker_generation:
+                self._broker_ready = False
+                return outcome if outcome is SyncOutcome.FAILED else SyncOutcome.ABORTED
+            if outcome is SyncOutcome.DEFERRED:
                 self._broker_ready = ready
+            elif outcome is SyncOutcome.OK and scheduled is None:
+                self._suspended = False
         if outcome in (SyncOutcome.OK, SyncOutcome.DEFERRED):
             for order_id in tuple(self._adjustment_callbacks):
                 self._resume_adjustment(order_id)
@@ -847,6 +868,20 @@ class Controller(Atom):
                 contract.localSymbol or contract.symbol,
             )
             return None
+        if not self.accepts_targets and role != StandardOrderRole.LIQUIDATION:
+            # Sync may need to protect a recovered holding or finish a roll.
+            if (
+                not self._sync_lock.locked()
+                or self.sync_interrupted() is not None
+                or role
+                not in {
+                    StandardOrderRole.ROLL,
+                    StandardOrderRole.STOP_LOSS,
+                    StandardOrderRole.TAKE_PROFIT,
+                    EMERGENCY_CLOSE,
+                }
+            ):
+                return None
         if role != StandardOrderRole.LIQUIDATION and (
             self.book.safety.for_contract(contract)
             or (signal_key and self.book.safety.for_signal(signal_key))
@@ -1272,15 +1307,7 @@ class Controller(Atom):
             if generation != self.broker_generation:
                 return
             self._scheduled_adjustments.discard(order_id)
-            if (
-                self._trading_disabled
-                or self._sync_lock.locked()
-                or self.reset
-                or self.zero
-                or self.nuke
-            ):
-                return
-            if self._sync_abort_event is not None and self._sync_abort_event.is_set():
+            if not self.accepts_targets or self._sync_lock.locked():
                 return
             info = self.book.orders.by_id(order_id)
             if info is not None and info.unsettled:

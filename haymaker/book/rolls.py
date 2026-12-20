@@ -852,7 +852,7 @@ class RollStore:
             (
                 state
                 for state in self._items.values()
-                if not state.terminal
+                if state.stage is not FutureRollStage.COMPLETE
                 and state.mode is ExecutionMode.CONTRACT
                 and con_id in (state.old_contract.conId, state.new_contract.conId)
             ),

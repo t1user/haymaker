@@ -216,7 +216,13 @@ and distinguish pre-existing failures from regressions.
 - `LiveRuntime` builds services and installs a ready, passive RuntimeContext
   before importing the strategy. Runtime does not inspect module data.
   `run_started_at` stays fixed; `workload_generation` increments before each
-  supervised workload. These do not replace generic startup data.
+  supervised workload. Capture it before queuing bars and discard stale
+  work after a restart. Keep generic startup data independent of it.
+- After suspension or an abort, refuse strategy targets before changing Book
+  or placing an order. Keep accounting active. An explicit successful sync
+  for the current connection resumes submissions. Allow reconciliation to
+  protect existing holdings and complete pending rolls, and keep the reset
+  liquidation path available.
 - Contract specifications are registered at component construction. Runtime
   initializes Contract details/selectors before Controller reconciliation;
   streamers start afterward. Rebuild selectors using one naive UTC timestamp

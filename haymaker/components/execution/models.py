@@ -170,7 +170,9 @@ class SerialTargetExecutionModel(ExecutionModel):
         """Persist the newest concrete target without changing its Contract."""
         if target.signal_key is not None:
             raise ValueError("SerialTargetExecutionModel does not accept signal_key")
-        if self.book.safety.for_contract(target.contract):
+        if not self.controller.accepts_targets or self.book.safety.for_contract(
+            target.contract
+        ):
             return False
         current = self.book.targets.for_contract(target.contract)
         if current is not None and target.created_at < current.target_created_at:
@@ -211,7 +213,8 @@ class SerialTargetExecutionModel(ExecutionModel):
 
     def _converge(self, contract: ibi.Contract) -> None:
         if (
-            self.book.safety.for_contract(contract)
+            not self.controller.accepts_targets
+            or self.book.safety.for_contract(contract)
             or self.book.rolls.for_contract(contract) is not None
         ):
             return

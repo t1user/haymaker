@@ -236,7 +236,18 @@ async def test_discard_queue_logs_processing_failure_without_raising():
     )
     await queue.put("broken")
     await asyncio.sleep(0)
+    assert queue._worker_task.done()
 
+    # A new item starts a fresh worker after a best-effort consumer fails.
+    processed = []
+
+    async def consume(item):
+        processed.append(item)
+
+    queue.processing_func = consume
+    await queue.put("new")
+    await asyncio.wait_for(queue._queue.join(), 1)
+    assert processed == ["new"]
     await queue.close()
 
     assert queue.qsize() == 0

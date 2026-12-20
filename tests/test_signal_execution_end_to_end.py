@@ -675,3 +675,79 @@ async def test_day_preset_does_not_release_entry_before_real_submission(position
     await broker.fill(first)
     assert runtime.book.positions.filled_quantity(first.contract) == 2
     assert [t.order.orderType for t in broker.submitted] == ["MKT", "STP", "LMT"]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_old_queued_bar_cannot_start_a_position(position, monkeypatch, restart):
+    from haymaker.components.aggregators import BarAggregator, NoFilter
+
+    runtime, broker, signal, model, _ = position
+    controller = runtime.controller
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    assert await controller.run()
+    lost = asyncio.Event()
+    controller.set_sync_abort_event(lost)
+    aggregator = BarAggregator(NoFilter())
+    aggregator.connect(signal)
+    monkeypatch.setattr(
+        signal, "df", lambda bars: observation(int(bars.iloc[-1].close))
+    )
+    now = datetime.now(timezone.utc)
+    bars = ibi.BarDataList(
+        [
+            ibi.BarData(date=now - timedelta(seconds=5), close=1),
+            ibi.BarData(date=now, close=1),
+        ]
+    )
+    try:
+        # Capture the event before either the queue or its worker gets to run.
+        pending = aggregator.onData(bars)
+        controller.suspend_broker_work()
+        lost.set()
+        if restart:
+            runtime.workload_generation += 1
+            lost.clear()
+            assert await controller.run()
+        await pending
+        await asyncio.wait_for(aggregator._queue._queue.join(), 1)
+        assert not broker.submitted
+        assert runtime.book.positions.for_signal("alpha") is None
+        assert runtime.book.targets.for_signal("alpha") is None
+        if not restart:
+            lost.clear()
+            assert await controller.run()
+        await aggregator.onData(
+            ibi.BarDataList(
+                [*bars, ibi.BarData(date=now + timedelta(seconds=5), close=1)]
+            )
+        )
+        await asyncio.wait_for(aggregator._queue._queue.join(), 1)
+        assert len(broker.submitted) == 1
+    finally:
+        await aggregator._queue.close()
+
+
+async def test_cancelled_opposite_entry_cannot_reopen_blocked_direction(
+    position, order_saver, state_saver
+):
+    runtime, broker, signal, model, _ = position
+    signal.onData(observation(1))
+    await broker.fill(broker.submitted[0])
+    await broker.fill(broker.submitted[1])
+    signal.onData(observation(-1))
+    short = broker.submitted[-1]
+    await settle_events()
+    signal.onData(observation(1))
+    broker.confirm_cancel(short)
+    await settle_events()
+    assert runtime.book.positions.blocked_direction("alpha") == 1
+    assert not broker.openTrades()
+    state_saver.round_trip_bson()
+    restored = Book(
+        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+    )
+    assert restored.targets.for_signal("alpha").respect_blocked_direction
+    model.recover()
+    assert not broker.openTrades()
+    signal.onData(observation(-1))
+    assert broker.openTrades()[0].order.action == "SELL"

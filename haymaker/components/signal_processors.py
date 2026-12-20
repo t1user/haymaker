@@ -93,6 +93,7 @@ class _BaseBinarySignalProcessor(Atom):
                 signal=signal,
                 target_direction=direction,
                 intent=TargetIntent.OPEN,
+                respect_blocked_direction=self.respect_blocked_direction,
             )
         if current_direction == direction:
             return None
@@ -106,6 +107,7 @@ class _BaseBinarySignalProcessor(Atom):
             signal=signal,
             target_direction=direction,
             intent=TargetIntent.REVERSE,
+            respect_blocked_direction=self.respect_blocked_direction,
         )
 
     def _current_direction(self, signal_key: str) -> BinaryDirection:

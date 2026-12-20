@@ -182,12 +182,14 @@ class SignalTarget:
         contract: Destination for the next opening; may be absent when cleared.
         metadata: Upstream decision context retained independently of protection.
         protection_inputs: Saved inputs for that opening, separate from held protection.
+        respect_blocked_direction: Apply the processor policy on a later OPEN.
     """
 
     signal_key: str
     execution_model_name: str
     target_quantity: float
     target_created_at: datetime | None = None
+    respect_blocked_direction: bool = False
     contract: ibi.Contract | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     protection_inputs: Mapping[str, Any] = field(default_factory=dict)
@@ -201,6 +203,8 @@ class SignalTarget:
             finite_number(self.target_quantity, "target_quantity"),
         )
         object.__setattr__(self, "metadata", DecisionMetadata(self.metadata))
+        if not isinstance(self.respect_blocked_direction, bool):
+            raise TypeError("respect_blocked_direction must be a bool")
         if self.target_created_at is not None:
             aware_datetime(self.target_created_at, "target_created_at")
         if self.contract is not None:
@@ -498,6 +502,9 @@ class SignalExecutionState:
                 else None
             ),
             "target_quantity": self.target_quantity,
+            "respect_blocked_direction": (
+                self.target.respect_blocked_direction if self.target else False
+            ),
             # Match the OPEN params exactly. BSON dates discard submillisecond digits.
             "target_created_at": (
                 self.target_created_at.isoformat() if self.target_created_at else None
@@ -545,6 +552,7 @@ class SignalExecutionState:
                 signal_key=position.signal_key,
                 execution_model_name=position.execution_model_name,
                 target_quantity=data["target_quantity"],
+                respect_blocked_direction=data.get("respect_blocked_direction", False),
                 target_created_at=decode_tree(data.get("target_created_at")),
                 metadata=decode_metadata(data.get("target_metadata", {})),
                 contract=decode_tree(data["target_contract"]),
@@ -729,6 +737,7 @@ class PositionStore:
         *,
         target_quantity: float,
         target_created_at: datetime | None,
+        respect_blocked_direction: bool = False,
         metadata: Mapping[str, Any] = MappingProxyType({}),
         protection_inputs: Mapping[str, Any] = MappingProxyType({}),
     ) -> SignalExecutionState:
@@ -748,6 +757,7 @@ class PositionStore:
                 contract=contract,
                 target_quantity=target_quantity,
                 target_created_at=target_created_at,
+                respect_blocked_direction=respect_blocked_direction,
                 metadata=metadata,
                 protection_inputs=protection_inputs,
             ),

@@ -508,7 +508,7 @@ async def test_recovery_between_leg_submissions(
 ):
     """A lone stop is sufficient; a lone take-profit lends its existing OCA group."""
     runtime, broker, _, _ = entry_path
-    await account_before_suspension(runtime, broker)
+    await broker.fill(broker.submitted[0], settle=False)
     state = runtime.book.positions._for_signal("alpha")
     runtime.controller.trade(
         state.contract,
@@ -525,6 +525,7 @@ async def test_recovery_between_leg_submissions(
         signal_key="alpha",
         position_id=state.position_id,
     )
+    runtime.controller.suspend_broker_work()
     for item in broker.submitted[0].fills:
         await broker.commission(item)
     assert order_saver.store["orders"][1]["terminated"]
@@ -567,7 +568,7 @@ async def test_partial_entry_recovers_binding_but_not_brackets(
 async def test_closed_position_is_not_protected_again(entry_path, restart_entry):
     """An entry and its close may both complete before protection recovery runs."""
     runtime, broker, _, _ = entry_path
-    await account_before_suspension(runtime, broker)
+    await broker.fill(broker.submitted[0], settle=False)
     state = runtime.book.positions._for_signal("alpha")
     close = runtime.controller.trade(
         state.contract,
@@ -589,7 +590,7 @@ async def test_closed_position_is_not_protected_again(entry_path, restart_entry)
 async def test_active_close_keeps_its_own_sequencing(entry_path, restart_entry):
     """Remove policy must not submit a second close during missed-entry recovery."""
     runtime, broker, _, _ = entry_path
-    await account_before_suspension(runtime, broker)
+    await broker.fill(broker.submitted[0], settle=False)
     state = runtime.book.positions._for_signal("alpha")
     runtime.controller.trade(
         state.contract,
@@ -1161,7 +1162,7 @@ async def test_bracket_options(entry_path, expected, saved, monkeypatch):
     await broker.commission(fill)
     if saved:
         assert runtime.book.orders.by_id(1) is None
-        model.recover_protection()
+        assert await runtime.controller.run() is SyncOutcome.OK
     initial = broker.openTrades()
     for trade in initial:
         broker.confirm_cancel(trade)

@@ -245,6 +245,12 @@ class Atom:
         return self.runtime.contract_registry
 
     @property
+    def _workload_generation(self) -> int:
+        """Identify queued data that predates a supervised workload restart."""
+        runtime = getattr(type(self), "runtime", None)
+        return runtime.workload_generation if runtime is not None else 0
+
+    @property
     def request_restart(self):
         """Return the current runtime restart callback if it is available."""
 
