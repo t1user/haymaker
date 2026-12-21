@@ -550,6 +550,10 @@ class Controller(Atom):
 
     def schedule_sync(self, *args: object) -> None:
         """Combine timer ticks until the current execution settles."""
+        # A connected socket can precede Contract initialization. Wait until
+        # startup enters reconciliation, which can itself defer a comparison.
+        if self._suspended and not self._sync_lock.locked():
+            return
         if self.sync_interrupted() is not None or self.reset or self.zero or self.nuke:
             return
         self._scheduled = True

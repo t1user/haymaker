@@ -707,6 +707,12 @@ async def test_old_queued_bar_cannot_start_a_position(position, monkeypatch, res
         if restart:
             runtime.workload_generation += 1
             lost.clear()
+            # The process timer survives while startup refreshes Contract details.
+            reads = broker.position_requests
+            controller._sync_timer.emit(1)
+            await settle_events()
+            assert broker.position_requests == reads
+            assert not controller.broker_ready
             assert await controller.run()
         await pending
         await asyncio.wait_for(aggregator._queue._queue.join(), 1)

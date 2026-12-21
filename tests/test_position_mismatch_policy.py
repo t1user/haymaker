@@ -21,7 +21,6 @@ from haymaker.book import (
 from haymaker.components import FutureRollExecutor, StandardOrderRole
 from haymaker.controller import Controller
 from haymaker.controller.controller import SyncOutcome
-from haymaker.controller.sync_coordinator import SyncCoordinator
 
 
 @pytest.mark.asyncio
@@ -173,7 +172,7 @@ async def test_correct_requires_a_fresh_clean_pass(controller, monkeypatch):
 async def test_active_work_defers_decision_until_it_settles(
     controller, monkeypatch, role
 ):
-    """Working adjustments/roll endpoints defer; a pending roll alone does not."""
+    """Startup can defer a plausible difference while the order settles."""
     held = contract()
     controller.book._update_signal_state(
         signal_execution_state(
@@ -240,7 +239,7 @@ async def test_active_work_defers_decision_until_it_settles(
     )
     recover = Mock()
     monkeypatch.setattr(controller.future_roller, "recover", recover)
-    assert await SyncCoordinator(controller).run()
+    assert await controller.run() is SyncOutcome.OK
     assert controller.book.positions.filled_quantity(held) == 2
 
     assert controller._scheduled and controller._deadline is not None

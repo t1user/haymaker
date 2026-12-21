@@ -1254,8 +1254,9 @@ returns true. Before releasing an order Haymaker checks the reason for
 cancellation. The library also emits Cancelled for order errors. A failed
 cancellation requires review before dependent orders can proceed. A DAY
 preset notice can precede a working order. A cancelled order may have
-partial fills, and commission reports can still be pending. Book can also resolve a missing order by full execution evidence
-under :ref:`flex-recovery`. Its saved Trade retains the observed IB status.
+partial fills, and commission reports can still be pending. Book can also
+resolve a missing order by full execution evidence under :ref:`flex-recovery`.
+Its saved Trade retains the observed IB status.
 
 Book queries return resident orders only. The stored ``active`` flag describes
 broker work. A separate ``terminated`` flag records completion of accounting.
@@ -1445,7 +1446,8 @@ seconds since this process observed it.
 
 Book records ``report_ready_at`` as an ISO timestamp with the local UTC offset
 when a broker terminal order first has the execution and commission reports
-needed for blotter output. This instant supplies both ``sys_time`` in UTC and ``local_time`` in local wall time.
+needed for blotter output. This instant supplies both ``sys_time`` in UTC and
+``local_time`` in local wall time.
 The last execution supplies ``last_fill_time``. Disabling the blotter leaves
 these accounting records intact.
 
@@ -1518,14 +1520,16 @@ Explicit recovery remains available.
 
 Startup, reconnect, periodic checks and scheduled roll discovery use the same
 serialized reconciliation. The periodic interval defaults to 900 seconds.
-Controller combines extra checks after connectivity recovery or a suspected
-gap. Callbacks continue during broker requests. If Book changes during a
-request, Controller retries with a fresh position snapshot. Recovered fills
-also require a fresh comparison.
-Broker request unavailability requests supervisor recovery even on the last
-local attempt. A disappeared partially filled order requires terminal broker
-history: partial execution evidence is accounted, but cannot prove cancellation
-of its remainder. Missing terminal evidence fails reconciliation explicitly.
+During a restart, Controller ignores timer ticks until the new workload has
+initialized its Contracts and entered reconciliation. Controller combines
+extra checks after connectivity recovery or a suspected gap. Callbacks
+continue during broker requests. If Book changes during a request or
+recovers a fill, Controller compares positions again using a fresh snapshot.
+
+If a broker request fails, Controller asks the supervisor to recover the
+connection even on the last local attempt. When a partially filled order
+disappears, Book accounts for each execution. Reconciliation still needs
+broker evidence of what happened to the remainder.
 
 Submission metadata (role, model name, optional signal/position strings and
 params mapping) is validated before the broker is called, including emergency

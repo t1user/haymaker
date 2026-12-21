@@ -246,9 +246,10 @@ and distinguish pre-existing failures from regressions.
   Coalesce ticks until settlement or one broker request timeout. Keep explicit
   recovery immediate. Recheck under the sync lock and after broker reads.
   Cancel the deferral deadline under the lock before the scheduled broker read.
-- Timers for Controller sync and daily rolling are process-owned. Reconnects
-  must not duplicate them. Component timeout lifetimes are described in the
-  components guide.
+- Reuse the process timers for Controller sync and daily rolling. Ignore
+  ticks while the next workload initializes Contracts, even when IB is
+  connected. Startup reconciliation can schedule its own recheck.
+  See the components guide for component timeout lifetimes.
 - CLI owns logging setup/shutdown; each destination has its own queue/listener.
   Messaging handlers are optional configuration, not runtime dependencies.
 - First SIGTERM requests graceful supervisor stop; a second may terminate
