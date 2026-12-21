@@ -1215,9 +1215,13 @@ UTC datetimes. Startup repairs complete before the runtime loop starts.
 Rebinding preserves accepted broker IDs. The writer orders changes by revision
 so a shorter Trade log after reconnect cannot suppress a fill or a late fee.
 Existing orders with a legacy ``priority`` field remain readable. The next
-replacement drops that field. Restore the pre-cutover backup if rolling back
-to a build whose order writer requires it. Book saves late commissions even
-without blotter output. Book performs no broker calls or Portfolio allocation.
+replacement drops that field. An earlier writer that requires ``priority``
+cannot update those orders. Before considering a rollback, preserve the
+current records and follow :ref:`execution:Cutover and rollback`. A backup
+predating a new order or fill is stale.
+
+Book saves late commissions even without blotter output. Book performs no
+broker calls or Portfolio allocation.
 
 Book saves a diagnostic Trade alongside the authoritative execution and
 commission evidence in ``OrderInfo.fills``. When rebinding would discard an
@@ -1391,10 +1395,11 @@ state. Broker and persistence failures propagate with trading left disabled.
 :class:`~haymaker.controller.Controller` owns broker submission/cancellation,
 immediate OrderInfo registration, status and rejection handling, Fill and
 commission processing, Trade rebinding, blotter attribution, aggregate broker
-reconciliation, target verification, and futures-roll coordination. Target verification
-waits only for OPEN, CLOSE, and TARGET_ADJUSTMENT work; protective stops and
-take-profits remain active without delaying the check. A superseded target is
-not checked or compared with the broker.
+reconciliation, target verification and futures-roll coordination.
+Target verification waits up to the configured retry limit for OPEN, CLOSE,
+TARGET_ADJUSTMENT and pending rolls on the same signal or Contract.
+Standing stops and take-profits do not delay the check. Controller skips
+superseded targets and compares current targets with Book holdings.
 
 Controller processes open order, status, modification, execution and commission
 callbacks synchronously during startup, reconciliation, trading and workload

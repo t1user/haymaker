@@ -329,44 +329,36 @@ and distinguish pre-existing failures from regressions.
   reconciliation cancel remaining exits. Keep the reservation until confirmed
   cancellations and a fresh comparison. Resume flat until a new target.
   Require cancellation confirmation for unknown orders too.
-- Use `Trade.isDone()` for the broker order lifecycle. For cancellation
-  check the cause before releasing ownership. The library emits Cancelled
-  for some order errors before errorEvent. Controller interprets that
-  transition once for live orders and recovered evidence. A failed cancel
-  requires review. A preset notice can precede a working order. Rejection
-  ends only the decision that submitted the order. Preserve newer targets.
-  Controller.modify preserves the submitted side and size. A local Modify
-  event records a request. Reject quantity changes before sending.
-  Account executions immediately, even while the Trade is working.
-  Derive executed quantity and price from the accepted
-  executions. Zero remaining quantity alone cannot release an adjustment.
-  Controller dispatches deferred work once the order is done and the
-  executions are accounted for. Book owns positions and reconciliation compares
-  them with IB per concrete Contract. A matching net cannot establish an
-  order's status.
-  Keep the original Trade for audit and recovery of missed evidence. Avoid
-  field snapshots. Record live updates through callbacks. In reconciliation
-  use one pass over `ib.trades()`. The open list filters the same handles.
-  Bind a fresh working handle without writing if no new evidence arrived.
-  A replay can supply a missing commission or reveal a conflicting execution.
-  Check distinct fills even if they share an execution ID. Use
-  public library events and methods. Never intercept broker messages, patch
-  the wrapper, synthesize status or require status quantities to agree at
-  every callback. Before adding a broker check, identify the observed or
-  documented behavior and the accounting failure it prevents.
-- Assume normal delivery while connected. The operator's logs show execution
-  details before the corresponding fill status. Preserve that interval.
-  Avoid live logic or tests based on arbitrary missing or reversed callbacks
-  without contrary broker evidence. BAG leg details can arrive after the
-  aggregate Filled status. Handle disconnects and incomplete history in
-  reconciliation. Completed Trades can lack status quantities and prices.
-  A commission can update a cached Fill without emitting a live event.
+- Use public `ib_insync` events and methods. Keep the original Trade for
+  audit and recovery. Never patch the wrapper, intercept messages, snapshot
+  fields for change detection or synthesize status. Before adding a broker
+  check, identify the observed or documented behavior and the accounting
+  failure it prevents.
+- Derive each order's executed quantity and price from accepted executions.
+  Account them immediately. Use `Trade.isDone()` for the broker lifecycle and
+  `OrderInfo.unsettled` to decide when Controller can resume adjustment owners.
+  Neither zero remaining quantity nor a matching broker net proves completion.
+- Controller uses `order_failure()` for both live and recovered failures.
+  The wrapper can emit Cancelled for an order error before
+  `errorEvent`. A failed cancellation requires review. A preset notice can
+  precede a working order. Rejection ends the submitting decision only.
+  Preserve newer targets. A local Modify event records a request. Reject
+  changes to side or quantity before sending.
+- Follow the observed live sequence in code and tests. The operator's logs
+  show executions before the corresponding fill status. BAG leg details can
+  follow the aggregate Filled status. Preserve these intervals. Avoid
+  hypothetical missing or reversed callbacks without contrary broker evidence.
 - Account synchronously on execution, open order, status, modification and
-  commission events.
-  Eventkit schedules awaitable listeners separately and cannot catch their later
-  exceptions through the event error handler. Keep broker work outside accounting.
-  Validate resident identity and execution economics before rebinding. Disable
-  trading on conflicts. Ignore absent orders' fees. Keep early reports in
+  commission events. Eventkit schedules awaitable listeners separately and
+  cannot catch their later exceptions through the event error handler.
+  Keep broker work outside accounting.
+- Recover disconnects and incomplete history in reconciliation. Use one pass
+  over `ib.trades()`. The open list filters the same handles. Completed Trades
+  can omit quantities and prices. A cached Fill can gain a commission without
+  a live event. Check distinct fills even if they share an ID. Verify identity
+  and execution economics before rebinding. Disable trading on conflicts.
+  Bind a fresh working handle without writing if no new evidence arrived.
+- Ignore absent orders' fees. Keep early reports in
   `OrderInfo.pending_commissions` until the execution arrives. A fee never moves
   quantity. Use `OrderInfo.commission_status()` for waits, reporting and retirement.
   Recheck after each callback, rebind and reconciliation. Explicit BAG legs carry
