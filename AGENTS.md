@@ -320,12 +320,14 @@ and distinguish pre-existing failures from regressions.
   executions stop trading for offline review, even with a matching broker net.
   Keep review evidence in `execution_safety:current` and a reason on the order
   where safe. Never use review evidence for deduplication or automatic correction.
-- Checkpoint original MANUAL ownership and size with admission. Apply split fills
-  once and suspend convergence. A cancelled remainder, shortfall or competing
-  exit requires review. The final fill clears only the affected target and
-  protection inputs, preserving the direction block. Keep position and exit IDs
-  in current state until confirmed cancellations and a fresh comparison. Resume
-  flat until a new target. Require cancellation confirmation for unknown orders.
+- Save MANUAL ownership, size and exit IDs at admission. Suspend convergence.
+  Book flags a new competing execution while the close is pending. An earlier
+  partial stop fill already reduced the holding. A cancelled remainder or
+  shortfall requires review. The final fill clears the affected target and
+  protection inputs, preserving the direction block. After suspension let
+  reconciliation cancel remaining exits. Keep the reservation until confirmed
+  cancellations and a fresh comparison. Resume flat until a new target.
+  Require cancellation confirmation for unknown orders too.
 - Use `Trade.isDone()` for the broker order lifecycle. For cancellation
   check the cause before releasing ownership. The library emits Cancelled
   for some order errors before errorEvent. Controller interprets that

@@ -592,54 +592,6 @@ async def test_successive_snapshots_retain_partial_final_and_commission_evidence
     )
 
 
-@pytest.mark.parametrize("quantity", [1, 2])
-async def test_manual_full_close_clears_target_but_partial_close_does_not(
-    controller_runtime, order_saver, state_saver, quantity
-):
-    runtime, controller, trader = controller_runtime
-    current = trade(order_id=-1, perm_id=999, side="SELL", quantity=quantity)
-    runtime.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=current.contract,
-            filled_quantity=2,
-            target_quantity=2,
-            position_id="position-1",
-            protection_inputs={"atr": 5},
-        )
-    )
-    protective = trade(order_id=2, perm_id=102, side="SELL")
-    runtime.book.save_order(order_info(protective, role="STOP_LOSS"))
-    controller._broker_account = "test"
-    item = fill(current, quantity=quantity)
-    item.execution.acctNumber = "test"
-    controller.onExecDetailsEvent(current, item)
-    state = runtime.book.positions._for_signal("alpha")
-    if quantity == 1:
-        assert controller._trading_disabled
-        assert state.filled_quantity == 2
-        assert state.target_quantity == 2
-        assert trader.cancelled == []
-        return
-    assert not controller._trading_disabled
-    assert state.filled_quantity == state.target_quantity == 0
-    assert state.position_id is None
-    assert state.protection_inputs == {}
-    assert trader.cancelled == []
-    await asyncio.sleep(0)
-    assert trader.cancelled == [protective]
-    runtime.book = Book(
-        order_saver=order_saver,
-        state_saver=state_saver,
-        save_async=False,
-        restore=True,
-    )
-    controller.onExecDetailsEvent(current, item)
-    assert runtime.book.positions._for_signal("alpha").target_quantity == 0
-    assert runtime.book.positions.filled_quantity(current.contract) == 0
-
-
 @pytest.mark.parametrize("completed", [False, True])
 def test_nq_zero_id_recovery_keeps_execution_ids(
     book, order_saver, state_saver, completed
@@ -871,15 +823,15 @@ async def test_duplicate_execution_can_add_a_fee_without_moving_quantity(
 
 
 @pytest.mark.parametrize(
-    "problem", ["account", "side", "cross", "position", "adjustment", "offset"]
+    "problem",
+    ["account", "side", "reduce", "cross", "position", "adjustment", "offset"],
 )
 async def test_manual_close_rejects_unverified_exposure(controller_runtime, problem):
     runtime, controller, trader = controller_runtime
     controller.position_mismatch_policy = "correct"
     controller._broker_account = "test"
-    current = trade(
-        order_id=-1, perm_id=999, side="SELL", quantity=3 if problem == "cross" else 2
-    )
+    size = {"reduce": 1, "cross": 3}.get(problem, 2)
+    current = trade(order_id=-1, perm_id=999, side="SELL", quantity=size)
     runtime.book._update_signal_state(
         signal_execution_state(
             signal_key="alpha",
@@ -905,7 +857,7 @@ async def test_manual_close_rejects_unverified_exposure(controller_runtime, prob
         runtime.book.save_order(
             order_info(trade(order_id=2, side="SELL"), role="CLOSE")
         )
-    item = fill(current, quantity=2)
+    item = fill(current, quantity=size)
     item.execution.acctNumber = "other" if problem == "account" else "test"
     if problem == "side":
         item.execution.side = "BOT"

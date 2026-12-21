@@ -1286,7 +1286,9 @@ class Controller(Atom):
             # Final leg details can complete a terminal spread.
             self._resume_adjustment(info.orderId)
         if info.role == StandardOrderRole.MANUAL:
-            self._schedule_manual_check(info)
+            close = self.book.safety.for_contract(info.trade.contract)
+            if close and close.flat:
+                asyncio.get_running_loop().call_soon(self._finish_manual_close, close)
 
     def bind_adjustment(
         self, trade: ibi.Trade, owner: object, callback: Callable[[], None]
@@ -1344,36 +1346,20 @@ class Controller(Atom):
         else:
             loop.call_soon(resume)
 
-    def _schedule_manual_check(self, info: OrderInfo) -> None:
-        close = self.book.safety.for_contract(info.trade.contract)
-        if close:
-            if close.flat:
-                asyncio.get_running_loop().call_soon(self._finish_manual_close, close)
-            elif (
-                info.trade.isDone()
-                or info.trade.orderStatus.status == ibi.OrderStatus.Inactive
-            ):
-                asyncio.get_running_loop().call_soon(
-                    self._check_manual_order, info.orderId
-                )
-
     def _finish_manual_close(self, close: ManualClose) -> None:
+        # A suspended workload leaves the recorded exits to reconciliation.
+        if (
+            self._suspended
+            or self.sync_interrupted() is not None
+            or close not in self.book.safety.pending()
+        ):
+            return
         try:
-            if close in self.book.safety.pending():
-                if not self._sync_lock.locked():
-                    self.cancel_manual_close_protection(close)
-                if self.ib.isConnected() and not self._trading_disabled:
-                    asyncio.create_task(
-                        self._sync_manual_close(), name="manual-close-sync"
-                    )
+            if not self._sync_lock.locked():
+                self.cancel_manual_close_protection(close)
+            self.request_reconciliation()
         except Exception as exc:
             self.disable_trading(f"Manual close protection cancellation failed: {exc}")
-
-    async def _sync_manual_close(self) -> None:
-        try:
-            await self.sync()
-        except Exception as exc:
-            self.disable_trading(f"Manual close reconciliation failed: {exc}")
 
     def onCommissionReport(
         self,
@@ -1624,10 +1610,6 @@ class Controller(Atom):
         self.book.admit_manual_close(info, close, fill)
         return info
 
-    def _check_manual_order(self, order_id: int) -> None:
-        if info := self.book.orders.by_id(order_id):
-            self.check_manual_status(info)
-
     def check_manual_status(self, info: OrderInfo) -> None:
         """Latch cancelled remainders without reversing already accepted fills."""
         close = self.book.safety.for_contract(info.trade.contract)
@@ -1668,23 +1650,12 @@ class Controller(Atom):
                 raise SyncBrokenStateError(
                     f"Cannot verify manual close exit {order_id}"
                 )
-            trade = exit_info.trade
-            if (
-                exit_info.fills
-                or trade.orderStatus.filled
-                or trade.orderStatus.status == ibi.OrderStatus.Filled
-            ):
-                reason = "Protective exit raced a manual close"
-                self.disable_trading(reason)
-                self.book.require_execution_review(reason, trade, info=exit_info)
-                raise SyncBrokenStateError(reason)
+            # Book flags each new competing execution while the manual close
+            # is pending. Earlier partial fills already reduced the holding.
             if not exit_info.cancelled:
                 waiting = True
-                if (
-                    trade.isActive()
-                    and trade.orderStatus.status != ibi.OrderStatus.PendingCancel
-                ):
-                    self.cancel(trade)
+                if exit_info.active:
+                    self.cancel(exit_info.trade)
         return waiting
 
     def close_position_for_signal(

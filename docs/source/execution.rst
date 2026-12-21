@@ -1183,7 +1183,10 @@ An order for only three requires review on its first live execution.
 The final fill sets the target to zero for that signal or concrete Contract.
 Other expiries retain their targets. A signal close clears protection inputs
 and preserves the direction block. Controller cancels that position's remaining
-exits. Book keeps their IDs and the position ID in
+exits. An earlier partial stop fill reduces the size you need to close.
+A competing exit during the manual close requires review. If the workload
+stops before cancellation, reconciliation resumes it. Book keeps the exit
+IDs and the position ID in
 ``execution_safety:current`` until cancellation is confirmed and a fresh broker
 position comparison succeeds. The holding stays flat until a new target.
 
@@ -1392,8 +1395,9 @@ waits only for OPEN, CLOSE, and TARGET_ADJUSTMENT work; protective stops and
 take-profits remain active without delaying the check. A superseded target is
 not checked or compared with the broker.
 
-Controller processes status, modification, execution and commission callbacks
-synchronously during startup, reconciliation, trading and workload shutdown.
+Controller processes open order, status, modification, execution and commission
+callbacks synchronously during startup, reconciliation, trading and workload
+shutdown.
 Each fill updates Book and queues its writes before the next callback runs.
 Book checks live and recovered executions against the same ordered
 ``OrderInfo.fills``. A repeated execution can supply a missing fee without

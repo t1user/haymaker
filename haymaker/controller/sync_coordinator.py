@@ -469,15 +469,15 @@ class SyncCoordinator:
         for close in book.safety.pending():
             if close.account != self.controller._broker_account:
                 raise SyncBrokenStateError("Manual close account changed")
+            manual = book.orders.by_id(close.order_id)
             if close.flat:
                 if (
                     self.controller.cancel_manual_close_protection(close)
                     or close not in ready
-                    or book.orders.by_id(close.order_id, active_only=True) is not None
+                    or (manual is not None and manual.unsettled)
                 ):
                     waiting = True
             else:
-                manual = book.orders.by_id(close.order_id)
                 if manual is None:
                     raise SyncBrokenStateError("Missing pending manual order")
                 self.controller.check_manual_status(manual)

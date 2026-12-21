@@ -238,31 +238,46 @@ async def test_live_duplicate_completion_uses_accounted_price(entry_path):
     assert not runtime.controller._trading_disabled
 
 
-@pytest.mark.parametrize("cancel_before_restart", [False, True])
-@pytest.mark.parametrize("confirm_cancellation", [False, True])
+@pytest.mark.parametrize("outcome", ["live", "restart", "unconfirmed"])
 async def test_manual_close_stays_flat_until_new_target_after_restart(
-    entry_path, restart_entry, cancel_before_restart, confirm_cancellation, monkeypatch
+    entry_path, restart_entry, outcome, monkeypatch
 ):
-    """Recovery cancels stale exits even if the process died before cancellation."""
+    """Cancel remaining exits even when the stop already reduced the holding."""
     runtime, broker, model, _ = entry_path
+    model.oca_type = 2
     await broker.fill(broker.submitted[0])
-    held = broker.submitted[0].contract
+    stop, profit = broker.openTrades()
+    await broker.fill(stop, 1)
+    broker.apply_oca(stop, remaining={profit.order.orderId: 2})
+    broker.deliver_oca(profit)
+    held = stop.contract
+    assert runtime.book.positions.filled_quantity(held) == broker.quantities[held] == 2
     manual = ibi.Trade(
         contract=held,
-        order=ibi.MarketOrder("SELL", 3, orderId=-1, permId=9999),
-        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=3),
+        order=ibi.MarketOrder("SELL", 2, orderId=-1, permId=9999),
+        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=2),
     )
     runtime.controller.verify_broker_account(tuple(broker.positions()))
     broker.register_order(manual)
-    if cancel_before_restart:
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    if outcome == "live":
         await broker.fill(manual)
+        await runtime.controller._extra_sync
+        assert not runtime.book.safety.pending()
+        assert not runtime.controller._trading_disabled
+        assert broker.openTrades() == []
     else:
         broker.execute(manual)
+        runtime.controller.suspend_broker_work()
+        await settle_events()
+        assert not broker.cancellations and not runtime.controller.accepts_targets
+        assert runtime.book.positions.filled_quantity(held) == 0
     fresh, replacement, controller, recovered_model = restart_entry(runtime, broker)
-    if not confirm_cancellation and not cancel_before_restart:
-        monkeypatch.setattr(replacement, "cancelOrder", Mock(return_value=None))
+    if outcome == "unconfirmed":
+        replacement.delay_cancellations = True
         assert await controller.run() is SyncOutcome.FAILED
-        assert controller._trading_disabled
+        assert len(replacement.cancellations) == 2
+        assert fresh.book.safety.pending() and controller._trading_disabled
         assert fresh.book.targets.for_signal("alpha").target_quantity == 0
         return
     assert await controller.run() is SyncOutcome.OK
@@ -270,7 +285,9 @@ async def test_manual_close_stays_flat_until_new_target_after_restart(
     assert replacement.openTrades() == []
     assert replacement.positions() == []
     assert len(replacement.submitted) == 4
-    assert fresh.book.targets.for_signal("alpha").target_quantity == 0
+    state = fresh.book.positions._for_signal("alpha")
+    assert state.position_id is None and not state.protection_inputs
+    assert state.target_quantity == 0
     assert recovered_model.accept(
         PositionTarget(
             contract=held,
@@ -707,7 +724,7 @@ async def test_suppressed_stop_does_not_leave_only_take_profit(entry_path, monke
 
 
 @pytest.mark.parametrize(
-    "outcome", ["complete", "cancel", "shortfall", "stop", "offline"]
+    "outcome", ["complete", "cancel", "missing_history", "stop", "offline"]
 )
 async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
     runtime, broker, model, _ = entry_path
@@ -725,10 +742,21 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
     assert runtime.book.positions.filled_quantity(entry.contract) == 1
     assert runtime.book.targets.for_signal("alpha").target_quantity == 3
     assert runtime.book.orders.by_id(-1).params["original_quantity"] == 3
-    if outcome == "offline":
+    missing = outcome == "missing_history"
+    if outcome == "offline" or missing:
         broker.offline_fill(manual)
-    fresh, replacement, controller, recovered = restart_entry(runtime, broker)
+    fresh, replacement, controller, recovered = restart_entry(
+        runtime, broker, cached_fills=[] if missing else None
+    )
     controller.position_mismatch_policy = "correct"
+    if missing:
+        replacement.execution_history = []
+        assert await controller.run() is SyncOutcome.FAILED
+        assert replacement.history_requests == 1
+        assert fresh.book.positions.filled_quantity(entry.contract) == 1
+        assert fresh.book.orders.by_id(-1).execution_gap()
+        assert fresh.book.safety.pending() and controller._trading_disabled
+        return
     assert await controller.run() is SyncOutcome.OK
     recovered.recover()
     assert len(replacement.submitted) == 4
@@ -753,21 +781,19 @@ async def test_manual_split_across_restart(entry_path, restart_entry, outcome):
         assert fresh.book.targets.for_signal("alpha").target_quantity == 0
         assert not replacement.openTrades()
         return
-    if outcome in {"cancel", "shortfall"}:
-        if outcome == "cancel":
-            replacement.cancelOrder(manual.order)
-            assert manual.orderStatus.status == "PendingCancel"
-            assert await wait_for_condition(manual.isDone)
-        else:
-            manual.orderStatus.status = ibi.OrderStatus.Filled
-            replacement.orderStatusEvent.emit(manual)
-            await settle_events()
+    if outcome == "cancel":
+        replacement.cancelOrder(manual.order)
+        assert manual.orderStatus.status == "PendingCancel"
+        assert await wait_for_condition(manual.isDone)
         assert fresh.book.positions.filled_quantity(entry.contract) == 1
         assert fresh.book.targets.for_signal("alpha").target_quantity == 3
         assert fresh.book.orders.by_id(-1).review_reason
     else:
         await replacement.fill(replacement.submitted[1])
         assert fresh.book.positions.filled_quantity(entry.contract) == -2
+        assert (
+            fresh.book.safety.review_reason == "Competing execution during manual close"
+        )
     assert controller._trading_disabled
     assert fresh.book.safety.review_reason
     _, _, restarted, _ = restart_entry(fresh, replacement)
