@@ -516,10 +516,11 @@ and distinguish pre-existing failures from regressions.
   and `EmergencyReset`. Give cancellations a bounded grace period,
   then liquidate even if some cancellations are unconfirmed: getting flat is
   the priority.
-  Controller startup clears Book only after every required liquidation was
-  accepted and fully filled, pre-reset orders are terminal, and a fresh broker
-  snapshot confirms flatness. Otherwise preserve recovery state and the reset flag,
-  and prevent trading from being enabled.
+  Require each liquidation to finish with executions covering its submitted
+  size. Keep its OrderInfo through the wait because a paid order can leave
+  Book. Clear state only after all pre-reset orders are terminal and a fresh
+  broker request confirms flatness. On failure preserve the accounted fills
+  and reset flag, and prevent trading from being enabled.
   `--nuke` requests an emergency reset: `EmergencyReset` disables trading before
   any broker operation, then bypasses normal submission policies through
   Controller's registered submission path. Persistence checks still apply;

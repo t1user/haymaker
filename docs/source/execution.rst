@@ -1365,16 +1365,18 @@ Book never assigns a synthetic key to an unmatched zero-ID Trade.
 
 A **reset** closes all open positions and cancels pending orders. Request it
 with ``--reset`` or ``controller.startup.reset``. Controller executes the reset
-through ``Controller.execute_reset()`` and clears Book state only after every
-required liquidation was accepted and fully filled, all pre-reset orders became
-terminal, and a fresh broker-position request confirmed zero remaining positions.
-Cancellation has a bounded grace period; liquidation is attempted even when
-cancellation remains unconfirmed. A cancelled, rejected, suppressed, incomplete
-or timed-out liquidation, an unresolved pre-reset order, or unavailable final
-broker confirmation leaves recovery state and the reset flag intact and disables
-trading. Cached positions may guide a best-effort residual liquidation when a
-request fails, but cannot establish successful reset. Reset makes one bounded
-liquidation attempt; it does not repeatedly resubmit failed quantities.
+through ``Controller.execute_reset()``. It waits briefly for cancellations,
+then attempts liquidation even if some cancellations remain unconfirmed.
+
+Controller clears Book only when all pre-reset orders are terminal, each
+required liquidation has finished with accounted executions covering its full
+size, and a fresh broker position request confirms flatness. Commissions can
+arrive later. Cached positions can guide a residual close if a request fails.
+Only the final fresh request can confirm flatness.
+
+On failure, Controller disables trading and retains the reset flag and recovery
+state, including any fills that occurred during the attempt. It does not retry
+an accepted liquidation automatically.
 
 ``Controller.execute_emergency_reset()`` (also requested by ``--nuke``) disables
 trading before cancelling orders and submitting closes for cached broker

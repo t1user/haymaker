@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import ib_insync as ibi
@@ -39,11 +40,11 @@ class Reset:
     """
 
     cancellation_timeout = 10.0
-    cancellation_poll_interval = 0.1
+    liquidation_timeout = 10.0
+    poll_interval = 0.1
 
     def __init__(self, controller: Controller) -> None:
         self.controller = controller
-        self.in_progress_trades: list[ibi.Trade] = []
 
     async def run(self) -> bool:
         """Execute the reset and report whether it completed."""
@@ -52,9 +53,16 @@ class Reset:
         open_trades = tuple(self.controller.ib.openTrades())
         for trade in open_trades:
             self.controller.cancel(trade)
-        await self._wait_for_cancellations(open_trades)
+        pending = await self._wait_for_orders(open_trades, self.cancellation_timeout)
+        if pending:
+            log.critical(
+                "Order cancellations did not complete before reset "
+                "liquidation continued: %s",
+                pending,
+            )
 
         submissions_accepted = True
+        logical_trades: list[ibi.Trade] = []
         logical_contracts: set[int] = set()
         # During a roll the logical Contract may already have moved. Liquidate
         # both physical endpoints from the fresh residual snapshot below.
@@ -76,7 +84,7 @@ class Reset:
                     position_id=state.position_id,
                 )
                 if logical_trade is not None:
-                    self.in_progress_trades.append(logical_trade)
+                    logical_trades.append(logical_trade)
                     logical_contracts.add(state.contract.conId)
                 else:
                     submissions_accepted = False
@@ -88,7 +96,7 @@ class Reset:
                         state.filled_quantity,
                     )
 
-        logical_filled = await self._wait_for_liquidations(self.in_progress_trades)
+        logical_filled = await self._wait_for_liquidations(logical_trades)
         positions = await self._request_positions("residual discovery")
         if positions is None:
             positions = tuple(self.controller.ib.positions())
@@ -111,7 +119,6 @@ class Reset:
                     ),
                 )
                 if residual_trade is not None:
-                    self.in_progress_trades.append(residual_trade)
                     residual_trades.append(residual_trade)
                 else:
                     submissions_accepted = False
@@ -165,57 +172,46 @@ class Reset:
             log.critical("Reset position request failed during %s: %r", phase, exc)
         return None
 
-    async def _wait_for_cancellations(self, trades: tuple[ibi.Trade, ...]) -> bool:
-        """Give pre-reset orders bounded time to become terminal."""
-
+    async def _wait_for_orders(
+        self, trades: Sequence[ibi.Trade], timeout: float
+    ) -> list[int]:
+        """Return the IDs still working after a bounded wait."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.cancellation_timeout
-        while any(not trade.isDone() for trade in trades):
+        deadline = loop.time() + timeout
+        while pending := [
+            trade.order.orderId for trade in trades if not trade.isDone()
+        ]:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                pending = [
-                    trade.order.orderId for trade in trades if not trade.isDone()
-                ]
-                log.critical(
-                    "Order cancellations did not complete before reset "
-                    "liquidation continued: %s",
-                    pending,
-                )
-                return False
-            await asyncio.sleep(min(self.cancellation_poll_interval, remaining))
-        return True
+                return pending
+            await asyncio.sleep(min(self.poll_interval, remaining))
+        return []
 
     async def _wait_for_liquidations(self, trades: list[ibi.Trade]) -> bool:
-        """Bound settlement time, then require full fills for every liquidation."""
+        """Require accounted executions for the full size of each submission."""
+        # Controller registers before returning. Keep the records across the
+        # wait because a paid, completed order can leave Book before we resume.
+        orders = []
+        for trade in trades:
+            info = self.controller.book.orders.match_trade(trade)
+            assert info is not None
+            orders.append(info)
 
-        for _ in range(10):
-            if all(
-                trade.isDone() or trade.orderStatus.status == ibi.OrderStatus.Inactive
-                for trade in trades
-            ):
-                break
-            await asyncio.sleep(1)
-        incomplete = [
-            trade
-            for trade in trades
-            if not (
-                trade.orderStatus.status == ibi.OrderStatus.Filled
-                and trade.orderStatus.filled == trade.order.totalQuantity
-                and trade.orderStatus.remaining == 0
-            )
-        ]
-        for trade in incomplete:
-            log.critical(
-                "Reset liquidation not fully filled: "
-                "orderId=%s contract=%s status=%s filled=%s remaining=%s total=%s",
-                trade.order.orderId,
-                trade.contract,
-                trade.orderStatus.status,
-                trade.orderStatus.filled,
-                trade.orderStatus.remaining,
-                trade.order.totalQuantity,
-            )
-        return not incomplete
+        await self._wait_for_orders(trades, self.liquidation_timeout)
+        complete = True
+        for info in orders:
+            if info.unsettled or info.remaining_quantity:
+                complete = False
+                log.critical(
+                    "Reset liquidation not fully filled: "
+                    "orderId=%s contract=%s status=%s executed=%s requested=%s",
+                    info.orderId,
+                    info.trade.contract,
+                    info.trade.orderStatus.status,
+                    info.executed_quantity,
+                    abs(info.signed_total_quantity),
+                )
+        return complete
 
 
 class EmergencyReset:
