@@ -137,7 +137,7 @@ class FakeMongoSaver(AbstractBaseSaver):
         elif previous["revision"] not in (
             expected,
             document["revision"],
-        ) or previous.get("priority", 0) > document.get("priority", 0):
+        ):
             raise RuntimeError("Conflicting Book revision")
         if key in ("pending_write_targets", "reset_in_progress"):
             store[key] = document

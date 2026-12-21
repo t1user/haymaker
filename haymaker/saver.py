@@ -229,8 +229,6 @@ class MongoSaver(AbstractBaseSaver):
         query: dict[str, Any] = {key: document[key], "revision": revision}
         if expected is not None:
             query["revision"] = {"$in": [expected, revision]}
-        if key == "orderId":
-            query["priority"] = {"$lte": document["priority"]}
         result = self.collection.replace_one(query, document, upsert=expected is None)
         if not result.acknowledged or not (
             result.matched_count == 1

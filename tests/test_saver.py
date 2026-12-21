@@ -1167,13 +1167,11 @@ def test_book_guard_retries_inserts_and_rejects_collisions_and_stale_updates():
     saver.replace_book(first, None)
     with pytest.raises(pymongo.errors.DuplicateKeyError):
         saver.replace_book({**first, "revision": "other"}, None)
-    next_order = dict(orderId=7, priority=11, revision="b")
+    next_order = dict(orderId=7, revision="b")
     saver.replace_book(next_order, "a")
     saver.replace_book(next_order, "a")
     with pytest.raises(RuntimeError, match="Unconfirmed"):
         saver.replace_book({**next_order, "revision": "c"}, "a")
-    with pytest.raises(RuntimeError, match="Unconfirmed"):
-        saver.replace_book({**first, "revision": "c"}, "b")
     with pytest.raises(ValueError, match="key"):
         saver.replace_book({"state_key": "wrong"}, None)
     (saved,) = saver.read({})

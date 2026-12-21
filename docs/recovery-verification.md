@@ -125,6 +125,12 @@ for connected sessions. A simulated delay, missing message or OCA outcome
 cannot establish what IB sends. Follow the
 [offline testing policy](../AGENTS.md#validation) for unresolved questions.
 
+Use the installed wrapper's Trade cache for reconciliation tests. A session
+Trade appears in `IB.openTrades()` exactly while `Trade.isDone()` is false.
+Use the separate completed-order and execution requests for missing session
+history. A clean comparison can bind a fresh working Trade without an
+accounting write. Check that the next execution or fee still persists.
+
 ### Broker events and confirmations
 
 `PositionBroker` in `tests/signal_execution_harness.py` tracks working size,

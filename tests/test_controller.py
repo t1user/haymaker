@@ -130,7 +130,7 @@ async def test_registered_unknown_order_still_prevents_startup(
 ):
     """Retaining unknown fill evidence must not turn it into an owned live order."""
     save_active_order(controller, trade, role=StandardOrderRole.UNKNOWN)
-    set_broker_state(controller, monkeypatch, open_trades=(trade,))
+    set_broker_state(controller, monkeypatch, trades=(trade,))
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     with pytest.raises(SyncBrokenStateError, match="Unknown broker orders"):
         await SyncCoordinator(controller).run()
@@ -374,7 +374,6 @@ def set_broker_state(
     monkeypatch: pytest.MonkeyPatch,
     *,
     positions: tuple[ibi.Position, ...] = (),
-    open_trades: tuple[ibi.Trade, ...] = (),
     trades: tuple[ibi.Trade, ...] = (),
     fills: tuple[ibi.Fill, ...] = (),
 ) -> None:
@@ -386,8 +385,11 @@ def set_broker_state(
     )
     monkeypatch.setattr(controller.ib, "reqExecutionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(controller.ib, "positions", lambda: list(positions))
-    monkeypatch.setattr(controller.ib, "openTrades", lambda: list(open_trades))
-    monkeypatch.setattr(controller.ib, "trades", lambda: list(trades))
+    key = controller.ib.wrapper.orderKey
+    session = {
+        key(t.order.clientId, t.order.orderId, t.order.permId): t for t in trades
+    }
+    monkeypatch.setattr(controller.ib.wrapper, "trades", session)
     monkeypatch.setattr(controller.ib, "fills", lambda: list(fills))
 
 
@@ -2322,22 +2324,32 @@ async def test_completed_run_arms_restart_before_future_correction(
     assert controller._restart_before_correction
 
 
-@pytest.mark.asyncio
-async def test_unknown_broker_orders_are_cancelled_without_disabling_trading(
-    controller, trade, monkeypatch
+@pytest.mark.parametrize("policy", ["cancel", "restart", "fail"])
+async def test_unknown_working_order_blocks_bracket_recovery(
+    controller, monkeypatch, policy
 ):
-    cancelled = []
-    set_broker_state(controller, monkeypatch, open_trades=(trade,))
+    trade = FakeTrader().trade(ibi.Future(conId=1), ibi.MarketOrder("BUY", 1))
+    set_broker_state(controller, monkeypatch, trades=(trade,))
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        controller, "cancel", lambda broker_trade: cancelled.append(broker_trade)
+    cancel, brackets = Mock(), AsyncMock()
+    monkeypatch.setattr(controller, "cancel", cancel)
+    monkeypatch.setattr("haymaker.controller.sync_coordinator.sync_brackets", brackets)
+    controller.cancel_unknown_trades = policy != "fail"
+    coordinator = SyncCoordinator(
+        controller, restart_before_correction=policy == "restart"
     )
-    controller.cancel_unknown_trades = True
+    if policy == "fail":
+        with pytest.raises(SyncBrokenStateError, match="Unknown broker orders"):
+            await coordinator.run()
+    else:
+        assert not await coordinator.run()
+    brackets.assert_not_awaited()
+    assert coordinator.request_restart == (policy == "restart")
+    if policy != "cancel":
+        cancel.assert_not_called()
+        return
 
-    result = await SyncCoordinator(controller).run()
-
-    assert not result
-    assert cancelled == [trade]
+    cancel.assert_called_once_with(trade)
     set_broker_state(controller, monkeypatch)
     assert not await SyncCoordinator(controller).run()
     trade.orderStatus.status = ibi.OrderStatus.Cancelled
@@ -2348,70 +2360,6 @@ async def test_unknown_broker_orders_are_cancelled_without_disabling_trading(
 
 
 @pytest.mark.asyncio
-async def test_sync_coordinator_requests_restart_before_unknown_order_correction(
-    controller, trade, monkeypatch
-):
-    cancelled = []
-    set_broker_state(controller, monkeypatch, open_trades=(trade,))
-    monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        controller, "cancel", lambda broker_trade: cancelled.append(broker_trade)
-    )
-    controller.cancel_unknown_trades = True
-
-    coordinator = SyncCoordinator(controller, restart_before_correction=True)
-    result = await coordinator.run()
-
-    assert not result
-    assert coordinator.request_restart
-    assert cancelled == []
-
-
-@pytest.mark.asyncio
-async def test_unknown_broker_orders_can_be_left_active_by_config(
-    controller, trade, monkeypatch
-):
-    cancelled = []
-    bracket_checked = AsyncMock()
-    set_broker_state(controller, monkeypatch, open_trades=(trade,))
-    monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        controller, "cancel", lambda broker_trade: cancelled.append(broker_trade)
-    )
-    monkeypatch.setattr(
-        "haymaker.controller.sync_coordinator.sync_brackets",
-        bracket_checked,
-    )
-    controller.cancel_unknown_trades = False
-
-    with pytest.raises(SyncBrokenStateError, match="Unknown broker orders"):
-        await SyncCoordinator(controller).run()
-    assert cancelled == []
-    bracket_checked.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_unknown_broker_orders_skip_bracket_correction(
-    controller, trade, monkeypatch
-):
-    bracket_checked = AsyncMock()
-    set_broker_state(controller, monkeypatch, open_trades=(trade,))
-    monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
-    monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        "haymaker.controller.sync_coordinator.sync_brackets",
-        bracket_checked,
-    )
-    controller.cancel_unknown_trades = False
-    controller._restart_before_correction = False
-
-    result = await controller.sync()
-
-    assert result is SyncOutcome.FAILED
-    bracket_checked.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_open_trade_refresh_does_not_skip_bracket_sync(
     controller, trade, monkeypatch
 ):
@@ -2419,7 +2367,7 @@ async def test_open_trade_refresh_does_not_skip_bracket_sync(
     info = save_active_order(controller, old_trade)
     broker_trade = deepcopy(old_trade)
     selected = AsyncMock(return_value=True)
-    set_broker_state(controller, monkeypatch, open_trades=(broker_trade,))
+    set_broker_state(controller, monkeypatch, trades=(broker_trade,))
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         "haymaker.controller.sync_coordinator.sync_brackets",
@@ -2502,7 +2450,7 @@ async def test_sync_back_reports_offline_partial_fill_for_open_order(
         controller,
         monkeypatch,
         positions=(broker_position,),
-        open_trades=(broker_trade,),
+        trades=(broker_trade,),
         fills=(offline_fill,),
     )
     monkeypatch.setattr(
@@ -2580,7 +2528,7 @@ async def test_sync_rejects_conflicting_fill_history(controller, monkeypatch):
         controller,
         monkeypatch,
         positions=(broker_position,),
-        open_trades=(broker_trade,),
+        trades=(broker_trade,),
         fills=(conflicting,),
     )
     monkeypatch.setattr(
@@ -2591,6 +2539,13 @@ async def test_sync_rejects_conflicting_fill_history(controller, monkeypatch):
 
     with pytest.raises(SyncBrokenStateError, match="execution evidence"):
         await SyncCoordinator(controller).run()
+    info = controller.book.orders.by_id(77)
+    assert info.trade is saved_trade
+    assert (
+        info.executed_quantity
+        == controller.book.positions.filled_quantity(target_contract)
+        == 1
+    )
 
 
 @pytest.mark.asyncio

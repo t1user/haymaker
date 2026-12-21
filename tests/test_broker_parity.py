@@ -326,6 +326,9 @@ def test_amendment_cannot_change_fill_capacity(
     saved = OrderInfo.decode(order_saver.read()[0])
     assert saved.trade_log[-1].message == "Modify"
     assert saved.orderRef == "original" and saved.signed_total_quantity == 2
+    wrapper.openOrder(1, current.contract, amended, ibi.OrderState(status="Submitted"))
+    assert current.order.lmtPrice == 100
+    assert OrderInfo.decode(order_saver.read()[0]).trade.order.lmtPrice == 100
 
     wrapper.execDetails(-1, current.contract, fill(current, quantity=2).execution)
     wrapper.orderStatus(1, "Filled", 2, 0, 101, 101, 0, 101, 0, "")
@@ -654,7 +657,6 @@ def test_nq_zero_id_recovery_keeps_execution_ids(
     expected = deepcopy(item.execution)
     broker = Mock(spec=ibi.IB)
     broker.trades.return_value = [] if completed else [terminal]
-    broker.openTrades.return_value = []
     broker.fills.return_value = [item]
     sync = OrderSync(broker, book).run()
     if completed:
@@ -701,8 +703,8 @@ def test_sync_conflict_leaves_cached_and_saved_trades_untouched(
     candidate.fills.append(fill(candidate))
     fills = candidate.fills
     broker = Mock(spec=ibi.IB)
-    broker.trades.return_value = [original if completed else candidate]
-    broker.openTrades.return_value = broker.fills.return_value = []
+    broker.trades.return_value = [] if completed else [candidate]
+    broker.fills.return_value = []
     with pytest.raises(ValueError, match=field):
         sync = OrderSync(broker, book).run()
         sync.resolve_completed_trades([candidate])
@@ -1058,7 +1060,7 @@ async def test_missing_stop_survives_retries_and_restore(
         stops.append(stop)
     positions = [ibi.Position("test", stop.contract, -5, 100)]
     set_broker_state(
-        controller, monkeypatch, open_trades=(stops[0],), positions=tuple(positions)
+        controller, monkeypatch, trades=(stops[0],), positions=tuple(positions)
     )
     monkeypatch.setattr(
         runtime.ib, "reqPositionsAsync", AsyncMock(return_value=positions)
@@ -1114,13 +1116,10 @@ async def test_live_fill_invalidates_snapshot(controller_runtime, monkeypatch, d
     controller.sync_resync_delay = 0
     ib = runtime.ib
     positions = []
-    set_broker_state(controller, monkeypatch)
-    monkeypatch.setattr(ib, "positions", lambda: positions.copy())
-    monkeypatch.setattr(
-        ib,
-        "openTrades",
-        lambda: [current] if during == "brackets" and current.isActive() else [],
+    set_broker_state(
+        controller, monkeypatch, trades=(current,) if during == "brackets" else ()
     )
+    monkeypatch.setattr(ib, "positions", lambda: positions.copy())
 
     def deliver():
         current.orderStatus.status = "Filled"
@@ -1199,7 +1198,7 @@ async def test_coalesced_recovery_and_periodic_sync_are_write_free(
     runtime, controller, _ = controller_runtime
     current = trade()
     runtime.book.save_order(order_info(current))
-    set_broker_state(controller, monkeypatch, open_trades=(current,))
+    set_broker_state(controller, monkeypatch, trades=(current,))
     monkeypatch.setattr(runtime.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     before = runtime.book.mutation_number
     assert await controller.sync() is SyncOutcome.OK
@@ -1309,7 +1308,7 @@ def test_unfilled_completed_cancellation_can_retire(book):
     saved = trade()
     book.save_order(order_info(saved))
     broker = Mock(spec=ibi.IB)
-    broker.openTrades.return_value = broker.fills.return_value = []
+    broker.fills.return_value = []
     broker.trades.return_value = [completed_order(saved, "Cancelled")]
     assert not OrderSync(broker, book).run().is_error
     assert book.orders.by_id(saved.order.orderId) is None

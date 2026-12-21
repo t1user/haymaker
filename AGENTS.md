@@ -341,7 +341,12 @@ and distinguish pre-existing failures from regressions.
   executions are accounted for. Book owns positions and reconciliation compares
   them with IB per concrete Contract. A matching net cannot establish an
   order's status.
-  Keep the original Trade for audit and recovery of missed evidence. Use
+  Keep the original Trade for audit and recovery of missed evidence. Avoid
+  field snapshots. Record live updates through callbacks. In reconciliation
+  use one pass over `ib.trades()`. The open list filters the same handles.
+  Bind a fresh working handle without writing if no new evidence arrived.
+  A replay can supply a missing commission or reveal a conflicting execution.
+  Check distinct fills even if they share an execution ID. Use
   public library events and methods. Never intercept broker messages, patch
   the wrapper, synthesize status or require status quantities to agree at
   every callback. Before adding a broker check, identify the observed or
@@ -353,7 +358,8 @@ and distinguish pre-existing failures from regressions.
   aggregate Filled status. Handle disconnects and incomplete history in
   reconciliation. Completed Trades can lack status quantities and prices.
   A commission can update a cached Fill without emitting a live event.
-- Account synchronously on execution, status, modification and commission events.
+- Account synchronously on execution, open order, status, modification and
+  commission events.
   Eventkit schedules awaitable listeners separately and cannot catch their later
   exceptions through the event error handler. Keep broker work outside accounting.
   Validate resident identity and execution economics before rebinding. Disable
@@ -390,10 +396,12 @@ and distinguish pre-existing failures from regressions.
   order in one mutation. An orphaned intent requires broker review.
 - Queue Book mutations through one ordered critical DRAIN queue: order evidence
   precedes dependent state. Capture detached final documents on the loop.
-  Queue one operation per mutation. For multiple documents, prepare the slot,
-  apply absolute replacements and clear the matching slot last. Confirm on the
-  loop before drain completes. Only the latest required sequence confirms an
-  order. The first failure disables trading and stops dependent writes.
+  Order writes use the writer's revisions. Trade log timestamps have no role
+  in write ordering. Queue one operation per mutation. For multiple documents,
+  prepare the slot, apply absolute replacements and clear the matching slot
+  last. Confirm on the loop before drain completes. Only the latest required
+  sequence confirms an order. The first failure disables trading and stops
+  dependent writes.
 - Broker terminal status alone cannot retire an order. Compare restored orders
   with session evidence first. Check the highest verified quantity, normalized
   executions, actual fees and outstanding manual or roll dependencies. Queue

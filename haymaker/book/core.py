@@ -35,6 +35,7 @@ from .manual import ExecutionSafety, ManualClose
 from .orders import (
     EMERGENCY_CLOSE,
     OrderAttribution,
+    OrderFailure,
     OrderInfo,
     FillRecord,
     OrderStore,
@@ -556,27 +557,22 @@ class Book:
                     self.update_roll(replace(updated, updated_at=utc_now()))
         return info
 
-    @_operation
-    def record_order_failure(
-        self,
-        info: OrderInfo,
-        trade: ibi.Trade,
-        *,
-        rejection_code: int | None,
-        review_reason: str | None,
-        unsafe: bool,
-    ) -> None:
-        """Save Controller's decision before releasing any dependent work."""
-        self.orders._rebind(info, trade)
-        if rejection_code is not None and not info.rejected:
-            info.rejection_code = rejection_code
+    def _bind(
+        self, info: OrderInfo, trade: ibi.Trade, failure: OrderFailure | None
+    ) -> bool:
+        """Apply the outcome before saving any dependent order or position state."""
+        changed = self.orders._rebind(info, trade)
+        if failure is None:
+            return changed
+        if failure.rejection_code is not None and not info.rejected:
+            info.rejection_code = failure.rejection_code
             self.orders.register_rejection(info.execution_model_name)
             self._withdraw_target(info)
-        if review_reason:
-            info.review_reason = review_reason
-            if unsafe:
-                self.safety._fault(review_reason, trade, None)
-        self.save_order(info)
+        if failure.review_reason:
+            info.review_reason = failure.review_reason
+            if failure.unsafe:
+                self.safety._fault(failure.review_reason, trade, None)
+        return True
 
     def _withdraw_target(self, info: OrderInfo) -> None:
         """End this attempt while preserving newer decisions and any holding."""
@@ -605,28 +601,28 @@ class Book:
         info = self.orders.match_trade(trade)
         if info is None:
             return trade
-        self._rebind_known_trade(info, trade, during_sync=during_sync)
+        self.rebind_known_trade(info, trade, during_sync=during_sync)
         return None
 
     @_operation
-    def _rebind_known_trade(
-        self, info: OrderInfo, trade: ibi.Trade, *, during_sync: bool = False
+    def rebind_known_trade(
+        self,
+        info: OrderInfo,
+        trade: ibi.Trade,
+        *,
+        during_sync: bool = False,
+        failure: OrderFailure | None = None,
     ) -> None:
-        """Bind verified broker diagnostics independently of execution import."""
-        self.check_writable()
-        unchanged = (
-            during_sync
-            and info._unchanged_trade(info.trade)
-            and info._same_trade_facts(trade)
-        )
-        log_length = len(info.trade_log)
-        previous_required = info.required_quantity
-        self.orders._rebind(info, trade)
-        if (
-            not unchanged
-            or info.required_quantity != previous_required
-            or len(info.trade_log) != log_length
-        ):
+        """Bind a matched Trade, recording live callbacks and new session evidence.
+
+        Args:
+            info: Resident order verified by ``orders.match_trade``.
+            trade: Current broker handle for that order.
+            during_sync: Skip a periodic write if the lifecycle, identity, log and
+                required execution quantity are unchanged.
+            failure: Any newly identified refusal or unconfirmed outcome.
+        """
+        if self._bind(info, trade, failure) or not during_sync:
             self.save_order(info)
 
     def unbind_order_events(self, order_id: int, owner: object) -> None:
@@ -677,8 +673,6 @@ class Book:
             return "emergency"
         if reason := info._incomplete_reason():
             return reason
-        if not info._unchanged_trade(info.trade):
-            return "unconfirmed"
         for close in self.safety.pending():
             if info.orderId in close.exit_ids or (
                 close.order_id == info.orderId and not close.flat
@@ -1248,7 +1242,7 @@ class Book:
             and (info.trade.isDone() or trade.isDone())
             else ()
         )
-        records = info._merged_fills(outgoing)
+        records = info._merged_fills(trade, outgoing)
         key = info._fill_key(fill)
         new = key not in records or (
             bool(outgoing) and all(item.deduplication_key != key for item in info.fills)
@@ -1310,24 +1304,35 @@ class Book:
 
     @_operation
     def recover_terminal_executions(
-        self, info: OrderInfo, broker_fills: Sequence[ibi.Fill] = ()
+        self,
+        info: OrderInfo,
+        broker_fills: Sequence[ibi.Fill] = (),
+        *,
+        trade: ibi.Trade | None = None,
+        check_account: Callable[[str], None] | None = None,
+        failure: OrderFailure | None = None,
     ) -> bool:
-        """Recover terminal evidence with the affected owner.
+        """Validate all available executions before changing the binding or holding.
 
         Args:
-            info: The known terminal order, still bound to its current snapshot.
-            broker_fills: Additional evidence already available in the IB cache.
+            info: Resident order to reconcile, including working orders.
+            broker_fills: Session cache and requested execution history.
+            trade: Matched broker handle to bind in the same operation.
+            check_account: Verify each attributed execution against the session.
+            failure: Any newly identified failure on the matched Trade.
 
         Returns:
-            Whether normalized order evidence changed.
+            Whether normalized execution or commission evidence changed.
         """
-        if info.role == "UNKNOWN":
-            # A later rebind must not turn review evidence into a position.
-            return False
         candidates = (*info._rebind_candidates, *info.trade.fills, *broker_fills)
-        if not candidates:
+        if trade is not None and trade is not info.trade:
+            candidates += tuple(trade.fills)
+        if not candidates or info.role == "UNKNOWN":
+            if trade is not None:
+                self.rebind_known_trade(info, trade, during_sync=True, failure=failure)
             return False
-        recovered = self._recover_records(info, info._merged_fills(candidates))
+        records = info._merged_fills(trade or info.trade, candidates, check_account)
+        recovered = self._recover_records(info, records, trade=trade, failure=failure)
         info._rebind_candidates = ()
         info._rebind_source = None
         return recovered
@@ -1385,16 +1390,15 @@ class Book:
         records: dict[str, FillRecord],
         *,
         trade: ibi.Trade | None = None,
+        failure: OrderFailure | None = None,
         flex: bool = False,
         resolve: bool = False,
     ) -> bool:
         """Validate one merged batch before rebinding or changing any owner."""
         merged = tuple(records.values())
-        if (
-            not resolve
-            and merged == info.fills
-            and (trade is None or info._unchanged_trade(trade))
-        ):
+        if not resolve and merged == info.fills:
+            if trade is not None:
+                self.rebind_known_trade(info, trade, during_sync=True, failure=failure)
             return False
         # Both merges start with the resident records. Replacing a fee keeps
         # its key in place, so only the suffix can move the holding.
@@ -1408,8 +1412,7 @@ class Book:
             self._check_manual_fills(info, trade or info.trade, additions)
         bag_delta = self._bag_delta(info, merged) if additions else (0.0, 0.0)
         if trade is not None:
-            self.check_writable()
-            self.orders._rebind(info, trade)
+            self._bind(info, trade, failure)
         if flex:
             info._awaiting_positions = True
         if resolve:
@@ -1522,13 +1525,8 @@ class Book:
         previous = records.get(key)
         record = info._normalized_fill(trade, fill, previous)
         saved = previous or info.pending_commissions.get(key)
-        identity = info.permId, info.orderRef
-        info._accept_identity(trade)
-        if (
-            saved is not None
-            and saved.commission_report == report
-            and identity == (info.permId, info.orderRef)
-        ):
+        identified = info._accept_identity(trade)
+        if saved is not None and saved.commission_report == report and not identified:
             return False
         updated = replace(record, commission_report=replace(report))
         if previous is None:

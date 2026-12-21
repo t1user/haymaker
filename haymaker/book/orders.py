@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -81,6 +81,15 @@ def _execution_cost(fills: Sequence[FillRecord]) -> tuple[Decimal, Decimal]:
         shares += amount
         cost += amount * price
     return shares, cost
+
+
+@dataclass(frozen=True)
+class OrderFailure:
+    """Controller's decision to persist with the order and any recovered fills."""
+
+    rejection_code: int | None
+    review_reason: str | None
+    unsafe: bool
 
 
 class OrderIdentityError(ValueError):
@@ -396,10 +405,6 @@ class OrderInfo(OrderAttribution):
     clientId: int = field(init=False)
     permId: int = field(init=False)
     orderRef: str = field(init=False)
-    _persistence_priority: int = field(default=0, repr=False)
-    _saved_trade_facts: tuple[object, ...] | None = field(
-        default=None, init=False, repr=False
-    )
     _captured_log_length: int = field(default=0, init=False, repr=False)
     _rebind_candidates: tuple[ibi.Fill, ...] = field(default=(), init=False, repr=False)
     _rebind_source: ibi.Trade | None = field(default=None, init=False, repr=False)
@@ -746,27 +751,20 @@ class OrderInfo(OrderAttribution):
         ):
             raise OrderIdentityError(f"Conflicting account for orderId={self.orderId}")
 
-    def _accept_identity(self, trade: ibi.Trade) -> None:
+    def _accept_identity(self, trade: ibi.Trade) -> bool:
         """Retain the verified identity independently of broker diagnostics."""
         order = trade.order
         perm_id = _trade_perm_id(trade)
+        previous = self.permId, self.orderRef
         self.permId = self.permId or perm_id
         self.orderRef = self.orderRef or order.orderRef
+        return previous != (self.permId, self.orderRef)
 
     @property
     def active(self) -> bool:
         """Return whether IB reports this Trade as working."""
 
         return self.execution_resolution is None and self.trade.isActive()
-
-    @property
-    def priority(self) -> int:
-        """Return a monotonically useful order-status persistence priority."""
-
-        timestamp = max(
-            (entry.time for entry in self.trade.log), default=self.submitted_at
-        )
-        return max(self._persistence_priority, int(timestamp.timestamp() * 1000))
 
     @property
     def executed_quantity(self) -> float:
@@ -797,43 +795,6 @@ class OrderInfo(OrderAttribution):
             Decimal(str(self.working_size)) - Decimal(str(self.executed_quantity))
         )
         return remaining if self.signed_total_quantity > 0 else -remaining
-
-    def _unchanged_trade(self, trade: ibi.Trade) -> bool:
-        """Check evidence that may arrive with an otherwise duplicate callback."""
-        return (
-            self.trade is trade
-            and self._same_trade_facts(trade)
-            and self._captured_log_length == len(trade.log)
-        )
-
-    @staticmethod
-    def _trade_facts(trade: ibi.Trade) -> tuple[object, ...]:
-        order, status = trade.order, trade.orderStatus
-        return (
-            _trade_order_id(trade),
-            _trade_perm_id(trade),
-            order.orderRef,
-            order.account,
-            trade.contract.conId,
-            trade.contract.secType,
-            status.status,
-            status.filled,
-            status.remaining,
-            status.avgFillPrice,
-            order.action,
-            order.totalQuantity,
-            order.filledQuantity,
-            order.orderType,
-            order.ocaGroup,
-            order.ocaType,
-            order.tif,
-            order.outsideRth,
-            order.lmtPrice,
-            order.auxPrice,
-        )
-
-    def _same_trade_facts(self, trade: ibi.Trade) -> bool:
-        return self._saved_trade_facts == self._trade_facts(trade)
 
     def valid_fill(self, trade: ibi.Trade, fill: ibi.Fill) -> bool:
         """Check fill identity using the resident order ID and permanent ID."""
@@ -867,7 +828,7 @@ class OrderInfo(OrderAttribution):
         self, trade: ibi.Trade, fill: ibi.Fill, previous: FillRecord | None
     ) -> FillRecord:
         """Check execution economics before accepting a replay or an early fee."""
-        key = self._fill_key(fill)
+        key = previous.deduplication_key if previous else self._fill_key(fill)
         if (
             not isinstance(self.trade.contract, ibi.Bag)
             and fill.contract != self.trade.contract
@@ -892,6 +853,17 @@ class OrderInfo(OrderAttribution):
             raise OrderIdentityError(
                 f"Conflicting execution account for order {self.orderId}"
             )
+        if (
+            previous is not None
+            and previous.source == "api"
+            and (
+                previous.commission_report is not None
+                or not fill.commissionReport.execId
+            )
+        ):
+            # A replay can conflict or complete a fee. Only new evidence needs
+            # a detached record after the economics and account checks above.
+            return previous
         record = FillRecord.from_fill(trade, fill, deduplication_key=key)
         if previous is not None:
             if previous.source == "flex":
@@ -915,13 +887,23 @@ class OrderInfo(OrderAttribution):
         """Index the ordered evidence for one merge without retaining a second ledger."""
         return {r.deduplication_key: r for r in self.fills}
 
-    def _merged_fills(self, extra_fills: Sequence[ibi.Fill]) -> dict[str, FillRecord]:
+    def _merged_fills(
+        self,
+        trade: ibi.Trade,
+        extra_fills: Sequence[ibi.Fill],
+        check_account: Callable[[str], None] | None = None,
+    ) -> dict[str, FillRecord]:
         """Update existing evidence in place in the copy, appending only new keys."""
         records = self._fill_records()
-        for fill in extra_fills:
-            if self.valid_fill(self.trade, fill):
-                key = self._fill_key(fill)
-                records[key] = self._normalized_fill(self.trade, fill, records.get(key))
+        # Trade.fills, IB.fills() and the history response can share a Fill.
+        # Distinct objects with the same execId must still be compared.
+        for fill in {id(f): f for f in extra_fills}.values():
+            if not self.valid_fill(trade, fill):
+                continue
+            if check_account is not None:
+                check_account(fill.execution.acctNumber)
+            key = self._fill_key(fill)
+            records[key] = self._normalized_fill(trade, fill, records.get(key))
         return records
 
     def _execution_totals(
@@ -955,7 +937,6 @@ class OrderInfo(OrderAttribution):
         """Return the complete order document stored by Book."""
 
         self._capture_trade_log()
-        self._saved_trade_facts = self._trade_facts(self.trade)
         params = dict(self.params)
         if self.role in {"OPEN", "CLOSE"} and isinstance(
             params.get("metadata"), Mapping
@@ -999,7 +980,6 @@ class OrderInfo(OrderAttribution):
                 self.report_ready_at.isoformat() if self.report_ready_at else None
             ),
             "active": self.active,
-            "priority": self.priority,
         }
 
     @classmethod
@@ -1073,7 +1053,6 @@ class OrderInfo(OrderAttribution):
                 if data["report_ready_at"]
                 else None
             ),
-            _persistence_priority=int(data.get("priority", 0)),
         )
         info.orderId = data["orderId"]
         info.clientId = data["clientId"]
@@ -1102,7 +1081,6 @@ class OrderInfo(OrderAttribution):
                     f"Order {info.orderId} has ambiguous submitted quantity or side"
                 ) from exc
         info._accept_identity(trade)
-        info._saved_trade_facts = info._trade_facts(trade)
         info.terminated = data["terminated"]
         info._awaiting_positions = any(r.flex for r in info.fills)
         # Do not resubmit all completed history after a cold start.
@@ -1143,7 +1121,6 @@ class OrderStore:
             )
         info._accept_identity(info.trade)
         info.retain_required_quantity(info.recorded_quantity())
-        info._persistence_priority = info.priority
         if (
             info.report_ready_at is None
             and info.trade.isDone()
@@ -1215,29 +1192,38 @@ class OrderStore:
             )
         return info
 
-    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
-        """Bind a verified Trade without changing the saved key or executions."""
+    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> bool:
+        """Bind a verified Trade and report new recovery or audit evidence."""
         observed = info.observe_trade(trade)
-        if info.trade is not trade and info.signed_total_quantity:
-            info.retain_required_quantity(info.recorded_quantity(), observed)
-        else:
-            info.retain_required_quantity(observed)
-        info._accept_identity(trade)
-        # Recovered Trades can have shorter logs. Their newer evidence must not
-        # lose MongoSaver's priority comparison against the prior document.
-        info._persistence_priority = info.priority
-        if info.trade is not trade:
-            unseen = info._unaccounted_fills(info.trade)
-            if unseen and info._rebind_source is None:
-                # Keep the existing raw diagnostic evidence through a crash
-                # until the normalized execution write replaces it.
-                info._rebind_source = info.trade
-            info._rebind_candidates += unseen
-            info._disconnect()
-            info._capture_rebound_log(trade)
-            del self._bound[id(info.trade)]
-            info.trade = trade
-            self._bound[id(trade)] = info
+        if trade is not info.trade:
+            observed = max(observed, info.recorded_quantity())
+        stronger = info.retain_required_quantity(observed)
+        identified = info._accept_identity(trade)
+        if trade is info.trade:
+            return stronger or identified or len(trade.log) > info._captured_log_length
+
+        # Reconnect can replace every working handle without adding evidence.
+        # Binding the new handle in memory is sufficient until a callback or
+        # a change in lifecycle, identity, executions or log supplies a write.
+        lifecycle_changed = info.trade.isDone() != trade.isDone()
+        log_length = len(info.trade_log)
+        unseen = info._unaccounted_fills(info.trade)
+        if unseen and info._rebind_source is None:
+            # Keep raw evidence through a crash until the execution write lands.
+            info._rebind_source = info.trade
+        info._rebind_candidates += unseen
+        info._disconnect()
+        info._capture_rebound_log(trade)
+        del self._bound[id(info.trade)]
+        info.trade = trade
+        self._bound[id(trade)] = info
+        return (
+            stronger
+            or identified
+            or lifecycle_changed
+            or bool(unseen)
+            or (len(info.trade_log) != log_length)
+        )
 
     def by_id(self, order_id: int, *, active_only: bool = False) -> OrderInfo | None:
         """Look up an order by actual broker orderId."""

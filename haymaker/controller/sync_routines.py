@@ -15,13 +15,13 @@ from haymaker.book.positions import sum_quantities
 from haymaker.components.messages import StandardOrderRole
 from haymaker.misc import fill_matches_trade
 
-from .order_events import bind_status
+from .order_events import order_failure
 
 log = logging.getLogger(__name__)
 
 
 class OrderSync:
-    """Compare resident orders with one snapshot of broker session evidence."""
+    """Compare resident orders with the session Trades and available executions."""
 
     def __init__(
         self,
@@ -32,31 +32,15 @@ class OrderSync:
         history: Iterable[ibi.Fill] = (),
     ) -> None:
         self.book = book
-        self.account = account
+        self.account = account or ""
         self.unknown: list[ibi.Trade] = []
         self.done: list[ibi.Trade] = []
         self.unresolved: list[ibi.Trade] = []
         self.recovered_fills = False
         self.terminal_gaps: list[str] = []
         self.open_ids: set[int] = set()
-        self._session: dict[int, ibi.Trade] = {}
         self._fills: dict[int, list[ibi.Fill]] = defaultdict(list)
-        self._observed_quantities: dict[int, list[float]] = defaultdict(list)
-        self._open: list[tuple[OrderInfo, ibi.Trade]] = []
-        for trade in ib.openTrades():
-            info = self._observe(trade)
-            if info is None or info.role == StandardOrderRole.UNKNOWN:
-                self.unknown.append(trade)
-            else:
-                if info.execution_resolution:
-                    raise ValueError("Previously resolved order is still working")
-                self._open.append((info, trade))
-            if info is not None:
-                self.open_ids.add(info.orderId)
-        for trade in ib.trades():
-            info = self._observe(trade)
-            if info is not None:
-                self._session[info.orderId] = trade
+        self._session = self._collect(ib.trades())
         for fill in chain(ib.fills(), history):
             execution = fill.execution
             candidate = book.orders.by_perm_id(execution.permId)
@@ -68,7 +52,6 @@ class OrderSync:
                 accepted_perm_id=candidate.permId,
                 accepted_order_id=candidate.orderId,
             ):
-                self._check_account(execution.acctNumber)
                 self._fills[candidate.orderId].append(fill)
 
     def _check_account(self, account: str) -> None:
@@ -77,95 +60,90 @@ class OrderSync:
                 raise ValueError("Conflicting account in broker order history")
             self.account = account
 
-    def _observe(self, trade: ibi.Trade) -> OrderInfo | None:
-        info = self.book.orders.match_trade(trade)
-        if info is not None:
-            self._check_account(trade.order.account)
-            key = info.orderId
-            observed = info.observe_trade(trade)
-            if observed > info.required_quantity:
-                self._observed_quantities[key].append(observed)
-            if trade is not info.trade:
-                self._fills[key].extend(trade.fills)
-        return info
+    def _collect(
+        self, trades: Iterable[ibi.Trade], *, completed: bool = False
+    ) -> dict[int, list[ibi.Trade]]:
+        """Match every handle before changing any binding."""
+        known: dict[int, list[ibi.Trade]] = defaultdict(list)
+        for trade in trades:
+            working = not trade.isDone()
+            if completed and working:
+                continue
+            info = self.book.orders.match_trade(trade)
+            if working or info is not None:
+                self._check_account(trade.order.account)
+            if working:
+                if info is None or info.role == StandardOrderRole.UNKNOWN:
+                    self.unknown.append(trade)
+                elif info.execution_resolution:
+                    raise ValueError("Previously resolved order is still working")
+                if info is not None:
+                    self.open_ids.add(info.orderId)
+                    known[info.orderId].insert(0, trade)
+            elif info is not None:
+                known[info.orderId].append(trade)
+        return known
 
     def run(self) -> Self:
-        """Rebind verified Trades and account only resident executions."""
+        """Bind the session handle once and import executions for resident orders."""
         self.book.compare_session()
         for info in self.book.orders.query():
-            self.book.orders.match_trade(info.trade)
-            self._check_account(info.trade.order.account)
-            if info.trade.isDone():
-                self._rebind(info, info.trade)
-        for info, trade in self._open:
-            self._rebind(info, trade)
-        self.handle_inactive_trades()
-        self.recover_terminal_orders()
-        self.book.session_compared()
+            matches = self._session.get(info.orderId, [])
+            current = matches[0] if matches else info.trade
+            if all(t is not info.trade for t in matches):
+                self.book.orders.match_trade(info.trade)
+                self._check_account(info.trade.order.account)
+            self._recover(info, current, matches)
+        self._finish()
         return self
 
-    def handle_inactive_trades(self) -> None:
-        """Keep missing orders unresolved until terminal evidence arrives."""
-        for info in self.book.orders.query():
-            if info.orderId in self.open_ids or info.terminal:
-                continue
-            current = self._session.get(info.orderId)
-            if current is not None and current.isDone():
-                self._bind_terminal(info, current)
-            if not info.terminal:
-                self.unresolved.append(info.trade)
-
-    def _rebind(self, info: OrderInfo, trade: ibi.Trade) -> None:
-        if trade is not info.trade:
-            self._fills[info.orderId].extend(info.trade.fills)
-        bind_status(self.book, info, trade, during_sync=True)
-
-    def _bind_terminal(self, info: OrderInfo, terminal: ibi.Trade) -> None:
-        self._rebind(info, terminal)
-        if info.terminal:
-            self.done.append(terminal)
+    def _recover(
+        self,
+        info: OrderInfo,
+        binding: ibi.Trade | None,
+        matches: list[ibi.Trade],
+    ) -> None:
+        was_terminal = info.terminal
+        received = len(info.fills)
+        fills = self._fills.pop(info.orderId, [])
+        # History can add evidence without superseding the live binding.
+        required = 0.0
+        for other in matches:
+            if other is not binding and other is not info.trade:
+                required = max(required, info.observe_trade(other))
+                fills.extend(other.fills)
+        self.book.recover_terminal_executions(
+            info,
+            fills,
+            trade=binding,
+            check_account=self._check_account,
+            failure=order_failure(info, binding) if binding is not None else None,
+        )
+        if required and info.retain_required_quantity(required):
+            self.book.save_order(info)
+        if not was_terminal and info.terminal:
+            self.done.append(info.trade)
+        if len(info.fills) > received:
+            self.recovered_fills = True
 
     def resolve_completed_trades(self, completed: list[ibi.Trade]) -> None:
-        """Validate completed orders before binding any replacement Trade."""
+        """Import completed history without replacing a working session handle."""
+        known = self._collect(completed, completed=True)
         self.book.compare_session()
-        known = {}
-        for trade in completed:
-            if trade.isDone() and (info := self._observe(trade)) is not None:
-                known[info.orderId] = trade
-        for trade in tuple(self.unresolved):
-            info = self.book.orders.match_trade(trade)
-            if info is None:
-                raise ValueError("Unresolved Trade lost its Book identity")
-            terminal = known.get(info.orderId)
-            if terminal is not None:
-                self._bind_terminal(info, terminal)
-                if info.terminal:
-                    self.unresolved.remove(trade)
-        self.recover_terminal_orders()
-        self.book.session_compared()
+        for info in self.book.orders.query():
+            matches = known.get(info.orderId)
+            if matches:
+                bind = not info.terminal and info.orderId not in self.open_ids
+                self._recover(info, matches[0] if bind else None, matches)
+        self._finish()
 
-    def recover_terminal_orders(self) -> None:
-        """Keep the highest verified expectation even across status regressions."""
+    def _finish(self) -> None:
+        self.unresolved.clear()
         self.terminal_gaps.clear()
         for info in self.book.orders.query():
             key = info.orderId
-            fills = self._fills[key]
-            for fill in (*info._rebind_candidates, *info.trade.fills, *fills):
-                if fill_matches_trade(
-                    info.trade,
-                    fill,
-                    accepted_perm_id=info.permId,
-                    accepted_order_id=info.orderId,
-                ):
-                    self._check_account(fill.execution.acctNumber)
-            if info.retain_required_quantity(
-                info.recorded_quantity(), *self._observed_quantities.pop(key, ())
-            ):
-                self.book.save_order(info)
-            received = len(info.fills)
-            self.book.recover_terminal_executions(info, fills)
-            if len(info.fills) > received:
-                self.recovered_fills = True
+            if key not in self.open_ids and not info.terminal:
+                self.unresolved.append(info.trade)
             if info.execution_gap():
                 self.terminal_gaps.append(
                     f"Order execution evidence incomplete: orderId={key} "
@@ -175,6 +153,7 @@ class OrderSync:
             elif info.discrepancy and (info.terminal or key in self.open_ids):
                 info.discrepancy = None
                 self.book.save_order(info)
+        self.book.session_compared()
 
     @property
     def is_error(self) -> bool:

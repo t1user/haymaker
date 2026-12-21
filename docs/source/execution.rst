@@ -1209,9 +1209,12 @@ loading the owners. Neither startup nor ordinary position queries replay fills.
 
 Injected ``AbstractBaseSaver`` backends must raise on failure and return aware
 UTC datetimes. Startup repairs complete before the runtime loop starts.
-Rebinding preserves old broker IDs and persistence priority; late commissions
-remain durable even without blotter output. Book performs no broker calls or
-Portfolio allocation.
+Rebinding preserves accepted broker IDs. The writer orders changes by revision
+so a shorter Trade log after reconnect cannot suppress a fill or a late fee.
+Existing orders with a legacy ``priority`` field remain readable. The next
+replacement drops that field. Restore the pre-cutover backup if rolling back
+to a build whose order writer requires it. Book saves late commissions even
+without blotter output. Book performs no broker calls or Portfolio allocation.
 
 Book saves a diagnostic Trade alongside the authoritative execution and
 commission evidence in ``OrderInfo.fills``. When rebinding would discard an

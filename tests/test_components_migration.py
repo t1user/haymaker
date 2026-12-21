@@ -462,6 +462,9 @@ def test_migration_apply_is_idempotent_and_reports_target_counts():
         apply=True,
         source_stopped=True,
     )
+    orders = client["fresh"]["orders"].documents
+    assert all("priority" not in row for row in orders)
+    orders[0]["priority"] = 100  # An earlier conversion copied the legacy field.
     second = migrate(
         client,
         source_database="legacy",

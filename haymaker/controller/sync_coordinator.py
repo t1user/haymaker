@@ -170,9 +170,7 @@ class SyncCoordinator:
             return False
         if self.controller.comparison_interrupted() is not None:
             return False
-        changed = before != book.mutation_number
-        self.controller.verify_broker_account(position_snapshot.positions)
-        if changed:
+        if before != book.mutation_number:
             self.needs_snapshot = True
             return False
         if position_snapshot.status is BrokerPositionStatus.SNAPSHOT_DISAGREEMENT:
@@ -185,6 +183,10 @@ class SyncCoordinator:
                 self.controller._broker_account,
                 history=self.requests.executions or (),
             )
+            self.controller.verify_broker_account(
+                position_snapshot.positions, session_account=order_sync.account
+            )
+            order_sync.account = self.controller._broker_account or ""
             order_sync.run()
             if order_sync.unresolved:
                 self.handle_error_trades(order_sync, position_snapshot.positions)

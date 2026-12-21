@@ -109,15 +109,16 @@ The research package is intentionally separate from live execution. It works dir
   execution verification, fill and commission event processing, Trade
   rebinding, futures-roll scheduling/discovery/recovery coordination, emergency
   modes, and broker message handling.
-  Controller reserves each adjustment by order ID. After accounting for
-  terminal status it defers one settlement check for all registered owners.
-  Successful sync also checks waiting owners when recovery supplied the
-  evidence. The signal roll executor watches exit status and execution
-  events separately. BAG completion retains its own callbacks.
-  OrderSync sends cached fills for resident orders to
-  `Book.recover_terminal_executions`. Only live callbacks can admit manual
-  orders. Sync requests fresh positions after recovering executions, retries
-  stale comparisons and fails unexplained position mismatches by default.
+  Controller reserves adjustments and roll BAGs by order ID. It resumes the
+  registered owners after the Trade is done and Book has accounted for the
+  executions. Successful sync also checks waiting owners. Signal roll
+  executors watch exit status and execution events separately.
+  OrderSync classifies working and completed orders from the session Trades.
+  `Book.recover_terminal_executions` checks the outgoing and current Trades,
+  session fills and requested execution history before changing the binding.
+  Only live callbacks can admit manual orders. Sync requests fresh positions
+  after recovering executions, retries stale comparisons and fails unexplained
+  position mismatches by default.
   `position_mismatch_policy: correct` opts into inferred corrections, with
   supervisor-owned recovery before correction where required.
   Whole sync cycles are serialized. Accounting callbacks remain active during

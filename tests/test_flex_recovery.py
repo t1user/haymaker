@@ -79,7 +79,7 @@ def missing(controller_runtime, monkeypatch):
         stops.append(stop)
     positions = [ibi.Position("test", stop.contract, -5, 100)]
     set_broker_state(
-        controller, monkeypatch, open_trades=(stops[0],), positions=tuple(positions)
+        controller, monkeypatch, trades=(stops[0],), positions=tuple(positions)
     )
     monkeypatch.setattr(
         runtime.ib, "reqPositionsAsync", AsyncMock(return_value=positions)

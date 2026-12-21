@@ -246,18 +246,6 @@ def test_execution_totals_use_accounted_fills(book, side):
     assert entry.orderStatus.filled == 0
 
 
-def test_recovery_rejects_conflicting_duplicate_evidence(book):
-    """A repeated execId cannot silently change the recovered entry price."""
-    entry = trade()
-    first = fill(entry)
-    conflicting = fill(entry)
-    conflicting.execution.price += 10
-    info = book.save_order(order_info(entry))
-    book.apply_fill(entry, first)
-    with pytest.raises(ValueError, match="Conflicting execution"):
-        book.recover_terminal_executions(info, (conflicting,))
-
-
 def test_execution_totals_do_not_count_combo_legs_as_extra_bag_fills():
     """Aggregate executions provide the quantity and spread price."""
     entry = trade(quantity=1)

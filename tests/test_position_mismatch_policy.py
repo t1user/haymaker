@@ -86,7 +86,7 @@ async def test_fail_preserves_accounting_and_blocks_recovery(
         orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted),
     )
     set_broker_state(
-        controller, monkeypatch, open_trades=(unknown,) if unknown_order else ()
+        controller, monkeypatch, trades=(unknown,) if unknown_order else ()
     )
     monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
@@ -233,7 +233,7 @@ async def test_active_work_defers_decision_until_it_settles(
     else:
         positions = [ibi.Position("test", held, 4, 100)]
     set_broker_state(
-        controller, monkeypatch, open_trades=(working,), positions=tuple(positions)
+        controller, monkeypatch, trades=(working,), positions=tuple(positions)
     )
     monkeypatch.setattr(
         controller.ib, "reqPositionsAsync", AsyncMock(return_value=positions)

@@ -37,7 +37,7 @@ from haymaker.supervisor.codes import SUPERVISOR_OWNED_BROKER_CODES
 from haymaker.trader import Trader
 
 from .future_roller import FutureRoller
-from .order_events import bind_status, record_failure, submission_rejected
+from .order_events import order_failure, submission_rejected
 from .reset import EmergencyReset, Reset
 from .sync_brackets import MissingBracketsPolicy
 from ..flex import FlexClient
@@ -215,6 +215,7 @@ class Controller(Atom):
             )
         self.ib.execDetailsEvent.connect(self.onExecDetailsEvent, self._log_event_error)
         self.ib.newOrderEvent.connect(self.onNewOrderEvent, self._log_event_error)
+        self.ib.openOrderEvent.connect(self.onOpenOrderEvent, self._log_event_error)
         self.ib.orderModifyEvent.connect(self.onOrderModifyEvent, self._log_event_error)
         self.ib.orderStatusEvent.connect(self.onOrderStatusEvent, self._log_event_error)
         self.ib.orderStatusEvent.connect(self.log_order_status, self._log_event_error)
@@ -355,14 +356,21 @@ class Controller(Atom):
         self._broker_ready = False
 
     def verify_broker_account(
-        self, positions: tuple[ibi.Position, ...], fills: list[ibi.Fill] | None = None
+        self,
+        positions: tuple[ibi.Position, ...],
+        fills: list[ibi.Fill] | None = None,
+        *,
+        session_account: str | None = None,
     ) -> None:
         """Enforce the process's single account across reconnects and resident orders."""
         accounts = set(self.ib.managedAccounts())
         accounts.update(fill.execution.acctNumber for fill in fills or ())
         accounts.update(close.account for close in self.book.safety.pending())
         accounts.update(position.account for position in positions)
-        accounts.update(trade.order.account for trade in self.ib.openTrades())
+        if session_account is None:
+            accounts.update(trade.order.account for trade in self.ib.openTrades())
+        else:
+            accounts.add(session_account)
         accounts.update(info.trade.order.account for info in self.book.orders.query())
         if self._broker_account is not None:
             accounts.add(self._broker_account)
@@ -1141,7 +1149,9 @@ class Controller(Atom):
                     raise OrderIdentityError(
                         f"Conflicting account for orderId={info.orderId}"
                     )
-                bind_status(self.book, info, trade, during_sync=False)
+                self.book.rebind_known_trade(
+                    info, trade, failure=order_failure(info, trade)
+                )
                 if reason := self.book.safety.review_reason:
                     self.disable_trading(reason)
         except OrderIdentityError as exc:
@@ -1181,6 +1191,10 @@ class Controller(Atom):
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
                 self.check_manual_status(info)
+
+    def onOpenOrderEvent(self, trade: ibi.Trade) -> None:
+        """Record updates ib_insync applies to an existing Order in place."""
+        self.onOrderStatusEvent(trade)
 
     def onOrderModifyEvent(self, trade: ibi.Trade) -> None:
         """Retain IB's local Modify log entry before acknowledgement."""
@@ -1802,9 +1816,12 @@ class Controller(Atom):
         order = info.trade.order if info is not None else ""
         context = f"{contract=}, {model_name} | {role} | {order}"
         if submission_rejected(errorCode, errorString):
-            if info and record_failure(
-                self.book, info, info.trade, code=errorCode, message=errorString
+            if info and (
+                failure := order_failure(
+                    info, info.trade, code=errorCode, message=errorString
+                )
             ):
+                self.book.rebind_known_trade(info, info.trade, failure=failure)
                 if reason := self.book.safety.review_reason:
                     self.disable_trading(reason)
             if errorCode == 202:

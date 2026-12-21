@@ -160,7 +160,7 @@ async def test_all_owners_persist_evidence_before_holdings(
 
 
 def test_recovered_shorter_trade_log_cannot_drop_new_fill_evidence(state_saver):
-    """Mongo's status priority must not suppress newer callback evidence."""
+    """A shorter broker log after reconnect still allows fills and fees to persist."""
     saver = MongoSaver(
         "orders", query_key="orderId", client=mongomock.MongoClient(), tz_aware=True
     )

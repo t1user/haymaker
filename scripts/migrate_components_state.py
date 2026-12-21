@@ -219,7 +219,6 @@ def convert_order(
         "execution_resolution": None,
         "report_ready_at": None,
         "active": bool(document.get("active", trade.isActive())),
-        "priority": document.get("priority", 0),
         "revision": migration["migration_key"],
         **migration,
     }
@@ -826,6 +825,9 @@ class _Plan:
                     )
                 wanted = BSON(expected[0]).decode(codec_options=UTC_CODEC)
                 wanted["source_fingerprint"] = self.digest
+                if name == "orders":
+                    # Earlier conversions also copied a Trade log timestamp priority.
+                    actual.pop("priority", None)
                 if name == "state" and identity == "book:current":
                     marker = actual
                     if actual == self.incomplete:
