@@ -884,78 +884,6 @@ async def test_manual_trade_has_explicit_role_and_source_attribution(
     assert info.position_id == "position"
 
 
-@pytest.mark.asyncio
-async def test_commission_report_uses_book_owned_blotter(controller_runtime):
-    runtime, controller, _ = controller_runtime
-
-    blotter = Mock()
-    runtime.book.blotter = blotter
-    trade = controller.trade(
-        contract(),
-        ibi.MarketOrder("BUY", 1),
-        role=StandardOrderRole.OPEN,
-        execution_model_name="brackets",
-        signal_key="alpha",
-        position_id="position",
-    )
-    report = ibi.CommissionReport(execId="exec-1", commission=1)
-    execution = fill(trade)
-    controller.onExecDetailsEvent(trade, execution)
-    trade.orderStatus.status = ibi.OrderStatus.Filled
-
-    controller.onCommissionReport(trade, execution, report)
-
-    blotter.log_trade.assert_called_once()
-    info = blotter.log_trade.call_args.args[0]
-    assert info.signal_key == "alpha"
-    assert info.position_id == "position"
-    assert info.role == StandardOrderRole.OPEN
-
-
-@pytest.mark.asyncio
-async def test_commission_report_persists_without_blotter(controller_runtime):
-    """Commission evidence remains durable when reporting is disabled."""
-
-    runtime, controller, _ = controller_runtime
-    assert runtime.book.blotter is None
-    assert len(controller.ib.commissionReportEvent) == 1
-    trade = controller.trade(
-        contract(),
-        ibi.MarketOrder("BUY", 1),
-        role=StandardOrderRole.OPEN,
-        execution_model_name="brackets",
-        signal_key="alpha",
-        position_id="position",
-    )
-    execution = fill(trade)
-    controller.onExecDetailsEvent(trade, execution)
-    report = ibi.CommissionReport(execId="exec-1", commission=1.25)
-
-    controller.onCommissionReport(trade, execution, report)
-
-    info = runtime.book.orders.by_id(trade.order.orderId)
-    assert info.fills[0].commission_report == report
-
-
-@pytest.mark.asyncio
-async def test_commission_report_skips_unknown_zero_order_id(
-    controller_runtime, caplog
-):
-    runtime, controller, _ = controller_runtime
-    trade = ibi.Trade(
-        contract=contract(),
-        order=ibi.Order(orderId=0, totalQuantity=1),
-    )
-    report = ibi.CommissionReport(execId="exec-1")
-    execution = fill(trade)
-
-    with caplog.at_level(logging.DEBUG):
-        controller.onCommissionReport(trade, execution, report)
-
-    assert runtime.book.orders.by_id(0) is None
-    assert runtime.book.blotter is None
-
-
 def test_close_position_for_signal_logs_fill(controller_runtime, caplog):
     runtime, controller, trader = controller_runtime
     runtime.book._update_signal_state(
@@ -2867,9 +2795,13 @@ async def test_reconciliation_requested_during_discovery(
     assert calls == ["sync", "roll", "sync"]
 
 
-async def test_commission_evaluation_tracks_new_evidence(controller_runtime):
+@pytest.mark.parametrize("reporting", [True, False])
+async def test_commission_completes_accounting_with_or_without_blotter(
+    controller_runtime, order_saver, reporting
+):
     runtime, controller, _ = controller_runtime
-    runtime.book.blotter = Mock()
+    if reporting:
+        runtime.book.blotter = Mock()
     trade = controller.trade(
         contract(),
         ibi.MarketOrder("BUY", 1),
@@ -2884,18 +2816,19 @@ async def test_commission_evaluation_tracks_new_evidence(controller_runtime):
     trade.orderStatus.status = ibi.OrderStatus.Filled
     controller.onOrderStatusEvent(trade)
     info = runtime.book.orders.by_id(trade.order.orderId)
-    assert info._incomplete_reason() == "commission"
-    controller.check_commission_completion(info)
     assert controller.outstanding_commissions()[0] == 1
     assert info.report_ready_at is None
-    controller.onCommissionReport(
-        trade, execution, ibi.CommissionReport(execId="exec-1", commission=1)
-    )
-    assert info._incomplete_reason() is None
-    controller.check_commission_completion(info)
+    report = ibi.CommissionReport(execId="exec-1", commission=1.25)
+    runtime.ib.commissionReportEvent.emit(trade, execution, report)
     assert controller.outstanding_commissions()[0] == 0
-    assert info.report_ready_at is not None
-    runtime.book.blotter.log_trade.assert_called_once()
+    assert info.terminated
+    saved = OrderInfo.decode(order_saver.read({"orderId": info.orderId})[0])
+    assert saved.report_ready_at == info.report_ready_at is not None
+    assert saved.fills[0].commission_report == report
+    if reporting:
+        runtime.book.blotter.log_trade.assert_called_once_with(info)
+        assert info.signal_key == "alpha" and info.position_id == "position"
+        assert info.role == StandardOrderRole.OPEN
 
 
 @pytest.mark.parametrize("suspend", [False, True])

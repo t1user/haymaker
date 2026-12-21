@@ -130,6 +130,8 @@ async def test_exact_stop(missing, overlap, order_saver, state_saver):
         Decimal("4.02"),
     ]
     assert archived.fills[1].commission_report is None
+    assert archived.commission_status().wait is None
+    assert not archived.commission_status().reports and archived.report_ready_at is None
     assert (
         archived.fills[1].source == "flex" and not archived.fills[1].execution.orderId
     )

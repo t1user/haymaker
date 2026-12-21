@@ -9,17 +9,20 @@ from collections import UserDict
 from dataclasses import fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import ib_insync as ibi
 import pandas as pd
+
+if TYPE_CHECKING:
+    from .book.orders import FillRecord
 
 log = logging.getLogger(__name__)
 
 
 def fill_matches_trade(
     trade: ibi.Trade,
-    fill: ibi.Fill,
+    fill: ibi.Fill | FillRecord,
     *,
     accepted_perm_id: int = 0,
     accepted_order_id: int = 0,
@@ -42,7 +45,7 @@ def fill_matches_trade(
 
 def valid_trade_fill(
     trade: ibi.Trade,
-    fill: ibi.Fill,
+    fill: ibi.Fill | FillRecord,
     *,
     accepted_perm_id: int = 0,
     accepted_order_id: int = 0,

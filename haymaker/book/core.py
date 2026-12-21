@@ -40,6 +40,7 @@ from .orders import (
     FillRecord,
     OrderStore,
     fill_direction,
+    valid_commission,
 )
 from .positions import (
     SignalExecutionState,
@@ -1516,10 +1517,15 @@ class Book:
             return False
         if not isinstance(report, ibi.CommissionReport):
             raise TypeError("report must be an ib_insync.CommissionReport")
-        if not report.execId or report.execId != fill.execution.execId:
-            raise ValueError("Commission report does not identify its execution")
-        finite_number(report.commission, "commission")
-        finite_number(report.realizedPNL, "realizedPNL")
+        if not valid_commission(report, fill.execution.execId):
+            log.error(
+                "Invalid commission report: orderId=%s permId=%s execId=%s report=%s",
+                info.orderId,
+                info.permId,
+                fill.execution.execId,
+                report,
+            )
+            return False
         key = report.execId
         records = info._fill_records()
         previous = records.get(key)
@@ -1528,7 +1534,11 @@ class Book:
         identified = info._accept_identity(trade)
         if saved is not None and saved.commission_report == report and not identified:
             return False
-        updated = replace(record, commission_report=replace(report))
+        updated = (
+            record
+            if record.commission_report == report
+            else replace(record, commission_report=replace(report))
+        )
         if previous is None:
             info.pending_commissions[key] = updated
         else:

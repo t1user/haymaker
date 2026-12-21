@@ -1487,7 +1487,7 @@ def test_shared_order_after_release_accepts_late_fee(
     )
     assert book.positions.by_contract() == before
     assert book.rolls.for_series("es").stage is FutureRollStage.COMPLETE
-    assert book.orders.by_id(1).fees_complete()
+    assert book.orders.by_id(1).commission_status().wait is None
 
 
 @pytest.mark.parametrize("stage", [FutureRollStage.PLANNED, FutureRollStage.BLOCKED])

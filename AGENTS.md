@@ -364,14 +364,14 @@ and distinguish pre-existing failures from regressions.
   exceptions through the event error handler. Keep broker work outside accounting.
   Validate resident identity and execution economics before rebinding. Disable
   trading on conflicts. Ignore absent orders' fees. Keep early reports in
-  OrderInfo.pending_commissions until the execution arrives. A fee never moves
-  quantity. Recheck completeness on every callback, rebind and reconciliation.
-  Wait for actual commissions with `controller.commission_timeout` (30 seconds);
-  timeout logs incomplete evidence once without blocking accounting or trading.
-  Late reports remain accepted. Explicit BAG legs supply commissions instead of the
-  aggregate BAG record. Store the first report-ready instant and local offset
-  even with reporting disabled. Offer one detached row per resident order.
-  Never read blotter history or require a blotter acknowledgement.
+  `OrderInfo.pending_commissions` until the execution arrives. A fee never moves
+  quantity. Use `OrderInfo.commission_status()` for waits, reporting and retirement.
+  Recheck after each callback, rebind and reconciliation. Explicit BAG legs carry
+  the fees. Flex can settle fees without supplying an API report.
+  Log incomplete evidence once at `controller.commission_timeout` and accept
+  late reports. Keep accounting and trading active. Save the first report-ready
+  instant and local offset even with reporting disabled. Offer one detached row
+  per resident order. Never read blotter history or require acknowledgement.
 - Follow the [pending signal direction rule](haymaker/components/AGENTS.md#signal-execution-processing-and-allocation)
   for processor decisions and intent validation.
 - SignalPosition, SignalTarget and ProtectionState share one internal SignalExecutionState and one flat write. ContractExecutionState groups positions and concrete targets by registered declaration.

@@ -1408,6 +1408,12 @@ for diagnosis. The Trade can carry only the latest session's fills or include
 broker placeholders. Use the row's ``fills`` field to audit the executions
 included in the reported amount.
 
+The row's ``order_price`` gives the limit for a limit order, the trigger for
+a stop or stop-limit order, and the explicit stop level for a trailing order.
+A trailing distance is not a price. The field stays empty for market orders
+and when no applicable level is available. Use ``price`` for the actual
+execution price.
+
 Controller ignores fees for absent orders. Book saves a verified early fee
 in ``OrderInfo.pending_commissions`` by execution ID. Only the execution
 updates quantity. Book then moves the fee to the normalized fill, including
@@ -1415,8 +1421,13 @@ after a restart. Reconciliation also recovers late
 commission reports for known working and terminal orders. Blotter output waits
 for the order to be :ref:`terminal <terminal-order>` and for every actual
 execution's commission report. With explicit BAG legs, their reports supply
-commissions; the aggregate BAG execution is not an additional charge. Real
-executions awaiting commissions are never treated as empty placeholders.
+commissions. The aggregate BAG execution adds no charge.
+
+Inspect ``OrderInfo.commission_status().wait`` to see whether Book still
+needs executions (``"execution"``) or fees (``"commission"``). The result's
+``missing_reports`` identifies known executions awaiting fees.
+A wait of ``None`` means accounting has the required evidence. A fee verified
+through Flex can satisfy this check without an API report for the blotter.
 
 ``controller.commission_timeout`` defaults to 30 seconds after terminal status is
 observed. The wait does not block execution accounting or reconciliation. A timeout
@@ -1430,8 +1441,7 @@ seconds since this process observed it.
 
 Book records ``report_ready_at`` as an ISO timestamp with the local UTC offset
 when a broker terminal order first has the execution and commission reports
-needed for blotter output. This
-instant supplies both ``sys_time`` in UTC and ``local_time`` in local wall time.
+needed for blotter output. This instant supplies both ``sys_time`` in UTC and ``local_time`` in local wall time.
 The last execution supplies ``last_fill_time``. Disabling the blotter leaves
 these accounting records intact.
 

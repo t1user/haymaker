@@ -89,7 +89,7 @@ def validated_records(
         previous = records.get(row.exec_id) or info.pending_commissions.get(row.exec_id)
         if previous:
             if (
-                not previous._same_execution(record.to_fill())
+                not previous._same_execution(record)
                 or previous.execution.acctNumber not in ("", account)
                 or (
                     previous.flex

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Mapping
 from datetime import timezone
 from typing import Any
@@ -13,6 +14,20 @@ from .book.orders import OrderInfo
 from .saver import AbstractBaseSaver, CsvSaver, MongoSaver
 
 log = logging.getLogger(__name__)
+
+
+def _order_price(order: ibi.Order) -> float | None:
+    """Select the limit or stop level. A trailing distance is never a level."""
+    match order.orderType:
+        case "LMT":
+            price = order.lmtPrice
+        case "STP" | "STP LMT":
+            price = order.auxPrice
+        case "TRAIL" | "FIX PEGGED":
+            price = order.trailStopPrice
+        case _:
+            return None
+    return price if price != ibi.util.UNSET_DOUBLE and math.isfinite(price) else None
 
 
 class Blotter:
@@ -48,8 +63,8 @@ class Blotter:
             return
         trade = info.trade
         quantity, price = info.execution_totals()
-        comms = info.report_commissions(quantity)
-        if comms is None or price is None:
+        comms = info.commission_status(quantity).reports
+        if not comms or price is None:
             return
         row = {
             "local_time": ready.replace(tzinfo=None),
@@ -62,8 +77,8 @@ class Blotter:
             ),
             "symbol": trade.contract.symbol,
             "side": "BUY" if info.signed_total_quantity > 0 else "SELL",
-            "order_type": trade.order.orderType,  # order type
-            "order_price": trade.order.auxPrice or trade.order.lmtPrice,  # order price
+            "order_type": trade.order.orderType,
+            "order_price": _order_price(trade.order),
             "amount": quantity,  # unsigned amount
             "price": price,
             "order_id": info.orderId,

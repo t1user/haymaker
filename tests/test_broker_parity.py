@@ -783,6 +783,19 @@ async def test_conflict_disables_trading_before_rebind(
     assert runtime.book.positions.filled_quantity(current.contract) == 1
 
 
+def test_blotter_reports_only_applicable_absolute_prices():
+    from haymaker.blotter import _order_price
+
+    assert _order_price(ibi.LimitOrder("BUY", 1, 0)) == 0
+    assert _order_price(ibi.StopLimitOrder("SELL", 1, -3, -2)) == -2
+    assert _order_price(ibi.Order(orderType="TRAIL", auxPrice=125)) is None
+    assert (
+        _order_price(ibi.Order(orderType="TRAIL", auxPrice=125, trailStopPrice=25924))
+        == 25924
+    )
+    assert _order_price(ibi.MarketOrder("BUY", 1, lmtPrice=125)) is None
+
+
 async def test_report_round_trip_and_detached_row(
     controller_runtime, monkeypatch, order_saver, tmp_path
 ):
@@ -791,7 +804,7 @@ async def test_report_round_trip_and_detached_row(
     monkeypatch.setattr("haymaker.book.orders.utc_now", lambda: ready)
     blotter = reporting(runtime)
     current = trade(quantity=3)
-    current.order = ibi.LimitOrder("BUY", 3, 5005, orderId=1, permId=101, auxPrice=0)
+    current.order = ibi.LimitOrder("BUY", 3, 5005, orderId=1, permId=101)
     current.log.append(ibi.TradeLogEntry(ready, "Submitted", "test"))
     info = runtime.book.save_order(
         order_info(current, params={"metadata": {"levels": [1, 2]}})

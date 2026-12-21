@@ -162,6 +162,27 @@ class FlexEvidence:
             raise OrderIdentityError("Conflicting API and Flex fees")
 
 
+def valid_commission(report: ibi.CommissionReport, exec_id: str) -> bool:
+    """Require an identified, finite commission report, including an explicit zero."""
+    if not exec_id or report.execId != exec_id:
+        return False
+    try:
+        finite_number(report.commission, "commission")
+        finite_number(report.realizedPNL, "realizedPNL")
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class CommissionStatus:
+    """Describe missing evidence and the API reports available for one blotter row."""
+
+    wait: Literal["execution", "commission"] | None = None
+    reports: tuple[ibi.CommissionReport, ...] = ()
+    missing_reports: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True, kw_only=True)
 class FillRecord:
     """Persist complete broker execution evidence for one fill."""
@@ -198,6 +219,10 @@ class FillRecord:
             raise TypeError(
                 "commission_report must be None or an ib_insync.CommissionReport"
             )
+        if self.commission_report is not None and not valid_commission(
+            self.commission_report, self.execution.execId
+        ):
+            raise ValueError("Invalid commission on normalized execution")
         object.__setattr__(
             self,
             "deduplication_key",
@@ -216,10 +241,7 @@ class FillRecord:
             contract=copy(fill.contract),
             commission_report=(
                 replace(fill.commissionReport)
-                if fill.commissionReport.execId
-                and fill.commissionReport.execId == fill.execution.execId
-                and math.isfinite(fill.commissionReport.commission)
-                and math.isfinite(fill.commissionReport.realizedPNL)
+                if valid_commission(fill.commissionReport, fill.execution.execId)
                 else None
             ),
             deduplication_key=deduplication_key
@@ -239,7 +261,7 @@ class FillRecord:
             self.time,
         )
 
-    def _same_execution(self, fill: ibi.Fill) -> bool:
+    def _same_execution(self, fill: ibi.Fill | FillRecord) -> bool:
         return (
             self.execution.shares == fill.execution.shares
             and self.execution.price == fill.execution.price
@@ -534,9 +556,13 @@ class OrderInfo(OrderAttribution):
             and self._unaccounted_fills(self.trade)
         ):
             return True
+        return self._missing_quantity()
+
+    def _missing_quantity(self, quantity: float | None = None) -> bool:
         if not self.fills:
             return self.required_quantity > 0
-        quantity = self.executed_quantity
+        if quantity is None:
+            quantity = self.executed_quantity
         # Without an aggregate BAG, unbalanced legs supply no spread quantity.
         return not quantity or quantity < self.required_quantity
 
@@ -600,11 +626,8 @@ class OrderInfo(OrderAttribution):
     def rejected(self) -> bool:
         return self.rejection_code is not None
 
-    def chargeable_fills(self, quantity: float | None = None) -> Sequence[FillRecord]:
-        """Return the executions that carry fees once required quantities are present."""
-        quantity = self.executed_quantity if quantity is None else quantity
-        if not quantity or quantity < self.required_quantity:
-            return ()
+    def _chargeable_fills(self, quantity: float) -> Sequence[FillRecord]:
+        """Explicit spread legs carry the fees once all leg quantities are present."""
         contract = self.trade.contract
         if isinstance(contract, ibi.Bag):
             legs = [record for record in self.fills if record.contract.secType != "BAG"]
@@ -623,49 +646,38 @@ class OrderInfo(OrderAttribution):
                 return legs
         return self.fills
 
-    def report_commissions(
-        self, quantity: float | None = None
-    ) -> list[ibi.CommissionReport] | None:
-        """Return actual API reports for the blotter once every fee is present."""
+    def commission_status(self, quantity: float | None = None) -> CommissionStatus:
+        """Check execution and fee completeness without changing the order.
+
+        Args:
+            quantity: Executed magnitude if already computed for the report.
+
+        Returns:
+            The missing evidence, if any, and actual API reports when available.
+            A verified Flex fee can complete accounting without an API report.
+        """
         if (
             self.pending_commissions
             or self._rebind_candidates
             or self._unaccounted_fills(self.trade)
         ):
-            return None
-        reports = []
-        for record in self.chargeable_fills(quantity):
-            report = record.commission_report
-            if (
-                report is None
-                or not report.execId
-                or report.execId != record.execution.execId
-                or not math.isfinite(report.commission)
-                or not math.isfinite(report.realizedPNL)
-            ):
-                return None
-            reports.append(report)
-        return reports or None
-
-    def commission_wait(self) -> Literal["execution", "commission"] | None:
-        """Evaluate one callback against current evidence, including Flex fees."""
-        if (
-            self.pending_commissions
-            or self._rebind_candidates
-            or self._unaccounted_fills(self.trade)
-        ):
-            return "execution"
-        required = self.chargeable_fills()
-        if not required:
-            # A complete spread can still lack the legs that carry its fees.
-            if self.fills and not self.execution_gap():
-                return "commission"
-            return "execution"
-        return None if all(record.has_fee for record in required) else "commission"
-
-    def fees_complete(self) -> bool:
-        """Check chargeable fills without manufacturing API commissions."""
-        return self.commission_wait() is None
+            return CommissionStatus("execution")
+        if not self.fills:
+            return CommissionStatus("execution" if self.required_quantity else None)
+        if quantity is None:
+            quantity = self.executed_quantity
+        if self._missing_quantity(quantity):
+            return CommissionStatus("execution")
+        required = self._chargeable_fills(quantity)
+        missing = tuple(r.execution.execId for r in required if not r.has_fee)
+        if not required or missing:
+            return CommissionStatus("commission", missing_reports=missing)
+        reports = tuple(
+            r.commission_report for r in required if r.commission_report is not None
+        )
+        return CommissionStatus(
+            reports=reports if len(reports) == len(required) else ()
+        )
 
     def _incomplete_reason(self) -> str | None:
         """Classify normalized evidence identically during conversion and trading."""
@@ -673,28 +685,15 @@ class OrderInfo(OrderAttribution):
             return "review"
         if not self.terminal:
             return "working" if self.active else "unconfirmed"
-        if self.pending_commissions or self._rebind_candidates:
-            return "execution"
-        if not self.fills:
-            if (
-                self.required_quantity
-                or self.trade.orderStatus.status == ibi.OrderStatus.Filled
-                or self._unaccounted_fills(self.trade)
-            ):
-                return "execution"
-            return None
         if any(
-            (
-                record.source == "api"
-                and not self.valid_fill(self.trade, record.to_fill())
-            )
+            (record.source == "api" and not self.valid_fill(self.trade, record))
             or not math.isfinite(record.execution.shares)
             or record.execution.shares <= 0
             or not math.isfinite(record.execution.price)
             for record in self.fills
         ):
             return "execution"
-        return self.commission_wait()
+        return self.commission_status().wait
 
     def _disconnect(self) -> None:
         for bindings in self._bindings.values():
@@ -796,7 +795,7 @@ class OrderInfo(OrderAttribution):
         )
         return remaining if self.signed_total_quantity > 0 else -remaining
 
-    def valid_fill(self, trade: ibi.Trade, fill: ibi.Fill) -> bool:
+    def valid_fill(self, trade: ibi.Trade, fill: ibi.Fill | FillRecord) -> bool:
         """Check fill identity using the resident order ID and permanent ID."""
         return valid_trade_fill(
             trade, fill, accepted_perm_id=self.permId, accepted_order_id=self.orderId
@@ -813,6 +812,8 @@ class OrderInfo(OrderAttribution):
         return key
 
     def _unaccounted_fills(self, trade: ibi.Trade) -> tuple[ibi.Fill, ...]:
+        if not trade.fills:
+            return ()
         records = self._fill_records()
         return tuple(
             fill
@@ -853,32 +854,23 @@ class OrderInfo(OrderAttribution):
             raise OrderIdentityError(
                 f"Conflicting execution account for order {self.orderId}"
             )
-        if (
-            previous is not None
-            and previous.source == "api"
-            and (
-                previous.commission_report is not None
-                or not fill.commissionReport.execId
-            )
-        ):
-            # A replay can conflict or complete a fee. Only new evidence needs
-            # a detached record after the economics and account checks above.
+        if previous is not None and previous.source == "api":
+            # A replay can supply a missing fee. Keep the original execution.
+            report = fill.commissionReport
+            if previous.commission_report is None and valid_commission(
+                report, fill.execution.execId
+            ):
+                return replace(previous, commission_report=replace(report))
             return previous
         record = FillRecord.from_fill(trade, fill, deduplication_key=key)
         if previous is not None:
-            if previous.source == "flex":
-                return replace(
-                    record,
-                    flex=previous.flex,
-                    commission_report=record.commission_report
-                    or previous.commission_report,
-                )
-            if (
-                previous.commission_report is None
-                and record.commission_report is not None
-            ):
-                return replace(previous, commission_report=record.commission_report)
-            return previous
+            # API evidence has now arrived for a Flex recovery.
+            return replace(
+                record,
+                flex=previous.flex,
+                commission_report=record.commission_report
+                or previous.commission_report,
+            )
         if pending is not None:
             return replace(record, commission_report=pending.commission_report)
         return record
@@ -1123,9 +1115,9 @@ class OrderStore:
         info.retain_required_quantity(info.recorded_quantity())
         if (
             info.report_ready_at is None
-            and info.trade.isDone()
+            and info.terminal
             and info.fills
-            and info.report_commissions() is not None
+            and info.commission_status().reports
         ):
             info.report_ready_at = utc_now().astimezone()
         self._writer.save(self._saver, info.encode())

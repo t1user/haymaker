@@ -404,7 +404,7 @@ async def test_contract_roll_late_leg_details(rolling, state_saver, old_first):
     broker.execDetailsEvent.emit(combo, first)
     info = runtime.book.orders.by_id(combo.order.orderId)
     assert len(info.fills) == 2
-    assert not info.execution_gap() and info.commission_wait() == "commission"
+    assert not info.execution_gap() and info.commission_status().wait == "commission"
     assert await controller.sync() is SyncOutcome.OK
     assert broker.history_requests == 0
     _check_endpoints(rolling, state_saver, 0, 2)
@@ -1220,7 +1220,9 @@ async def test_group_price_and_endpoints_across_restart(
     _check_transfers(rolling, quantities, spread, ids)
     for item in (*broker.leg_evidence(final, 101), delayed):
         info = runtime.book.orders.by_id(combo.order.orderId)
-        assert not info.execution_gap() and not info.fees_complete()
+        assert (
+            not info.execution_gap() and info.commission_status().wait == "commission"
+        )
         await broker.deliver_leg(combo, item)
         _check_endpoints(rolling, state_saver, 4, -1 + 3 * sign)
         await broker.commission(item)
@@ -1350,7 +1352,7 @@ async def test_group_recover_missing_leg(
     assert read_positions(state_saver) == {old.conId: 4, active.conId: expected_active}
     info = runtime.book.orders.by_id(combo.order.orderId)
     assert info.execution_gap() == (not aggregate)
-    assert not info.fees_complete()
+    assert info.commission_status().wait == ("commission" if aggregate else "execution")
     assert len(broker.submitted) == 13
     history = [spread, first] if aggregate else [first]
     rolling = restart_group(rolling, cached_fills=history)

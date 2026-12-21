@@ -1436,7 +1436,7 @@ def test_late_explicit_leg_preserves_second_transfer(
     first.execution.price = 100
     book.apply_fill(combo, first)
     assert book.positions.by_contract() == {active: 1}
-    assert not info.execution_gap() and not info.fees_complete()
+    assert not info.execution_gap() and info.commission_status().wait == "commission"
     assert book.positions.for_signal("short").contract == old
     fresh = restore_unfinished(book, order_saver, state_saver)
     controller.book = fresh

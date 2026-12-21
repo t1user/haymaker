@@ -1387,20 +1387,6 @@ class Controller(Atom):
         if info is None or not info.valid_fill(trade, fill):
             return
         self._verify_execution_account(trade, fill)
-        try:
-            finite_number(report.commission, "commission")
-            finite_number(report.realizedPNL, "realizedPNL")
-            if not report.execId or report.execId != fill.execution.execId:
-                raise ValueError("Commission report does not identify its execution")
-        except (TypeError, ValueError):
-            log.error(
-                "Invalid commission report: orderId=%s permId=%s execId=%s report=%s",
-                trade.order.orderId,
-                trade.order.permId,
-                fill.execution.execId,
-                report,
-            )
-            return
         self.book.update_commission(trade, fill, report)
         self.check_commission_completion(info)
 
@@ -1411,18 +1397,9 @@ class Controller(Atom):
         later callbacks and reconciliation can still complete the report.
         """
         key = id(info)
-        terminal = info.terminal and bool(
-            info.fills or info.pending_commissions or info.required_quantity
-        )
-        if terminal and info.report_ready_at is None:
-            wait = info.commission_wait()
-            if wait is None:
-                # Flex can supply a fee without API reporting fields.
-                timer = self._commission_waits.pop(key, None)
-                if timer:
-                    timer.cancel()
-                self._missing_fees.pop(key, None)
-                return
+        terminal = info.terminal
+        wait = info.commission_status().wait if terminal else None
+        if wait is not None:
             if wait == "commission":
                 self._missing_fees.setdefault(key, asyncio.get_running_loop().time())
             else:
@@ -1441,7 +1418,7 @@ class Controller(Atom):
             not terminal
             or blotter is None
             or info.report_offered
-            or info.execution_gap()
+            or info.report_ready_at is None
         ):
             return
         info.report_offered = True
@@ -1460,17 +1437,14 @@ class Controller(Atom):
 
     def _commission_timeout(self, info: OrderInfo) -> None:
         self._commission_waits[id(info)] = None
-        missing = [
-            record.execution.execId
-            for record in info.chargeable_fills()
-            if not record.has_fee
-        ]
+        status = info.commission_status()
         log.error(
             "Incomplete trade after commission timeout: orderId=%s permId=%s "
-            "missing_reports=%s; execution evidence may also be incomplete",
+            "waiting_for=%s missing_reports=%s",
             info.orderId,
             info.permId,
-            missing,
+            status.wait,
+            status.missing_reports,
         )
 
     async def verify_target_integrity(
