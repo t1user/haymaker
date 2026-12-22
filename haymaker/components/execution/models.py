@@ -33,14 +33,15 @@ def _order_options(value: Mapping[str, Any], name: str) -> dict[str, Any]:
 class ExecutionModel(Atom, ABC):
     """Abstract stateful consumer of absolute PositionTargets.
 
+    Declare ``mode`` and call ``super().__init__(name=...)`` during
+    composition. Implement :meth:`accept` and :meth:`recover`. The base
+    registers the mode and connects Controller. After acceptance it emits
+    ``(target, name)`` for verification. See :ref:`contract-example` for
+    an extension that delegates execution to the serial model.
+
     Args:
         name: Stable persistence and routing identity. The class name is used
             when omitted.
-
-    Models validate and persist a latest target before submitting work, retain
-    only target state and broker evidence in Book, and emit accepted targets
-    to Controller for delayed verification. Invalid targets raise before any
-    state change or broker submission.
 
     ``targetReachedEvent`` emits a PositionTarget after accounting confirms
     convergence, and forwards it through Atom's reverse feedback path. It is
@@ -102,16 +103,21 @@ class ExecutionModel(Atom, ABC):
 
     @abstractmethod
     def accept(self, target: PositionTarget) -> bool:
-        """Persist and begin converging to one valid target.
+        """Validate the decision, save it through Book and start convergence.
 
-        Returns:
-            ``True`` when the target became the latest accepted setpoint, or
-            ``False`` when an older target was ignored.
+        Return ``True`` only if this target became the latest decision.
+        Return ``False`` when ignoring a stale target or refusing work during
+        suspension. The caller emits acceptance. The model reports completion
+        separately after Book reflects the fills.
         """
 
     @abstractmethod
     def recover(self) -> None:
-        """Resume persisted work after startup."""
+        """Resume outstanding work once per workload before downstream startup.
+
+        Rebind working orders and recompute from Book. A recovered fill can
+        change a position without replaying the original event.
+        """
 
     def _notify_target_reached(self, target: PositionTarget) -> None:
         """Emit once per live accepted setpoint, after its Book projection settles."""
@@ -124,6 +130,11 @@ class ExecutionModel(Atom, ABC):
 
 class SerialTargetExecutionModel(ExecutionModel):
     """Converge each Contract serially to its newest absolute target.
+
+    Pass contract PositionTargets without a signal key. The model emits
+    acceptance and reports completion through ``targetReachedEvent`` as
+    described by :class:`ExecutionModel`. It rebinds outstanding orders
+    on startup. See :ref:`contract-example` for validation before acceptance.
 
     Args:
         name: Stable configured model name.

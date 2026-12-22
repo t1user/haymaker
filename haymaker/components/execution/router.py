@@ -41,6 +41,12 @@ class ExecutionRule:
 class ExecutionRouter(Atom):
     """Route each target to exactly one stateful execution model.
 
+    Connect a Portfolio to the router as in :ref:`contract-example`.
+    It accepts only contract PositionTargets. It calls the selected model
+    directly and passes its feedback upstream. Use predicates that can
+    run on recovered Contract, quantity and creation time without metadata.
+    The same model instance can serve several rules.
+
     Args:
         rules: Fixed, ordered first-match rules.
         default_model: Optional fallback. Without it unmatched targets fail

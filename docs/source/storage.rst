@@ -73,7 +73,7 @@ streamer and futures dataframe aggregator:
    from haymaker.datastore import MarketDataSymbolNamer
 
 
-   contract = ibi.ContFuture("ES", exchange="CME")
+   contract = ibi.Future("ES", exchange="CME")
    provider = Atom.runtime.frame_store_provider
    history_store = provider.datastore(
        "custom_market_data",
@@ -105,13 +105,14 @@ operation has completed. Symbol naming is fixed when the store is constructed.
 Custom Signal calculation persistence
 -------------------------------------
 
-The standard custom policy can be built from a dedicated ordered ``DRAIN``
-sink:
+In :ref:`signal-example` you can replace the default persistence policy
+with a dedicated ordered ``DRAIN`` sink. Keep the same metadata selection.
 
 .. code-block:: python
 
    from haymaker.async_wrappers import QueueShutdownPolicy
    from haymaker.base import Atom
+   from haymaker.components import SignalType
    from haymaker.datastore import (
        QueuedSignalFramePersistence,
        simple_symbol_namer,
@@ -126,10 +127,11 @@ sink:
    )
    signal_persistence = QueuedSignalFramePersistence(signal_sink)
 
-   signals = MySignalModel(
-       SOURCE,
-       CONTRACT,
-       SIGNAL_TYPE,
+   signals = TrendModel(
+       signal_key,
+       contract,
+       SignalType.STATE,
+       metadata_fields=["mean_range"],
        persistence=signal_persistence,
    )
 
@@ -138,7 +140,10 @@ model. Supply frames in increasing index order. Within a generation,
 ``QueuedSignalFramePersistence`` appends only rows newer than the last
 index accepted by the queue. An older frame or a failed enqueue leaves
 that index unchanged. A change of ACTIVE starts a full write even when
-the new frame ends earlier.
+the new frame ends earlier. The audit metadata records the signal,
+run start and ACTIVE Contract. A supervised restart continues that run.
+A new process starts another. Append-only history does not capture later
+back-adjustments to previously accepted rows.
 
 A custom policy's ``save()`` method runs synchronously on the Signal-emission
 path. It must only accept or queue work, never wait for storage I/O, and return
@@ -243,7 +248,7 @@ keeps no row history. Query the configured backend offline for past reports.
 For buffered CSV export, construct ``Blotter(save_immediately=False, saver=saver)``,
 call ``log_trade(info)`` for each report-ready order and call ``save_many()``
 once. Book persists orders, normalized fills and fees independently. See
-:ref:`execution:Book and Controller ownership` for the accounting query API and
+:ref:`recovery:Book and Controller ownership` for the accounting query API and
 recovery guarantees.
 
 .. autoclass:: haymaker.saver.AbstractBaseSaver
@@ -269,9 +274,10 @@ writes can lag the running Book and IB's live net can differ from both.
    logical Contract only for a matching position. Always count the starting
    amount on ``old_contract``. If a close cleared
    the position ID, use ``pending_contract`` for the logical Contract. This
-   preserves intervening closes. Leave unrelated positions untouched. Add the
-   participant's signed ``old_movement`` and ``new_movement`` once at the respective
-   endpoints. The encoded Future's ID is in ``Future.conId``. Drop zero totals.
+   preserves intervening closes. Leave unrelated positions untouched.
+   After processing all participants, add the roll's signed ``old_movement``
+   and ``new_movement`` once per group at the respective endpoints. Read each
+   encoded Future's ID from ``Future.conId``. Drop zero totals.
 #. Treat a pending write, reset marker or changing revisions as provisional.
    Retry after the write settles. For a consistent point in time use a consistent
    database snapshot or a settled export. A second marker check alone cannot

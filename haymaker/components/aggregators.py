@@ -29,6 +29,11 @@ _counter = itertools.count().__next__
 class BarAggregator(Atom):
     """Backfill and group HistoricalDataStreamer bars.
 
+    Connect ``streamer.pipe(BarAggregator(CountBars(5)), consumer)`` to
+    receive grouped bar lists. The aggregator follows the streamer's
+    Contract selection at startup. A new workload discards stale queued
+    input. Use :meth:`onDataBar` for filter output.
+
     The aggregator queues incoming ``BarDataList`` snapshots, backfills unseen
     completed bars in order, and emits only current filter output. It is
     structurally compatible with HistoricalDataStreamer. Timer-driven filters
@@ -106,32 +111,21 @@ class BarAggregator(Atom):
         # sync contract with streamer
         # these 2 properties together ensure that self.contract
         # will be the same as on streamer
+        """Adopt the streamer's contract specification and selection role."""
         self.which_contract = streamer.which_contract
         self.contract = streamer.contract_spec
 
     def onDataBar(self, bars, *args) -> None:
-        """
-        This is connected to `self.filter`, will emit whatever comes
-        from filter.  Additional filtering/adjustment/conversion logic
-        can be put here.
+        """Forward the filter's bar list only after backfill.
 
-        Backfill means this is stale data, it should not be emitted,
-        because we don't want this data to be treated as if it was
-        current.  It's up to other system components to determine how
-        we want to generate signals.  However :class:`BarAggregator`
-        emits only when latest data becomes available and passes
-        past data as such.
+        If overriding, preserve the backfill check by delegating to the
+        base method. Otherwise historical groups can trigger live decisions.
         """
         if self._backfill_event.is_set():
             self.dataEvent.emit(bars)
 
     def onData(self, data: ibi.BarDataList, *args) -> Awaitable[None]:
-        """
-        The purpose of the queue is to avoid a race condition when
-        `onData` receives several datapoints during a backfill and
-        then has to process this data in the correct order when
-        backfill is finished.
-        """
+        """Queue a completed snapshot behind any outstanding backfill."""
         return self._queue.put((self._workload_generation, data))
 
     async def _process_queued(self, item: tuple[int, ibi.BarDataList]) -> None:
@@ -198,6 +192,7 @@ class BarAggregator(Atom):
             self.filter.on_source(last_bar)
 
     async def backfill(self, bars: deque[ibi.BarData] | list[ibi.BarData]) -> None:
+        """Feed prior bars to the filter without emitting historical decisions."""
         try:
             log.debug(
                 f"BACKFILL: {self!s} ({len(bars)} bars), "
@@ -286,6 +281,7 @@ class BarAggregator(Atom):
     def onContractChanged(
         self, old_contract: ibi.Contract, new_contract: ibi.Contract
     ) -> None:
+        """Schedule adjustment on the next snapshot. Pending input prevents a switch."""
         if self._queue.qsize() != 0:
             raise RuntimeError(
                 f"{self!s} cannot process contract changed because there "

@@ -31,21 +31,18 @@ log = logging.getLogger(__name__)
 
 
 class AbstractBracketLeg(ABC):
-    """Build one protective-order leg after a complete entry fill.
+    """Build a protective exit from the held position's saved inputs.
 
-    BracketExecutionModel calls the leg with validated PositionTarget metadata,
-    the completely filled entry Trade, and Contract details. Subclasses return
-    IB Order keyword arguments for a stop or take-profit order. The model
-    can override the leg's tif and outsideRth defaults and sets OCA membership.
-    All other generated fields take precedence over configured options.
+    Implement :meth:`_order` to calculate fields without submitting anything.
+    The model supplies entry facts and the current held size, so this hook
+    also works after the entry leaves Book. Overriding ``__call__`` or
+    ``_extract_trade`` requires the resident entry Trade, whose status and
+    fills can lag accounting. Recovery can fail if that Trade is gone.
 
     Args:
-        stop_multiple: Multiple applied to the configured volatility field.
-        vol_field: Metadata field containing the distance basis. Defaults to
-            ``"atr"``.
-
-    Raises:
-        KeyError: If the configured volatility field is absent.
+        stop_multiple: Multiplier for the saved volatility value.
+        vol_field: Required numeric metadata key. Defaults to ``"atr"``.
+            The name ``"metadata"`` is reserved.
     """
 
     vol_field: str = "atr"
@@ -128,7 +125,21 @@ class AbstractBracketLeg(ABC):
         return trade_params
 
     @abstractmethod
-    def _order(self, params: dict[str, Any]) -> dict[str, Any]: ...
+    def _order(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Calculate IB Order fields for the held quantity.
+
+        Args:
+            params: Entry ``contract``, ``action``, ``price``, unsigned
+                ``amount``, exit ``reverseAction`` and ``direction``
+                (+1 to buy, -1 to sell), ``min_tick``, ``vol_field_name``,
+                ``vol_field_value`` and distance ``sl_points``.
+
+        Returns:
+            IB order fields including the exit action, order type, full
+            remaining quantity and applicable prices. The model supplies
+            OCA membership and submits the order. See :ref:`signal-example`.
+        """
+        ...
 
     def __repr__(self):
         attrs = ", ".join((f"{i}={j}" for i, j in self.__dict__.items()))
@@ -368,6 +379,12 @@ class TakeProfitAsStopMultiple(AbstractBracketLeg):
 class BracketExecutionModel(ExecutionModel):
     """Execute one signal as independently managed bracketed positions.
 
+    Connect the model after a PortfolioWrapper as in :ref:`signal-example`.
+    It accepts PositionTargets for its signal and emits acceptance and
+    completion as described by :class:`ExecutionModel`. Customize order
+    calculations by supplying bracket legs. Leave submission and recovery
+    with the model.
+
     Args:
         signal_key: Required stable signal identity.
         stop: Required protective stop leg.
@@ -578,8 +595,8 @@ class BracketExecutionModel(ExecutionModel):
     def recover_protection(self) -> None:
         """Restore missed initial brackets using the held position's saved entry.
 
-        Controller invokes this after reconciliation and before its configured
-        missing-bracket policy. Existing stops, including terminal historical
+        In ordinary sync Controller invokes this after comparing positions
+        and before resuming rolls or applying its missing-bracket policy. Existing stops, including terminal historical
         stops, are not recreated: recovering broker-maintained trailing state
         or intentionally removed protection is outside initial installation.
         Working partial entries wait for completion or a reconciled cancellation.
@@ -955,8 +972,14 @@ class BracketExecutionModel(ExecutionModel):
     def restore_brackets(self) -> bool:
         """Restore missing configured legs after a successful broker comparison.
 
-        Keep compatible survivors and their OCA identity. Wait for a working
-        stop acknowledgement before restoring a missing take-profit.
+        Controller invokes this under the ``restore`` policy. Keep compatible
+        exits and reuse their OCA identity. Confirm the working stop before
+        adding a missing take-profit.
+
+        Returns:
+            ``False`` if reconciliation must check again, for example while
+            waiting for the stop acknowledgement. ``True`` when the check
+            can finish, including when an optional replacement failed.
         """
         state = self.book.positions.for_signal(self.signal_key)
         if not state or not state.filled_quantity:

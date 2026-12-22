@@ -1,11 +1,23 @@
 """Public documentation contract for the component toolbox."""
 
+from datetime import datetime, timedelta, timezone
 import inspect
+from pathlib import Path
+import runpy
 from types import ModuleType
+from unittest.mock import Mock
+
+import ib_insync as ibi
+import pytest
+from signal_execution_harness import PositionBroker, settle_events
 
 from haymaker import components
 from haymaker.base import Atom, Pipe
 from haymaker.components import execution
+from haymaker.controller import Controller
+from haymaker.datastore import AsyncDataStore, SignalFramePersistence
+
+DOCS = Path(__file__).parents[1] / "docs"
 
 
 def test_component_modules_own_the_package_exports():
@@ -51,6 +63,151 @@ def test_every_public_component_export_has_a_docstring():
     assert missing == []
 
 
-def test_atom_and_pipe_have_public_docstrings():
-    assert inspect.getdoc(Atom)
-    assert inspect.getdoc(Pipe)
+def test_public_atoms_have_own_docs_and_reference_entries():
+    reference = (DOCS / "source/components.rst").read_text().splitlines()
+    atoms = {"haymaker.base.Atom": Atom, "haymaker.base.Pipe": Pipe}
+    for name in components.__all__:
+        cls = getattr(components, name)
+        if inspect.isclass(cls) and issubclass(cls, Atom):
+            atoms[f"haymaker.components.{name}"] = cls
+
+    for name, cls in atoms.items():
+        # getdoc also finds inherited prose. Dataclasses can synthesize a signature.
+        doc = cls.__doc__
+        assert doc and not doc.startswith(f"{cls.__name__}("), name
+        assert reference.count(f".. autoclass:: {name}") == 1, name
+
+
+@pytest.fixture
+def example_runtime(atom_runtime_factory, Streamer):
+    """Compose the published modules without starting broker subscriptions."""
+    broker = PositionBroker()
+    runtime = atom_runtime_factory(
+        ib=broker,
+        market_data_store_factory=Mock(return_value=Mock(spec=AsyncDataStore)),
+        signal_persistence_factory=Mock(return_value=Mock(spec=SignalFramePersistence)),
+    )
+    runtime.bind_controller(Controller(runtime.trader))
+    runtime.book.contract_registry = runtime.contract_registry
+    return runtime
+
+
+def open_session(contract: ibi.Contract) -> ibi.ContractDetails:
+    """Keep simulated sessions open regardless of the machine's time zone."""
+    today = datetime.now(timezone.utc).date()
+    tomorrow = today + timedelta(days=1)
+    return ibi.ContractDetails(
+        contract=contract,
+        minTick=0.25,
+        timeZoneId="UTC",
+        tradingHours=f"{today:%Y%m%d}:0000-{tomorrow:%Y%m%d}:0000",
+    )
+
+
+async def test_signal_strategy_example(example_runtime, monkeypatch):
+    runtime = example_runtime
+    broker = runtime.ib
+    strategy = runpy.run_path(str(DOCS / "examples/signal_strategy.py"))
+    registry = runtime.contract_registry
+    registry.today = datetime(2026, 8, 28, 20)
+    monkeypatch.setattr(
+        "haymaker.components.dataframe_aggregators.utc_now_naive",
+        lambda: registry.today,
+    )
+    contract = ibi.Future("ES", "20260918", "CME", conId=101, localSymbol="ESU6")
+    registry.reset_data([[open_session(contract)]])
+    persistence = runtime.signal_persistence_factory.return_value
+    persistence.save.return_value = "trend-history"
+    strategy["frames"].save_frequency = 0  # No periodic writes in this test.
+    strategy["strategy"].onStart({})
+
+    # Rise to 100, then stay above the stop until the averages converge.
+    start = registry.today.replace(tzinfo=timezone.utc) - timedelta(hours=100)
+    bars = []
+    for i in range(100):
+        price = 75.25 + 0.25 * i
+        bars.append(
+            ibi.BarData(
+                date=start + timedelta(hours=i),
+                open=price - 0.25,
+                low=price - 0.25,
+                high=price,
+                close=price,
+                average=price,
+            )
+        )
+    strategy["streamer"].on_new_bar(bars)
+    await settle_events()
+    (entry,) = broker.submitted
+    assert (entry.order.action, entry.order.totalQuantity) == ("BUY", 1)
+    target = runtime.book.targets.for_signal(strategy["signal_key"])
+    assert target.metadata["audit_symbol"] == "trend-history"
+    await broker.fill(entry, price=100)
+    _, stop_trade = broker.submitted
+    stop = stop_trade.order
+    assert (stop.action, stop.totalQuantity, stop.auxPrice) == ("SELL", 1, 99)
+    assert runtime.book.positions.filled_quantity(contract) == 1
+
+    start = datetime(2026, 8, 31, tzinfo=timezone.utc)
+    registry.today = start.replace(tzinfo=None) + timedelta(hours=50)
+    bars.extend(
+        ibi.BarData(
+            date=start + timedelta(hours=i),
+            open=100,
+            low=100,
+            high=100,
+            close=100,
+            average=100,
+        )
+        for i in range(50)
+    )
+    strategy["streamer"].on_new_bar(bars)
+    await settle_events()
+    close = broker.submitted[-1]
+    assert close.order.ocaGroup == stop.ocaGroup and stop.ocaGroup
+    assert close.order.orderType == "MKT"
+    await broker.fill(close, price=100)
+    assert stop_trade.orderStatus.status == ibi.OrderStatus.Cancelled
+    assert runtime.book.positions.filled_quantity(contract) == 0
+    assert broker.quantities.get(contract, 0) == 0
+
+
+async def test_contract_strategy_example(example_runtime):
+    runtime = example_runtime
+    broker = runtime.ib
+    strategy = runpy.run_path(str(DOCS / "examples/contract_strategy.py"))
+    registry = runtime.contract_registry
+    registry.reset_data(
+        [
+            [open_session(ibi.Stock(symbol, "SMART", "USD", conId=index))]
+            for index, symbol in enumerate(strategy["stocks"].values(), 1)
+        ]
+    )
+    for pipe in strategy["strategies"]:
+        pipe.onStart({})
+        bars = ibi.RealTimeBarList()
+        bars.append(
+            ibi.RealTimeBar(
+                time=datetime.now(timezone.utc),
+                open_=10,
+                high=11,
+                low=10,
+                close=11,
+                wap=10.5,
+            )
+        )
+        pipe.first.onUpdateEvent(bars, True)
+    assert [
+        (trade.contract.symbol, trade.order.action, trade.order.totalQuantity)
+        for trade in broker.submitted
+    ] == [("AAPL", "BUY", 2), ("MSFT", "BUY", 2)]
+    for trade in broker.submitted:
+        await broker.fill(trade, price=11)
+    assert runtime.book.positions.by_contract() == broker.quantities
+    with pytest.raises(ValueError, match="whole number"):
+        strategy["execution"].onData(
+            components.PositionTarget(
+                contract=broker.submitted[0].contract, target_quantity=0.5
+            )
+        )
+    assert len(broker.submitted) == 2

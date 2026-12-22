@@ -119,6 +119,10 @@ class _BaseBinarySignalProcessor(Atom):
 class BinarySignalProcessor(_BaseBinarySignalProcessor):
     """Convert scalar binary Signals into signal execution position requests.
 
+    In :ref:`signal-example`, ``BinarySignalProcessor(respect_blocked_direction=True)``
+    consults Book on each input. A pending adjustment can set the decision
+    direction before the holding changes.
+
     Use this processor when one field describes both entry and exit behavior.
     It accepts a :class:`Signal` whose value is exactly ``-1``, ``0``, or
     ``1`` and emits zero or one :class:`PositionRequest`. From flat, a
@@ -128,7 +132,7 @@ class BinarySignalProcessor(_BaseBinarySignalProcessor):
 
     Args:
         opposing: Whether a non-zero value opposite the current decision
-            closes first or reverses immediately. Defaults to ``CLOSE``.
+            closes first or requests a reversal. Defaults to ``CLOSE``.
         respect_blocked_direction: If true, suppress opening from flat in
             Book's persisted blocked direction. An opening in the opposite
             direction remains allowed.
@@ -167,6 +171,11 @@ class BinarySignalProcessor(_BaseBinarySignalProcessor):
 
 class BinaryEntryExitSignalProcessor(_BaseBinarySignalProcessor):
     """Process separate binary entry and exit values for one signal.
+
+    Connect ``model.pipe(BinaryEntryExitSignalProcessor(), allocation)``
+    when ``model`` uses ``signal_fields=("entry", "exit")``. On each
+    input the processor reads Book's decision direction and emits a
+    PositionRequest only when the selected value requires action.
 
     Use this processor when a strategy calculates independent entry and exit
     conditions. It accepts a :class:`Signal` carrying :class:`SignalPair`.

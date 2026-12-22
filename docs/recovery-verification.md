@@ -110,6 +110,24 @@ the broker position and execution evidence when investigating a mismatch.
 
 ## Recovery coverage
 
+Choose an observed failure or an accounting guarantee before writing a test.
+A recording documents the messages and order seen in that session. Preserve
+the execution before its fill status and allow BAG details after aggregate
+completion. The installed wrapper establishes how supplied messages affect
+local objects. A simulated broker exercises Haymaker under chosen conditions.
+Keep deliberate gaps in history separate from claims about live delivery.
+
+Extend the closest scenario through the next meaningful action. For example,
+after a failed optional take-profit restoration, check the working stop,
+request a regular close and inspect the submitted side, size and OCA group.
+Fill the close. Compare Book and broker holdings and verify sibling cancellation.
+A check of the failure flag alone would miss a reservation that prevents the
+close. For a durable guarantee restore a new Book and repeat the next action
+without replaying transient callbacks. Remove duplicate scenarios only when
+the remaining tests still check each distinct outcome.
+See [sync order](order-recovery.md#sync-order) and
+[roll checkpoints](futures-rolling.md#signal-roll-checkpoints).
+
 Run the simulator checks and compare events with the installed `ib_insync`
 wrapper from the repository root.
 
@@ -118,12 +136,10 @@ wrapper from the repository root.
 .venv/bin/python -m pytest -q tests/test_broker_parity.py -k 'wrapper or local_cancellation'
 ```
 
-The disconnected wrapper tests establish how the library updates Trades,
-filters duplicates and emits events for the messages supplied. Follow the
-[order lifecycle and accounting rules](../AGENTS.md#book-controller-and-recovery-safety)
-for connected sessions. A simulated delay, missing message or OCA outcome
-cannot establish what IB sends. Follow the
-[offline testing policy](../AGENTS.md#validation) for unresolved questions.
+Check Trade updates, duplicate filtering and emitted events against the
+[accounting rules](../AGENTS.md#book-controller-and-recovery-safety).
+Follow the [offline testing policy](../AGENTS.md#validation) for questions
+that still need a broker observation.
 
 Use the installed wrapper's Trade cache for reconciliation tests. A session
 Trade appears in `IB.openTrades()` exactly while `Trade.isDone()` is false.
@@ -244,4 +260,4 @@ evidence on both paths.
   conversion tests check holdings and protection across restarts.
 
 These checks use synthetic data. Follow the [cutover and rollback
-procedure](source/execution.rst#cutover-and-rollback) before deployment.
+procedure](source/recovery.rst#cutover-and-rollback) before deployment.

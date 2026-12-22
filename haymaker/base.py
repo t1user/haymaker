@@ -132,57 +132,12 @@ class Atom:
             default, and ``ActiveNext.NEXT`` for components
             that intentionally operate on the early-entry contract. PREVIOUS is
             reserved for direct selector and registry queries.
-        ib (ib_insync.ib.IB): Runtime broker client.
-        book (Book): Runtime accounting and recovery service.
-        contract_registry (haymaker.contract_registry.ContractRegistry): Runtime contract qualification
-            and selection registry.
-        request_restart (Callable | None): Current supervisor restart callback,
-            or ``None`` before one has been installed.
-        contract_details (haymaker.details_processor.Details): Details for the resolved :attr:`contract`.
-            These normally become available during startup. Missing details
-            produce an empty ``Details`` value and an error log.
-        contract_selector (haymaker.contract_selector.AbstractBaseContractSelector): Selector registered
-            for the contract specification. Access raises until a contract has been
-            assigned and its selector initialized by the runtime.
 
-    Note:
-        The public methods and operations are:
-
-        * ``Atom()`` initializes the standard events. Subclass constructors must
-          call ``super().__init__()``.
-        * ``onStart(data, source=None)`` performs startup and forwards its
-          arbitrary mutable payload downstream.
-        * ``onData(data, *args)`` processes one input. The base implementation
-          always raises ``NotImplementedError``.
-        * ``onFeedback(data, *args)`` forwards feedback toward the preceding
-          Atom.
-        * ``onContractChanged(old_contract, new_contract)`` reacts when the
-          resolved contract changes; Controller remains responsible for rolling
-          held positions.
-        * ``contract_spec`` returns a copy of the assigned declaration,
-          independent of current ACTIVE/NEXT selection. ``contract_selector``
-          exposes its initialized chain and Contract-selection operations.
-        * ``validate_source(source)`` returns normally for a compatible
-          prospective upstream Atom and raises for structural incompatibility.
-          The default accepts every Atom.
-        * ``connect(*targets)`` connects this Atom directly to one or more
-          downstream targets after all targets validate the source and returns
-          this Atom.
-        * ``disconnect(*targets)`` removes direct startup, data, and
-          reverse-feedback connections and returns this Atom.
-        * ``clear()`` removes all outgoing startup and data connections,
-          including the reverse-feedback links created by :meth:`connect`.
-        * ``pipe(*targets)`` builds a linear :class:`Pipe` beginning with this
-          Atom.
-        * ``repr(atom)`` returns a concise representation of its non-default
-          instance state and resolved contract.
-        * Dataclass-based Atom subclasses must use ``@dataclass(eq=False)`` at
-          every dataclass-decorated inheritance level. Atoms are stateful graph
-          nodes, so identically configured instances retain distinct identity
-          equality and remain hashable.
-
-        ``source += target`` is shorthand for ``source.connect(target)`` and
-        ``source -= target`` is shorthand for ``source.disconnect(target)``.
+    Call ``super().__init__()`` to create the events. Set ``eq=False`` on
+    every dataclass in the hierarchy so identically configured nodes retain
+    separate identities. ``source += target`` and ``source -= target`` connect
+    and disconnect a target. See :ref:`contract-example` for a custom Atom
+    in a live strategy.
 
     Example:
         A custom Atom can process any Python value::
@@ -265,7 +220,7 @@ class Atom:
 
         Returns:
             Contract details registered for :attr:`contract`. If details are
-            unavailable, returns an empty :class:`Details` object and logs the
+            unavailable, returns an empty :class:`~haymaker.details_processor.Details` object and logs the
             missing contract.
         """
         details = self.contract_registry.get_details(self.contract)
@@ -507,6 +462,10 @@ class Atom:
 
 class Pipe(Atom):
     """Connect several Atoms into one composable linear pipeline.
+
+    For example, ``Pipe(streamer, signals, portfolio)`` keeps all three
+    members connected. ``first`` receives startup and input, and ``last``
+    supplies the downstream events. See :ref:`contract-example`.
 
     Pass members in data-flow order. ``Pipe`` forwards input and startup to the
     first member, exposes the last member's output, and routes feedback from the

@@ -17,8 +17,9 @@ retaining that one broker-position snapshot. The ordered flow is:
 3. Fail on unexplained mismatches by default. With ``position_mismatch_policy``
    set to ``correct``, apply the existing position/target correction rules.
 4. Skip correction trades when unresolved unknown broker orders remain active.
-5. Resume persisted rolls and let ExecutionModels restore initial brackets
-   using reconciled entry fills and already initialized Contract details.
+5. Recover initial protection using reconciled entry fills and initialized
+   Contract details, then resume persisted rolls. Repeat the comparison if
+   roll recovery changed Book.
 6. Delegate remaining bracket-record and broker stop-loss protection handling to
    :mod:`haymaker.controller.sync_brackets`.
 

@@ -78,7 +78,7 @@ Custom logging configuration can change names, formats, levels and destinations.
 
 ## Connectivity and recovery investigations
 
-Use the [supervisor guide](../haymaker/supervisor/AGENTS.md) for state transitions,
+Use the [supervisor guide](supervisor.md) for state transitions,
 code policy and hold ordering. Verify four separate outcomes: API connectivity,
 broker request usability, resumed subscriptions and order/position reconciliation.
 A successful probe alone does not prove the other outcomes.

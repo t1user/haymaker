@@ -69,6 +69,12 @@ class _PandasSignalCalculation(SignalCalculation):
 class SignalModel(Atom, ABC):
     """Produce standard Signals for one named signal stream and Contract.
 
+    Construct during strategy import. Each input accepted by your calculation
+    produces one Signal. Contract selection happens when the message is
+    built. Override :meth:`select_signal_contract` to choose a different
+    member and :meth:`validate_signal_value` to reject values outside your
+    domain. See :ref:`contract-example`.
+
     Args:
         signal_key: Stable identity used by Portfolio, Book, and execution.
         contract: Contract to which generated Signals apply.
@@ -196,9 +202,14 @@ SignalFields = str | tuple[str, str]
 class PandasSignalModel(SignalModel, ABC):
     """Calculate a Signal from the last row of a pandas dataframe.
 
+    Implement :meth:`df` and return a nonempty frame. The model emits
+    one Signal per input and optionally queues the calculated frame before
+    emission. Leave ``onData`` and envelope construction to the model.
+    See :ref:`signal-example` for a complete subclass.
+
     Args:
         signal_key: Stable logical input identity.
-        contract: Signal Contract contract_spec.
+        contract: Contract specification for the emitted Signal.
         signal_type: State or event semantics.
         signal_fields: Calculated row field containing a scalar Signal value,
             or an ``(entry, exit)`` field-name tuple that creates a SignalPair.
@@ -207,6 +218,8 @@ class PandasSignalModel(SignalModel, ABC):
             explicit collection copies only those fields.
         persistence: ``False`` disables calculation-data persistence. ``True``
             creates a model-owned persistence object from runtime YAML defaults.
+            You can also supply a non-blocking ``SignalFramePersistence``
+            dedicated to this model.
 
     ``df(data)`` receives a dataframe converted from DataFrame, BarDataList,
     mapping, or dataframe-compatible data. The default row conversion derives

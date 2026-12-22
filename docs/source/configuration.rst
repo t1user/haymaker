@@ -207,8 +207,9 @@ persistence objects.
 
 ``futures``
    ``futures_roll_bdays`` controls when the selector advances ``ACTIVE`` and
-   positions outside the allowed ``ACTIVE``/``NEXT`` set become eligible for
-   rolling. ``futures_roll_margin_bdays`` advances ``NEXT`` earlier so strategy
+   the default policy considers only ``past_contracts`` for rolling into
+   ACTIVE. Later expiries stay in place. See :ref:`execution:Futures rolling`.
+   ``futures_roll_margin_bdays`` advances ``NEXT`` earlier so strategy
    atoms may route new entries away from the expiring contract while market
    data and existing positions remain on ``ACTIVE``. Selector dates are
    evaluated as timezone-naive UTC and refreshed on supervised workload start.

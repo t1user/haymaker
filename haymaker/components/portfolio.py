@@ -18,6 +18,11 @@ from .messages import PositionRequest, PositionTarget, Signal, SignalType
 class PortfolioStateMixin(Atom):
     """Opt into explicit persistence of a custom Portfolio's normalized state.
 
+    This mixin consumes and emits no messages itself. Put it first in
+    the base list so your Portfolio still owns Signal processing. Startup
+    can arrive through more than one input. Restore once per workload if
+    reloading would overwrite newer allocation state.
+
     Declare a stable ``portfolio_key`` on your subclass and combine this mixin
     with :class:`Portfolio`. Call :meth:`load_state` before consuming inputs and
     :meth:`save_state` when your allocation state changes. Neither loading nor
@@ -63,7 +68,11 @@ class PositionAllocator(Protocol):
     """
 
     def target_for(self, request: PositionRequest) -> PositionTarget | None:
-        """Return the request's absolute signed target, or suppress it."""
+        """Return an absolute signed target, or ``None`` to skip the request.
+
+        Preserve the signal key, Contract and metadata. The wrapper adds
+        intent and the direction policy. A close requires zero quantity.
+        """
 
 
 Sizing = float | Mapping[str, float] | Callable[[PositionRequest], float]
@@ -79,7 +88,7 @@ class FixedSizeAllocator:
     Missing mapping entries raise ``KeyError``. The signed result is request
     direction multiplied by the allocated size; signal, Contract, and Signal
     metadata are preserved. PortfolioWrapper adds request intent when the
-    target enters the signal execution execution path.
+    target enters the signal execution path.
 
     Zero or negative sizes raise ValueError. To suppress a request, provide
     a custom PositionAllocator returning None rather than a zero OPEN target.
@@ -115,13 +124,16 @@ class FixedSizeAllocator:
 class PortfolioWrapper(Atom):
     """Adapt signal execution PositionRequests to a narrow allocator.
 
+    For example, ``PortfolioWrapper(FixedSizeAllocator(2))`` requests
+    two units in the chosen direction or zero on close. The wrapper keeps
+    no allocation history. Supply a custom allocator as in :ref:`signal-example`.
+
     Args:
         allocator: Object implementing :class:`PositionAllocator`.
 
-    The wrapper accepts only requests with mandatory intent and emits zero or
-    one absolute PositionTarget. It is the supported adapter for dedicated
-    signal execution execution paths; account-wide recomputation uses
-    :class:`Portfolio` directly.
+    Supply a PositionRequest with mandatory intent. The wrapper emits at
+    most one absolute PositionTarget. For account-wide recomputation use
+    :class:`Portfolio`.
 
     The wrapper preserves the request Contract, including on CLOSE. It does
     not look up holdings: BracketExecutionModel resolves the signal's held
@@ -162,6 +174,12 @@ class PortfolioWrapper(Atom):
 
 class Portfolio(Atom, ABC):
     """Base account-wide Signal-to-target decision boundary.
+
+    Share one instance across input paths as in :ref:`contract-example`.
+    Override :meth:`process` to yield zero or more PositionTargets without
+    signal keys or intent. To act on completion, override ``onFeedback``
+    and check the target against your pending decision. Feedback may
+    repeat after recovery.
 
     Args:
         signal_keys: Optional complete expected signal universe. ``None`` enables
@@ -269,7 +287,12 @@ class Portfolio(Atom, ABC):
 
     @abstractmethod
     def process(self, signal: Signal) -> Iterable[PositionTarget]:
-        """Update Portfolio policy and return zero or more absolute targets."""
+        """Update allocation state and yield absolute targets.
+
+        The base class checks membership and SignalType before calling
+        this hook. Return an empty iterable to emit nothing. Combine all
+        contributions to the same Contract before emitting its target.
+        """
 
 
 __all__ = [

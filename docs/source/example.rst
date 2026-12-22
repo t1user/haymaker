@@ -1,195 +1,107 @@
-********************
-Composition Examples
-********************
+Building and extending a strategy
+=================================
 
-Strategy modules are imported after ``LiveRuntime`` has installed a ready
-runtime context. Construct components at module scope and keep the resulting
-pipeline referenced by the module.
+Choose one execution mode per process. Use :ref:`signal-example` for a
+position with its own stop and :ref:`contract-example` for a Portfolio
+that manages the total on each Contract. Both examples are complete Python
+modules. Haymaker installs the runtime before importing a strategy. Construct
+the graph at module scope and retain a reference to each pipeline.
 
-Signal execution bracketed strategy
-===================================
+These examples can place orders when loaded by the live CLI. The offline
+tests in ``tests/test_component_docstrings.py`` supply synthetic observations
+and a simulated broker. Review :doc:`configuration`, :doc:`storage` and
+:ref:`position-mismatch-policy` before deploying a strategy.
 
-This flow turns a dataframe STATE signal into one independently attributed
-position identity:
+.. _signal-example:
 
-.. code-block:: python
+Signal execution with a custom stop
+-----------------------------------
 
-   import ib_insync as ibi
-   import pandas as pd
+:download:`Download signal_strategy.py <../examples/signal_strategy.py>`
 
-   from haymaker.base import Pipe
-   from haymaker.components import (
-       BracketExecutionModel,
-       FuturesPandasAggregator,
-       FixedSizeAllocator,
-       FixedStop,
-       HistoricalDataStreamer,
-       BinarySignalProcessor,
-       PandasSignalModel,
-       PortfolioWrapper,
-       SignalType,
-   )
+The historical streamer supplies completed bars. The aggregator uses
+the same runtime store to maintain a continuous futures DataFrame.
+``ibi.Future`` without an expiry declares the series. At startup the registry
+selects a concrete Future. See :ref:`execution:Contract specifications and concrete Contracts`.
 
+.. literalinclude:: ../examples/signal_strategy.py
+   :language: python
 
-   CONTRACT = ibi.ContFuture("ES", exchange="CME")
-   SOURCE = "trend.es.daily"
+* Implement :meth:`~haymaker.components.PandasSignalModel.df` to return a
+  nonempty, ordered DataFrame. ``assign`` leaves the shared input alone.
+  The last row supplies the Signal value and ``mean_range``. With fewer
+  than 50 bars the comparison produces a flat STATE. To use different row
+  semantics, override :meth:`~haymaker.components.PandasSignalModel.row_to_calculation`
+  and return a :class:`~haymaker.components.SignalCalculation`.
+* The processor decides whether to open or close. A zero STATE requests
+  flat. A zero EVENT would leave the position alone. The direction block
+  prevents this model from immediately reopening after a protective exit.
+* Implement :meth:`~haymaker.components.PositionAllocator.target_for` on an
+  ordinary object. Return one absolute target or ``None``. Delegating to
+  ``FixedSizeAllocator`` retains the signal key, Contract and metadata.
+  ``PortfolioWrapper`` applies intent and the direction policy. A close
+  must still pass through when the latest range is unusable.
+* To change only the stop calculation, override
+  :meth:`~haymaker.components.AbstractBracketLeg._order`. This leg raises
+  the minimum distance and lets ``FixedStop`` supply the IB order fields.
+  For a mean range of 0.25 and tick of 0.25, a long entry at 100 gets
+  a sell stop at 99. The execution model owns placement and OCA membership.
+  Keep the saved input name and leg behavior compatible on restart.
+  See :ref:`execution:Initial and missing protection`.
 
+The model queues its calculation history before emitting a Signal.
+See :ref:`advanced-storage-configuration` for custom stores and audit references.
 
-   class TrendModel(PandasSignalModel):
-       """Emit long/flat STATE from a calculated dataframe."""
+.. _contract-example:
 
-       def df(self, data: pd.DataFrame) -> pd.DataFrame:
-           result = data.copy()
-           result["fast"] = result["close"].rolling(20).mean()
-           result["slow"] = result["close"].rolling(50).mean()
-           result["atr"] = (
-               result["high"] - result["low"]
-           ).rolling(20).mean()
-           result["signal"] = (result["fast"] > result["slow"]).astype(float)
-           return result
+Contract execution with a shared Portfolio
+------------------------------------------
 
-   streamer = HistoricalDataStreamer(
-       contract=CONTRACT,
-       durationStr=100,
-       barSizeSetting="1 day",
-       whatToShow="TRADES",
-       datastore=True,
-   )
-   frames = FuturesPandasAggregator()
-   signals = TrendModel(
-       SOURCE,
-       CONTRACT,
-       SignalType.STATE,
-       persistence=True,
-   )
-   processor = BinarySignalProcessor(respect_blocked_direction=True)
-   allocation = PortfolioWrapper(FixedSizeAllocator(1))
-   execution = BracketExecutionModel(
-       SOURCE,
-       name="trend_es_brackets",
-       stop=FixedStop(3),
-   )
+:download:`Download contract_strategy.py <../examples/contract_strategy.py>`
 
-   strategy: Pipe = streamer.pipe(
-       frames,
-       signals,
-       processor,
-       allocation,
-       execution,
-   )
+Each path has its own streamer, custom Atom and SignalModel. Both paths use
+one Portfolio, one Router and one execution model. Each stock has one signal,
+so a new observation can replace that stock's target independently.
 
-``datastore=True`` on the streamer and the aggregator's default constructor
-resolve the same cached runtime store for this bar size, data type, and RTH
-policy. The aggregator restores and periodically saves the complete DataFrame;
-on a later process start, the streamer reads the persisted endpoint and
-requests only the missing broker history. See
-:ref:`advanced-storage-configuration` when the runtime defaults are
-unsuitable.
+.. literalinclude:: ../examples/contract_strategy.py
+   :language: python
 
-``TrendModel`` places ``atr`` in Signal metadata. ``FixedSizeAllocator``
-preserves it in the PositionTarget, and ``FixedStop`` consumes it after the
-entry is completely filled. Book assigns a fresh ``position_id`` to the
-position, while Controller carries signal and position attribution to every
-order and any optional blotter row.
+* Override :meth:`~haymaker.base.Atom.onData` to consume the upstream
+  message. Emit explicitly. ``LatestBar`` inherits startup, reverse feedback
+  and event creation. Call ``super().__init__()`` if you add a constructor.
+  For per-workload setup, override :meth:`~haymaker.base.Atom.onStart`
+  and forward startup after initialization. For connection checks, raise
+  in :meth:`~haymaker.base.Atom.validate_source`.
+* Implement :meth:`~haymaker.components.SignalModel.calculate_signal`.
+  Return the calculated value and observation time. Haymaker supplies
+  the signal key, Contract, type and creation time. Add domain checks in
+  :meth:`~haymaker.components.SignalModel.validate_signal_value`.
+* Implement :meth:`~haymaker.components.Portfolio.process` as an iterable
+  of zero or more absolute targets without signal key or intent. To combine
+  several signals on one Contract, keep each contribution and emit their
+  sum. To move an allocation between expiries, also emit the reduced target
+  on the old expiry. See :ref:`storage:Custom Portfolio recovery` for saved
+  allocation state and :ref:`execution:Execution completion feedback` for
+  sequencing decisions after fills.
+* ``WholeShares.accept`` validates before delegating to serial execution.
+  Return the base result so only accepted decisions reach Controller for
+  verification. This check applies to incoming targets. Recovery resumes
+  previously accepted targets under the same model name. The model waits
+  for a working adjustment before acting on a newer target for that stock.
 
-An EVENT model uses ``SignalType.EVENT``. Its zero values are ignored by the
-processor instead of requesting a flat position. Repeating a non-zero EVENT
-represents another event, although signal execution processing still suppresses
-actions that are already satisfied by effective quantity.
+Writing a different execution model
+-----------------------------------
 
-Account-wide contract Portfolio
-===============================
-
-A contract Portfolio receives raw Signals from several signals and may change
-several execution targets after any one input:
-
-.. code-block:: python
-
-   from collections.abc import Iterable
-
-   import ib_insync as ibi
-
-   from haymaker.components import (
-       ExecutionRouter,
-       ExecutionRule,
-       Portfolio,
-       PositionTarget,
-       SerialTargetExecutionModel,
-       Signal,
-       symbol_is,
-   )
-
-
-   class EqualWeightPortfolio(Portfolio):
-       """Keep the latest STATE direction and emit all registered targets."""
-
-       def __init__(
-           self,
-           contracts: dict[str, ibi.Contract],
-           size: float,
-       ) -> None:
-           super().__init__(signal_keys=contracts)
-           self.contracts = contracts
-           self.size = size
-           self.latest: dict[str, float] = {}
-
-       def process(self, signal: Signal) -> Iterable[PositionTarget]:
-           self.latest[signal.signal_key] = signal.value
-           return (
-               PositionTarget(
-                   contract=self.contracts[signal_key],
-                   target_quantity=(
-                       0
-                       if value == 0
-                       else self.size if value > 0 else -self.size
-                   ),
-               )
-               for signal_key, value in self.latest.items()
-           )
-
-
-   contracts = {
-       "trend.es": ibi.Future(
-           conId=123,
-           symbol="ES",
-           exchange="CME",
-       ),
-       "trend.nq": ibi.Future(
-           conId=456,
-           symbol="NQ",
-           exchange="CME",
-       ),
-   }
-   portfolio = EqualWeightPortfolio(contracts, size=2)
-   index_model = SerialTargetExecutionModel(name="index_targets")
-   router = ExecutionRouter(
-       rules=[
-           ExecutionRule(
-               predicate=symbol_is("ES"),
-               model=index_model,
-           ),
-           ExecutionRule(
-               predicate=symbol_is("NQ"),
-               model=index_model,
-           ),
-       ]
-   )
-   portfolio.connect(router)
-
-   es_signal_model.connect(portfolio)
-   nq_signal_model.connect(portfolio)
-
-The example Portfolio implements its own immediate STATE recomputation policy.
-A synchronized implementation could instead require ``as_of``, wait for all
-registered signals, define duplicate/late input handling, and persist its
-normalized mapping under a stable ``portfolio_key`` through Book.
-
-Each target is an absolute setpoint for its concrete Contract. This example
-uses distinct Contracts for its two signals; a Portfolio combining several
-signals on the same Contract must aggregate their allocations before emitting
-one target. Signal allocation state is not inferred from net broker fills. If a newer target arrives while an
-adjustment order works, it retains only the newer target and
-re-evaluates after completion. Router rules are evaluated in declaration order;
-current rules remain authoritative. On restart, an active TARGET_ADJUSTMENT
-must still select the model that submitted it or the Router blocks locally;
-idle recovered targets are reassigned to the model selected by current rules.
+Prefer the built-in model when only validation or order fields differ.
+A new :class:`~haymaker.components.ExecutionModel` must declare ``mode``,
+call the base initializer with a stable name and implement both
+:meth:`~haymaker.components.ExecutionModel.accept` and
+:meth:`~haymaker.components.ExecutionModel.recover`.
+The base registers the mode, connects Controller, calls recovery once per
+workload and emits accepted targets. The subclass must validate ownership,
+respect suspension and pending work, save decisions through Book and submit
+through Controller. Rebind outstanding work and recompute from the latest
+target and actual fills on recovery. Emit ``targetReachedEvent`` only after
+convergence. Never depend on replay of an old callback. For futures, keep
+the executor compatible with the selected mode and unfinished rolls.
+See :ref:`execution:Execution and routing` and :ref:`execution:Futures rolling`.

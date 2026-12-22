@@ -59,6 +59,10 @@ class WrongStreamer(Exception):
 class FuturesPandasAggregator(Atom):
     """Maintain and emit a complete DataFrame from historical bar snapshots.
 
+    See :ref:`signal-example` for construction. At startup the aggregator
+    adopts the streamer's role and request settings. On a Contract change
+    it clears the maintained frame and rebuilds history on the next snapshot.
+
     Use this component between
     :class:`~haymaker.components.HistoricalDataStreamer` and a DataFrame
     consumer such as :class:`~haymaker.components.PandasSignalModel`. It is
@@ -90,18 +94,13 @@ class FuturesPandasAggregator(Atom):
             logged before the next interval retries the complete frame.
 
     Input:
-        Complete ``ib_insync.BarDataList`` snapshots emitted by a
+        Cumulative snapshots of completed ``BarData`` objects from a
         :class:`~haymaker.components.HistoricalDataStreamer`.
 
     Emits:
         The complete current ``pandas.DataFrame`` after each processed
         snapshot. Branches receive the maintained DataFrame object and must
         copy it before mutation.
-
-    Attributes:
-        store: Resolved awaited datastore. With default configuration it becomes
-            available during ``onStart()`` after the streamer request identity
-            is known.
 
     Raises:
         TypeError: If ``datastore`` is ``False`` or ``None``, or if the
@@ -166,6 +165,7 @@ class FuturesPandasAggregator(Atom):
 
     async def set_timer(self) -> None:
         # if many objects created, they shouldn't all save at the same time
+        """Start periodic saving once, staggering simultaneous subscriptions."""
         await asyncio.sleep(random.randint(0, 30))
         if self._save_timer is not None:
             return
@@ -192,6 +192,7 @@ class FuturesPandasAggregator(Atom):
         return super().onStart(data, source)
 
     def sync_with_streamer(self, streamer: Atom) -> None:
+        """Adopt the historical streamer's role, specification and request settings."""
         if not is_dataclass(streamer):
             raise TypeError(f"Streamer: {streamer} must be a dataclass")
         # sync contract with streamer
@@ -240,7 +241,7 @@ class FuturesPandasAggregator(Atom):
         return self._store
 
     def onData(self, data: ibi.BarDataList, *args: Any) -> Awaitable[None]:
-        """Capture the workload at dispatch, before Eventkit schedules the write."""
+        """Queue the snapshot for this workload, discarding stale work on restart."""
         return self._queue.put((self._workload_generation, data))
 
     async def _process_queued(self, item: tuple[int, ibi.BarDataList]) -> None:
@@ -249,6 +250,7 @@ class FuturesPandasAggregator(Atom):
             await self.process_data(data)
 
     async def process_data(self, data: ibi.BarDataList) -> None:
+        """Merge unseen bars and emit the maintained frame if input advanced."""
         generation = self._workload_generation
         bars = self._unseen_bars(data)
         if not bars:
@@ -303,6 +305,7 @@ class FuturesPandasAggregator(Atom):
         return list(data[start:])
 
     def append_data(self, *dfs: pd.DataFrame) -> pd.DataFrame:
+        """Merge frames into the maintained history and return the result."""
         self._df = misc.concat_dfs(self._df, *dfs)
         return self._df
 
@@ -324,6 +327,10 @@ class FuturesPandasAggregator(Atom):
         return self._df
 
     async def save_data(self, *args) -> None:
+        """Save the current frame unless it is empty or a save is in progress.
+
+        Failures are logged. The next periodic tick can retry the full frame.
+        """
         if self._df.empty:
             return
         if self._save_in_progress:
@@ -340,10 +347,7 @@ class FuturesPandasAggregator(Atom):
             self._save_in_progress = False
 
     def process_current_data(self, data: pd.DataFrame) -> pd.DataFrame:
-        """
-        Return only the part of the `data` that corresponds to the
-        period when current contract is active.
-        """
+        """Keep rows starting at the selected Contract's required history boundary."""
         contract = cast(ibi.Future, self.contract)
         date_range = self._compute_date_range(contract)
         if date_range is None:
@@ -352,36 +356,11 @@ class FuturesPandasAggregator(Atom):
         return data.loc[self._tz(start) :]  # type: ignore
 
     async def acquire_back_data(self, current_df: pd.DataFrame) -> pd.DataFrame:
-        """
-        This method is being called by :meth:`onData` if there is no
-        data in self._df.  This happens if:
+        """Build the initial history after startup or an expiry change.
 
-            1. this is a fresh start of the system, or
-
-            2. this is a restart and data has been reset after
-               contract change
-
-        :meth:`onData` has already received data since last save.  We
-        should not re-acquire it here.  In principle all required data
-        should be available in database, falling back on broker only
-        if it's an empty database (no data for a contract at all).  We
-        should never call on broker for current contract data, this
-        should be provided by :class:`HistoricalDataStreamer`.
-
-        If it's a new contract after a roll (not saved in database
-        yet), :meth:`onData` would have received all necessary data
-        for this contract already, but we most likely need to stich it
-        with previous contract(s), data for which data is availalbe in
-        the database.
-
-        `data` param contains the data for current contract, if there
-        is no data for current contract in the database, this is the
-        data from broker that we should use to stich with previous
-        contracts.
-
-        It may be necessary to pull data for current contract from
-        database, in which case it's a regular case, where we stich
-        data from database and splice it newer data in :meth:`onData`.
+        Use the streamer's current frame and any stored history for the
+        selected Contract. For earlier expiries with no stored data, request
+        history and save the result before stitching the series.
         """
         dfs = {}
 
@@ -499,6 +478,7 @@ class FuturesPandasAggregator(Atom):
 
     @staticmethod
     def to_datetime(date):
+        """Normalize a broker date for history comparisons."""
         try:
             return date.to_pydatetime()
         except Exception:
@@ -538,27 +518,10 @@ class FuturesPandasAggregator(Atom):
 
     @cached_property
     def datapoints(self) -> int:
-        """
-        durationStr can be given either directly as a str acceptable
-        by :meth:`ib_insync.IB.reqHistoricalData` or number of
-        required datapoints.  If it's given a str, it needs to be
-        converted into datapoints.
+        """Return the requested bar count or estimate it from an IB duration.
 
-        This is reverse to what :class:`HistoricalDataStreamer` does,
-        which needs to use durationStr directly if it's given as str
-        or convert to str if it's given as number of required
-        datapoints.
-
-        Data will be converted only once, i.e. either by Streamer or
-        by Stitcher.  Converting data twice (eg.  str -> int -> str)
-        would be wrong since every conversion entails a degree of
-        rounding, which would make us get further away from the the
-        duration requested by the user.
-
-        Conversion from str to int is approximated, rounded down.
-        Given querks of how many datapoints the broker returns for a
-        particular query, the safest option is to assume, it will be a
-        day less than really requested.
+        String durations allow for a shorter response. The aggregator keeps
+        the count supplied by the streamer when it is already numeric.
         """
         durationStr = self._streamer_params["durationStr"]
         if isinstance(durationStr, str):
@@ -573,19 +536,10 @@ class FuturesPandasAggregator(Atom):
             return durationStr
 
     def offset_by_durationStr(self, now: datetime | None = None) -> datetime:
-        """Return the earliest required timezone-naive UTC timestamp.
+        """Return the earliest required naive UTC timestamp.
 
-        ``durationStr`` can be either a string accepted by
-        :meth:`ib_insync.IB.reqHistoricalData` or a number of required
-        datapoints. Both cases are accounted for in this method. The returned
-        range includes extra history to facilitate stitching data from
-        different contracts.
-
-        Args:
-            now: Timezone-naive UTC endpoint. Defaults to the current UTC time.
-
-        Returns:
-            Earliest timestamp required for the configured history window.
+        Pass an optional naive UTC endpoint. For a bar count the estimate
+        uses the connected streamer's interval and typical session length.
         """
         durationStr = self._streamer_params["durationStr"]
         if now is None:
@@ -607,6 +561,7 @@ class FuturesPandasAggregator(Atom):
 
     @staticmethod
     def expiry_from_contract(contract: ibi.Contract) -> datetime:
+        """Parse an exact eight-digit expiry as a naive datetime."""
         return datetime.strptime(contract.lastTradeDateOrContractMonth, "%Y%m%d")
 
     @cached_property
@@ -617,6 +572,7 @@ class FuturesPandasAggregator(Atom):
     def onContractChanged(
         self, old_contract: ibi.Contract, new_contract: ibi.Contract
     ) -> None:
+        """Discard the old frame and timestamp before rebuilding history."""
         self._df = pd.DataFrame()
         self._last_data_point = None
         super().onContractChanged(old_contract, new_contract)
@@ -916,6 +872,9 @@ class _DataFrameGrouper(Atom, ABC):
 class CountGrouper(_DataFrameGrouper):
     """Regroup a DataFrame into rows containing a fixed source-row count.
 
+    Connect ``frames.pipe(CountGrouper(5), signals)`` for five source
+    rows per group. Pass the full cumulative frame on each update.
+
     Each output uses the first open, maximum high, minimum low, last close,
     summed volume and ``barCount``, and a volume-weighted ``average`` when
     those columns are available. Unknown columns retain their final value.
@@ -952,6 +911,9 @@ class CountGrouper(_DataFrameGrouper):
 class TickGrouper(_DataFrameGrouper):
     """Regroup a DataFrame by cumulative source ``barCount`` values.
 
+    Connect ``frames.pipe(TickGrouper(500), signals)`` for groups of at
+    least 500 ticks. Include ``barCount`` in the cumulative frame.
+
     Whole source rows are assigned to a group, so its final ``barCount`` may
     exceed ``count``. The final group is excluded until it reaches the target.
 
@@ -985,6 +947,9 @@ class TickGrouper(_DataFrameGrouper):
 @dataclass(eq=False)
 class TimeGrouper(_DataFrameGrouper):
     """Regroup a date-indexed DataFrame into fixed pandas time buckets.
+
+    Connect ``frames.pipe(TimeGrouper("5min"), signals)`` to regroup
+    a cumulative frame of one-minute bars.
 
     Empty buckets are omitted. The final bucket is always treated as
     incomplete and is emitted only after a source row arrives in a later
@@ -1030,6 +995,9 @@ class TimeGrouper(_DataFrameGrouper):
 @dataclass(eq=False)
 class VolumeGrouper(_DataFrameGrouper):
     """Regroup a DataFrame into completed equal-volume rows.
+
+    For example, ``frames.pipe(VolumeGrouper(1000), signals)`` groups
+    whole rows until their total volume reaches at least 1,000.
 
     Use this component in a DataFrame aggregation pipeline when volume-based
     rows are preferred to the source bar interval. Unlike

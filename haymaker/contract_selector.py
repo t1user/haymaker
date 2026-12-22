@@ -68,6 +68,13 @@ def customize_month_end(month_end: datetime) -> datetime:
 
 @dataclass
 class AbstractBaseFutureWrapper(ABC):
+    """Expose one expiry and the dates used for futures selection.
+
+    Read the wrapper returned by ``selector.nth_contract(index)``.
+    Its ``contract`` is the concrete Future. Its reference date depends
+    on the instrument's delivery rules.
+    """
+
     # if empty ignored; otherwise only months listed will be included in chain
     active_months: ClassVar[list[int]] = []
 
@@ -77,7 +84,9 @@ class AbstractBaseFutureWrapper(ABC):
 
     @property
     @abstractmethod
-    def last_trading_day(self) -> datetime: ...
+    def last_trading_day(self) -> datetime:
+        """Return the instrument's reference date before the roll offset."""
+        ...
 
     @classmethod
     def from_details(
@@ -116,6 +125,7 @@ class AbstractBaseFutureWrapper(ABC):
 
     @property
     def roll_day(self) -> datetime:
+        """Return the reference date less the configured business-day offset."""
         return self.last_trading_day - self.roll_bdays * custom_bday
 
     def __str__(self) -> str:
@@ -286,6 +296,13 @@ class ContFutureSelector(DefaultSelector):
 
 @dataclass
 class FutureSelector(AbstractBaseContractSelector):
+    """Select eligible futures expiries for one date.
+
+    Use the initialized ``atom.contract_selector`` in a strategy.
+    Inspect ``all_contracts`` for eligible months including past expiries.
+    Query the registry for full qualification membership.
+    """
+
     # all dates are not timezone aware because that's how they come
     # from broker
     futuresChain: list[AbstractBaseFutureWrapper]
@@ -352,7 +369,7 @@ class FutureSelector(AbstractBaseContractSelector):
 
     @cached_property
     def contracts(self) -> list[AbstractBaseFutureWrapper]:
-        """Contracts eligible for trading sorted by roll_date."""
+        """Return eligible wrappers with a future roll day, starting at ACTIVE."""
         # all contracts are already sorted so just filter by date
         return [
             c for c in self.all_contracts if self._bdays(self.today, c.roll_day) > 0
@@ -360,10 +377,7 @@ class FutureSelector(AbstractBaseContractSelector):
 
     @cached_property
     def all_contracts(self) -> list[AbstractBaseFutureWrapper]:
-        """
-        Return all contracts sorted by roll_date.  Sorting happens
-        here.
-        """
+        """Return the wrappers for eligible months in roll order, including past ones."""
         return sorted(
             [c for c in self.futuresChain if c.isActiveMonth],
             key=lambda x: x.roll_day,
@@ -371,10 +385,7 @@ class FutureSelector(AbstractBaseContractSelector):
 
     @cached_property
     def past_contracts(self) -> list[AbstractBaseFutureWrapper]:
-        """
-        Contracts earlier than current active contract (may be expired
-        or not) sorted by roll_date.
-        """
+        """Return eligible wrappers whose roll day has arrived, in roll order."""
         return [
             c for c in self.all_contracts if self._bdays(self.today, c.roll_day) <= 0
         ]
@@ -472,16 +483,10 @@ class FutureSelector(AbstractBaseContractSelector):
 
     @property
     def next_contract(self) -> ibi.Future:
-        """
-        Return upcoming contract during days before active contract's
-        expiry. This period is defined by
-        ``roll_margin_bdays``. During other periods
-        return active contract.
+        """Return ACTIVE until the early-entry margin.
 
-        Various atoms might chose to use next contract instead of
-        active one for instance to avoid openning new positions in a
-        contract that is just about to expire.  How this property is
-        used is fully up to the user.
+        Inside the margin return the next eligible Future, falling back
+        to ACTIVE if the chain has no later member.
         """
         return self._next_contract().contract
 

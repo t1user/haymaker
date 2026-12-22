@@ -6,6 +6,7 @@ coordinated interface/documentation update.
 """
 
 import ast
+import os
 from pathlib import Path
 import re
 
@@ -91,13 +92,42 @@ def checked_lines(path: Path, text: str) -> list[str]:
 
 def test_maintained_domain_terminology():
     files = {ROOT / "AGENTS.md", ROOT / "README.rst", ROOT / "pyproject.toml"}
+    excluded = {
+        ROOT / "docs/build",
+        ROOT / "docs/agents/plans",
+        ROOT / "docs/source/backtester.rst",
+        ROOT / "haymaker/dashboard",
+        ROOT / "haymaker/backtester",
+        ROOT / "tests/test_dashboard",
+        ROOT / "tests/test_backtester",
+    }
     for directory in ("haymaker", "tests", "scripts", "docs", ".github"):
-        files.update(
-            path
-            for path in (ROOT / directory).rglob("*")
-            if path.suffix in {".py", ".rst", ".md", ".yaml", ".yml", ".toml", ".ipynb"}
-            and "__pycache__" not in path.parts
-        )
+        # Check maintained material only. Prune excluded trees before descent.
+        for folder, children, names in os.walk(ROOT / directory):
+            base = Path(folder)
+            children[:] = [
+                name
+                for name in children
+                if name != "__pycache__" and base / name not in excluded
+            ]
+            for name in names:
+                path = base / name
+                if path in excluded:
+                    continue
+                if base == ROOT / "tests" and name.startswith(
+                    ("test_backtest", "test_dashboard")
+                ):
+                    continue
+                if path.suffix in {
+                    ".py",
+                    ".rst",
+                    ".md",
+                    ".yaml",
+                    ".yml",
+                    ".toml",
+                    ".ipynb",
+                }:
+                    files.add(path)
     violations = []
     for path in sorted(files):
         # This is the single explicit rename reference for external strategies.

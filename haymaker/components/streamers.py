@@ -33,6 +33,11 @@ _REALTIME_BAR_DATA_TYPES = frozenset({"TRADES", "MIDPOINT", "BID", "ASK"})
 class Streamer(Atom, ABC):
     """Base class for broker subscriptions that emit live market data.
 
+    A source has no upstream input. Implement :meth:`streaming_func` for a
+    synchronous subscription with an ``updateEvent``. Override :meth:`run`
+    when the request is asynchronous or the update needs filtering.
+    See :ref:`contract-example` for a real-time bar subscription.
+
     Concrete streamers wrap one Interactive Brokers subscription, attach its
     update event to ``Atom.dataEvent``, and remain active while the runtime
     IB client is connected. Instantiate streamers during strategy composition;
@@ -68,12 +73,19 @@ class Streamer(Atom, ABC):
 
     @abstractmethod
     def streaming_func(self):
+        """Request the subscription for this workload.
+
+        The default runner forwards the returned object's ``updateEvent``
+        arguments unchanged. Use the resolved Contract at request time.
+        """
         raise NotImplementedError
 
     async def run(self) -> None:
-        """
-        Start subscription and start emitting data.  This is the main
-        entry point into the streamer.
+        """Start the graph and forward updates until disconnection.
+
+        The runtime calls this once per workload. A custom runner must
+        propagate startup, handle its subscription and detach its listeners
+        on exit.
         """
         # this will check if contract changed and trigger
         # `onContractChanged` if necessary
@@ -121,11 +133,16 @@ class Streamer(Atom, ABC):
 class HistoricalDataStreamer(Streamer):
     """Stream IB historical bars and continue with completed live bars.
 
+    In :ref:`signal-example` the streamer feeds a futures DataFrame.
+    On a new bar it advances the delivery timestamp before validation,
+    even if it skips that update. A change of Contract resets the
+    timestamp. Override :meth:`on_new_bar` to customize delivery.
+
     Use this source when a strategy needs an initial bar history followed by
     updates from ``reqHistoricalDataAsync(keepUpToDate=True)``. It emits a
     list of completed ``BarData`` objects, excluding the forming bar.
 
-    This experiment checks only the newest completed bar. If a required
+    Validation checks only the newest completed bar. If a required
     price is missing or nonfinite, the streamer logs the fields at INFO
     and skips that update. A later snapshot can include the rejected bar
     in calculations and storage. The streamer does not backfill it.
@@ -139,7 +156,8 @@ class HistoricalDataStreamer(Streamer):
         formatDate: IB timestamp format. ``2`` is the supported aware-UTC
             setting.
         datastore: ``False`` disables persisted-endpoint lookup. ``True`` uses
-            the runtime-default market-data store. Defaults to ``False``.
+            the runtime-default market-data store. Pass a configured
+            ``AsyncDataStore`` to read a custom endpoint. Defaults to ``False``.
         timeout: Runtime timeout policy override in seconds, ``True`` for the
             configured default, or ``False`` to disable monitoring.
 
@@ -176,6 +194,7 @@ class HistoricalDataStreamer(Streamer):
             )
 
     def streaming_func(self) -> Awaitable:
+        """Request history and live updates without a backfill deadline."""
         return self.ib.reqHistoricalDataAsync(
             self.contract,
             endDateTime="",
@@ -248,10 +267,12 @@ class HistoricalDataStreamer(Streamer):
         return date_to_delta_wrapper(start_date, self.barSizeSetting, margin=2)
 
     async def sync_last_bar_date(self) -> None:
+        """Seed the delivery timestamp from storage if no bar has been seen."""
         if self._last_bar_date is None:
             self._last_bar_date = await self.last_db_point()
 
     async def run(self) -> None:
+        """Start the graph, request history and forward new completed snapshots."""
         self.onStart({})
 
         # this starts subscription so that current price is readily available from ib
@@ -312,6 +333,7 @@ class HistoricalDataStreamer(Streamer):
     def onContractChanged(
         self, old_contract: ibi.Contract, new_contract: ibi.Contract
     ) -> None:
+        """Clear the old delivery timestamp before reading the new expiry."""
         self._last_bar_date = None
         super().onContractChanged(old_contract, new_contract)
 
@@ -319,6 +341,10 @@ class HistoricalDataStreamer(Streamer):
 @dataclass(eq=False)
 class MktDataStreamer(Streamer):
     """Stream IB level-one market-data ticker updates.
+
+    Use ``MktDataStreamer(contract, tickList="")`` for the default ticks.
+    The inherited runner forwards the live Ticker on each update.
+    Copy any fields you need to keep before the next update.
 
     Args:
         contract: Contract specification to subscribe to.
@@ -339,12 +365,17 @@ class MktDataStreamer(Streamer):
         Atom.__init__(self)
 
     def streaming_func(self) -> ibi.Ticker:
+        """Subscribe to market data for the currently selected Contract."""
         return self.ib.reqMktData(self.contract, self.tickList)
 
 
 @dataclass(eq=False)
 class RealTimeBarsStreamer(Streamer):
     """Stream completed IB real-time five-second bars.
+
+    Use ``RealTimeBarsStreamer(contract, "TRADES", useRTH=True)`` as in
+    :ref:`contract-example`. Each workload starts a new subscription.
+    Read the last item for the completed bar.
 
     Args:
         contract: Contract specification to subscribe to.
@@ -375,6 +406,7 @@ class RealTimeBarsStreamer(Streamer):
         Atom.__init__(self)
 
     def streaming_func(self) -> ibi.RealTimeBarList:
+        """Request five-second bars for the selected Contract."""
         return self.ib.reqRealTimeBars(
             self.contract,
             5,
@@ -384,11 +416,7 @@ class RealTimeBarsStreamer(Streamer):
         )
 
     async def run(self) -> None:
-        """
-        The difference to superclass is that here we connect the
-        `updateEvent` to intermediary function `onUpdateEvent`, which needs
-        to perform some additional checks before emitting `dataEvent`.
-        """
+        """Start the graph and send each update through :meth:`onUpdateEvent`."""
         self.onStart({})
         bars = self.streaming_func()
         bars.updateEvent.disconnect(self.onUpdateEvent)
@@ -416,6 +444,10 @@ class RealTimeBarsStreamer(Streamer):
 class TickByTickStreamer(Streamer):
     """Stream IB tick-by-tick ticker updates.
 
+    Use ``TickByTickStreamer(contract, "Last")`` to receive trades.
+    The inherited runner forwards a shared Ticker for this workload.
+    Read its ``tickByTicks`` on each update before the next batch arrives.
+
     Args:
         contract: Contract specification to subscribe to.
         tickType: IB tick type, for example ``"Last"`` or ``"BidAsk"``.
@@ -440,6 +472,7 @@ class TickByTickStreamer(Streamer):
         Atom.__init__(self)
 
     def streaming_func(self) -> ibi.Ticker:
+        """Request the configured tick stream for the selected Contract."""
         return self.ib.reqTickByTickData(
             contract=self.contract,
             tickType=self.tickType,

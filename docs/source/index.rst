@@ -17,8 +17,10 @@ Haymaker Documentation
    ib_message_codes
    terminology
    naming-migration
-   execution
    example
+   execution
+   recovery
+   components
    dataloader
    backtester
    research/index

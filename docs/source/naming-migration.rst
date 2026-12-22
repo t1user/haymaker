@@ -1,7 +1,7 @@
 Updating strategies and saved state
 ===================================
 
-Use :doc:`terminology` for the supported vocabulary and :doc:`execution` for
+Use :doc:`terminology` for the supported vocabulary and :doc:`example` for
 composition examples. Strategies from ``dev`` need to be adapted to the
 component APIs and their execution model names before startup. Preserve each
 strategy's identity as its ``signal_key`` when converting existing positions.
