@@ -36,8 +36,8 @@ order records remain authoritative for protective order status and fills.
 
 **Signal execution** manages independent signal positions.
 **Contract execution** manages aggregate positions for concrete contracts.
-One process uses one execution family. Brackets name protective order
-mechanisms; ``BracketExecutionModel`` and ``SerialTargetExecutionModel`` retain
+One process uses one execution family.
+``BracketExecutionModel`` and ``SerialTargetExecutionModel`` retain
 those mechanism-specific names. Models declare ``ExecutionMode.SIGNAL`` or
 ``ExecutionMode.CONTRACT``; Controller enforces this choice at model registration.
 Futures rolling uses the same mode; the corresponding roll executors are
@@ -64,6 +64,10 @@ and accounts for confirmed movements during unfinished signal rolls.
 
 Order evidence
 --------------
+
+A **bracket** is an order with the Haymaker role ``STOP_LOSS`` or
+``TAKE_PROFIT``. OCA group membership does not determine the role. A
+``CLOSE`` order is never a bracket, even if it shares an OCA group with one.
 
 A **resident order** is available through ``book.orders``. It can still be
 working, awaiting evidence or waiting for durable confirmation.

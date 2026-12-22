@@ -4,7 +4,11 @@ Haymaker is an event-driven Interactive Brokers framework built on `ib_insync`,
 with a historical dataloader and separate dataframe research tools. Live order
 execution, reconciliation and futures rolling are high-risk code.
 
-Use the [terminology reference](docs/source/terminology.rst) for domain names; new synonyms require an explicit decision and coordinated updates.
+Use the [terminology reference](docs/source/terminology.rst) in documentation,
+code comments, new function and variable names, diagnostics, and agent
+conversations about Haymaker. Preserve existing identifiers and broker messages
+verbatim when quoting them. New synonyms require an explicit decision and
+coordinated updates.
 
 ## Workflow and scope
 
