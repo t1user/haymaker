@@ -100,6 +100,7 @@ timeout: # Default stale-stream timeout policy.
   seconds: 300 # Seconds without data before a stream is stale.
   action: restart # Timeout response: restart or log.
 
-futures: # Live futures contract selection offsets.
-  futures_roll_bdays: 3 # Business days before expiry when ACTIVE advances.
+futures: # Target addresses, automatic rolling and contract selection.
+  auto_roll_futures: true # Target registered specifications and roll past holdings.
+  futures_roll_bdays: 3 # Business days before the wrapper's reference date for ACTIVE.
   futures_roll_margin_bdays: 3 # Days before ACTIVE roll when NEXT advances for entries.

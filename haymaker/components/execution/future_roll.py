@@ -26,7 +26,6 @@ from ...book import (
     RollParticipant,
     SignalPosition,
     RollState,
-    ContractTarget,
 )
 from ...validators import finite_number, non_empty_string
 from ..messages import StandardOrderRole
@@ -104,6 +103,7 @@ class FutureRollExecutor(ABC):
         )
         self.completedEvent = ev.Event("futureRollCompleted")
         self._controller: Controller | None = None
+        self._submitting: dict[str, RollState] = {}
 
     def __str__(self) -> str:
         """Return stable executor name and implementation class."""
@@ -153,6 +153,7 @@ class FutureRollExecutor(ABC):
 
     def suspend(self) -> None:
         """Release broker callbacks before the next connection reconciles."""
+        self._submitting.clear()
         for state in self.book.rolls.all(active_only=True):
             self._detach(state)
 
@@ -170,6 +171,65 @@ class FutureRollExecutor(ABC):
                 f"{state.executor_name}[{state.mode.value}]"
             )
         self.advance(state)
+
+    def _can_advance(self, state: RollState) -> bool:
+        if state.terminal or self.book.rolls.for_series(state.series_key) is not state:
+            return False
+        if state.stage is FutureRollStage.SUBMITTING_ROLL:
+            if self._submitting.get(state.series_key) is state:
+                return False
+            reason = "Unverified roll submission requires broker review"
+            self._block(state, reason)
+            raise RuntimeError(reason)
+        c = self.controller
+        return not (c.reset or c.zero or c.nuke)
+
+    def _waiting(self, state: RollState) -> RollState:
+        if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
+            return state
+        return self.book.update_roll(
+            replace(
+                state,
+                stage=FutureRollStage.WAITING_FOR_ACTIVE_WORK,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+
+    def _checkpoint_submission(
+        self, state: RollState, submit: Callable[[RollState, int], None]
+    ) -> None:
+        pending = replace(
+            state,
+            stage=FutureRollStage.SUBMITTING_ROLL,
+            updated_at=datetime.now(timezone.utc),
+        )
+        generation = self.controller.broker_generation
+        self._submitting[state.series_key] = pending
+
+        def confirmed() -> None:
+            if self._submitting.get(state.series_key) is not pending:
+                return
+            del self._submitting[state.series_key]
+            c = self.controller
+            if (
+                self.book.rolls.for_series(state.series_key) is not pending
+                or generation != c.broker_generation
+                or c.reset
+                or c.zero
+                or c.nuke
+                or c.sync_interrupted() is not None
+            ):
+                return
+            try:
+                submit(pending, generation)
+            except Exception as exc:
+                self.controller.disable_trading(f"Confirmed futures roll failed: {exc}")
+
+        try:
+            self.book.checkpoint_roll_submission(pending, confirmed)
+        except Exception:
+            self._submitting.pop(state.series_key, None)
+            raise
 
     def _bind_adjustment(self, trade: ibi.Trade, state: RollState) -> None:
         """Wake only the original waiting participant after accounting."""
@@ -332,10 +392,6 @@ class FutureRollExecutor(ABC):
         completed = replace(
             state,
             participant_index=len(state.participants),
-            completed_occurrences=(
-                *state.completed_occurrences,
-                *state.occurrence_keys,
-            ),
             stage=FutureRollStage.COMPLETE,
             roll_order_id=None,
             failure_reason=None,
@@ -347,37 +403,25 @@ class FutureRollExecutor(ABC):
 
 
 class ContractFutureRollExecutor(FutureRollExecutor):
-    """Roll a concrete contract holding and durably transfer its absolute target.
+    """Move a past holding into ACTIVE without changing desired exposure.
 
-    Existing endpoint adjustments finish first. A saved post-roll target
-    snapshot transfers the old target additively to the destination exactly
-    once; newer explicit Portfolio targets supersede that snapshot. Different
-    expiries in the same series may coexist. Override target_transfers() to
-    customize the target policy without replacing broker execution.
+    Wait for adjustments on the specification. Submit one signed spread
+    for the remaining holding and compare both expiries before release.
     """
 
     mode = ExecutionMode.CONTRACT
 
     def holdings(self) -> tuple[RollHolding, ...]:
-        """Return each non-flat concrete Future with its current target owner."""
-        result = []
-        for state in self.book.targets.all():
-            contract = state.contract
-            if not isinstance(contract, ibi.Future):
-                continue
-            key = self.book.targets.contract_spec_key(contract)
-            filled_quantity = self.book.positions.for_contract_spec(key).get(
-                contract, 0
+        """Include non-flat futures even when a failed decision left no target."""
+        return tuple(
+            RollHolding(
+                contract=position.contract,
+                filled_quantity=position.filled_quantity,
+                execution_model_name=owner,
             )
-            if filled_quantity:
-                result.append(
-                    RollHolding(
-                        contract=contract,
-                        filled_quantity=filled_quantity,
-                        execution_model_name=state.execution_model_name,
-                    )
-                )
-        return tuple(result)
+            for position, owner in self.book.positions.contract_holdings()
+            if isinstance(position.contract, ibi.Future)
+        )
 
     def create_state(
         self,
@@ -386,7 +430,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         new_contract: ibi.Future,
         holdings: Sequence[RollHolding],
     ) -> RollState:
-        """Capture one concrete holding; other expiries are independent."""
+        """Capture one concrete holding for this specification."""
         if len(holdings) != 1 or holdings[0].contract.conId != old_contract.conId:
             raise ValueError(
                 "A contract roll requires exactly one old-Contract holding"
@@ -406,34 +450,9 @@ class ContractFutureRollExecutor(FutureRollExecutor):
             ),
         )
 
-    def target_transfers(self, state: RollState) -> tuple[ContractTarget, ...]:
-        """Capture default post-roll targets before submission.
-
-        The old target becomes zero and is added to the destination's target.
-        A custom executor may override this allocation policy. Return absolute
-        ContractTargets; the executor saves them before any roll submission.
-        """
-        old = self.book.targets.for_contract(state.old_contract)
-        if old is None:
-            raise ValueError("Contract roll requires the old Contract's ContractTarget")
-        new = self.book.targets.for_contract(state.new_contract)
-        now = datetime.now(timezone.utc)
-        return (
-            replace(old, target_quantity=0, target_created_at=now, updated_at=now),
-            ContractTarget(
-                execution_model_name=(
-                    new.execution_model_name if new else old.execution_model_name
-                ),
-                contract=state.new_contract,
-                target_quantity=(new.target_quantity if new else 0)
-                + old.target_quantity,
-                target_created_at=now,
-            ),
-        )
-
     def advance(self, state: RollState) -> None:
-        """Wait for endpoint adjustments, execute the roll, or resume completion."""
-        if state.terminal:
+        """Wait for adjustments, execute the roll or resume completion."""
+        if not self._can_advance(state):
             return
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._recover_roll_order(state)
@@ -447,17 +466,11 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         }:
             self._block(state, f"Unsupported contract roll stage {state.stage.value}")
             return
-        active = tuple(
-            info
-            for contract in (state.old_contract, state.new_contract)
-            for info in self.book.orders.outstanding_adjustments(
-                contract=contract, role=StandardOrderRole.TARGET_ADJUSTMENT
-            )
+        active = self.book.orders.outstanding_adjustments(
+            contract_spec_key=state.series_key, role=StandardOrderRole.TARGET_ADJUSTMENT
         )
         if active:
-            self.book.update_roll(
-                replace(state, stage=FutureRollStage.WAITING_FOR_ACTIVE_WORK)
-            )
+            state = self._waiting(state)
             for info in active:
                 self._bind_adjustment(info.trade, state)
             return
@@ -466,17 +479,18 @@ class ContractFutureRollExecutor(FutureRollExecutor):
             self._complete(state)
             return
         participant = replace(state.participants[0], filled_quantity=filled_quantity)
-        planned = self.book.update_roll(
-            replace(
-                state,
-                participants=(participant,),
-                participant_index=0,
-                target_transfers=state.target_transfers or self.target_transfers(state),
-                stage=FutureRollStage.PLANNED,
-                updated_at=datetime.now(timezone.utc),
-            )
+        self._checkpoint_submission(
+            replace(state, participants=(participant,)), self._submit_confirmed
         )
-        self._submit_roll(planned)
+
+    def _submit_confirmed(self, state: RollState, generation: int) -> None:
+        if (
+            self.book.positions.filled_quantity(state.old_contract)
+            != state.net_quantity
+        ):
+            self._block(state, "Holding changed during BAG checkpoint")
+            return
+        self._submit_roll(state)
 
     def _after_roll_fill(self, state: RollState) -> None:
         current = self.book.rolls.for_series(state.series_key)
@@ -487,10 +501,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
         if self.book.positions.filled_quantity(current.old_contract):
             self._block(current, "Contract roll did not flatten its old Contract")
             return
-        if not current.target_transfers:
-            self._block(current, "Contract roll lacks durable target transfers")
-            return
-        self._complete(current)
+        self.controller.verify_roll_positions(current, self._complete)
 
 
 class SignalFutureRollExecutor(FutureRollExecutor):
@@ -514,23 +525,17 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def __init__(self, *, name: str | None = None) -> None:
         super().__init__(name=name)
         self._reference_price_tasks: set[str] = set()
-        self._submitting: dict[str, RollState] = {}
         # A writer checkpoint survives reconnect. Remember which connection
         # most recently tried to advance while waiting for confirmation.
         self._saving: dict[str, int] = {}
         self._waits: dict[str, tuple[FutureRollStage, asyncio.TimerHandle]] = {}
 
     def holdings(self) -> tuple[RollHolding, ...]:
-        """Return non-flat, roll-enabled signal execution futures holdings."""
+        """Return every non-flat signal position in futures."""
 
         holdings: list[RollHolding] = []
-        policies = self.controller.future_roll_policies
         for state in self.book.positions.by_signal().values():
-            if (
-                not state.filled_quantity
-                or not isinstance(state.contract, ibi.Future)
-                or not policies.get(state.signal_key, True)
-            ):
+            if not state.filled_quantity or not isinstance(state.contract, ibi.Future):
                 continue
             holdings.append(
                 RollHolding(
@@ -572,7 +577,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def advance(self, state: RollState) -> None:
         """Execute one spread and transfer the frozen participants in order."""
 
-        if state.terminal or self.book.rolls.for_series(state.series_key) is not state:
+        if not self._can_advance(state):
             return
         if state.generation in self._saving:
             self._saving[state.generation] = self.controller.broker_generation
@@ -580,12 +585,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.stage in {FutureRollStage.RESTORING, FutureRollStage.CONFIRMING}:
             self._confirm_brackets(state)
             return
-        if state.stage is FutureRollStage.SUBMITTING_ROLL:
-            if self._submitting.get(state.series_key) is state:
-                return
-            reason = "Unverified signal roll submission requires broker review"
-            self._block(state, reason)
-            raise RuntimeError(reason)
         if state.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
             self._observe_bag(state)
             return
@@ -623,36 +622,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         else:
             self._freeze(state)
 
-    def _checkpoint_submission(self, state: RollState) -> None:
-        pending = replace(
-            state,
-            stage=FutureRollStage.SUBMITTING_ROLL,
-            updated_at=datetime.now(timezone.utc),
-        )
-        generation = self.controller.broker_generation
-        self._submitting[state.series_key] = pending
-
-        def confirmed() -> None:
-            if self._submitting.get(state.series_key) is not pending:
-                return
-            del self._submitting[state.series_key]
-            if self.book.rolls.for_series(state.series_key) is not pending:
-                return
-            try:
-                self._submit_confirmed(pending, generation)
-            except Exception as exc:
-                self.controller.disable_trading(f"Confirmed futures roll failed: {exc}")
-
-        try:
-            self.book.checkpoint_roll_submission(pending, confirmed)
-        except Exception:
-            self._submitting.pop(state.series_key, None)
-            raise
-
     def _submit_confirmed(self, state: RollState, generation: int) -> None:
         """Only this live continuation can prove the BAG is still unsent."""
-        if generation != self.controller.broker_generation:
-            return
         if self._unchanged(state) and state._cancelled():
             if any(
                 self.controller.trader.position_for_contract(c)
@@ -667,17 +638,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             current = self.book.rolls.for_series(state.series_key)
             if current and current.stage is FutureRollStage.ROLL_ORDER_ACTIVE:
                 self._wait(current)
-
-    def _waiting(self, state: RollState) -> RollState:
-        if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
-            return state
-        return self.book.update_roll(
-            replace(
-                state,
-                stage=FutureRollStage.WAITING_FOR_ACTIVE_WORK,
-                updated_at=datetime.now(timezone.utc),
-            )
-        )
 
     def _refresh_pending(self, state: RollState) -> RollState | None:
         """Refresh all baselines together before submission or price observation."""
@@ -885,7 +845,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         for _, handle in self._waits.values():
             handle.cancel()
         self._waits.clear()
-        self._submitting.clear()
 
     def _detach(self, state: RollState) -> None:
         if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
@@ -1186,7 +1145,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if not state._cancelled() or not self._unchanged(state):
             return
         if state.net_quantity:
-            self._checkpoint_submission(state)
+            self._checkpoint_submission(state, self._submit_confirmed)
         elif state.reference_price is not None:
             self.advance(
                 self.book.update_roll(replace(state, stage=FutureRollStage.ROLL_FILLED))

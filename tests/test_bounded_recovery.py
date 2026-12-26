@@ -128,7 +128,10 @@ async def test_fixed_restore_and_clean_sync(
     assert not blotter.mock_calls
 
 
-async def test_many_cycles_release_every_order(position, monkeypatch):
+@pytest.mark.parametrize("auto_roll_futures", [False])
+async def test_many_cycles_release_every_order(
+    position, monkeypatch, auto_roll_futures
+):
     runtime, broker, signal, model, pipe = position
     runtime.contract_registry.details[signal.contract] = ibi.ContractDetails(
         contract=signal.contract, minTick=0.25, timeZoneId="UTC"
@@ -243,8 +246,14 @@ async def test_submit_with_blocked_writer(
     assert book.order_write_confirmed(2)
 
 
+@pytest.mark.parametrize("auto_roll_futures", [False])
 async def test_cancelled_sync_then_cold_restart(
-    position, monkeypatch, order_saver, state_saver, atom_runtime_factory
+    auto_roll_futures,
+    position,
+    monkeypatch,
+    order_saver,
+    state_saver,
+    atom_runtime_factory,
 ):
     runtime, broker, signal, model, pipe = position
     controller = runtime.controller
@@ -271,7 +280,11 @@ async def test_cancelled_sync_then_cold_restart(
     fresh = broker.restarted()
     monkeypatch.setattr(fresh, "isConnected", lambda: True)
     restored = Book(
-        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+        auto_roll_futures=auto_roll_futures,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        restore=True,
+        save_async=False,
     )
     new = atom_runtime_factory(ib=fresh, book_=restored)
     restarted = new.bind_controller(Controller(trader=new.trader))

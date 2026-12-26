@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import ib_insync as ibi
 
-from ...enums import ExecutionMode
+from ...enums import ActiveNext, ExecutionMode
 from ...book.orders import EMERGENCY_CLOSE
 from ...book.positions import STOP_TYPES, compatible_exits
 from ...book import FutureRollStage, OrderInfo, SignalPosition, SignalTarget, RollState
@@ -20,7 +20,6 @@ from ...validators import finite_number, non_empty_string
 from ..messages import TargetIntent, PositionTarget, StandardOrderRole
 from ._exit_prices import _translate_exit_prices
 from .future_roll import FutureRollExecutor
-from .roll_policies import FutureRollPolicy
 from .models import ExecutionModel, _order_options
 
 log = logging.getLogger(__name__)
@@ -390,15 +389,11 @@ class BracketExecutionModel(ExecutionModel):
         stop: Required protective stop leg.
         take_profit: Optional take-profit leg. Stop-loss protection remains
             critical even when no take-profit is configured.
-        auto_roll_futures: Whether Controller-owned futures rolling should
-            automatically roll this signal's open position. Defaults to
-            ``True``; disable only when the strategy intentionally manages its
-            own signal execution futures roll.
+        which_contract: Role for a new automatic OPEN. NEXT is the default.
+            Use ``ActiveNext.ACTIVE`` to open on the current expiry.
         future_roll_executor: Optional process-shared signal futures-roll
             executor. Omit it to use the built-in
             :class:`SignalFutureRollExecutor`.
-        roll_policy: Optional FutureRollPolicy for this signal. The default
-            rolls past contracts into ACTIVE; auto_roll_futures=False wins.
         name: Stable configured model name.
         open_order: Model-specific entry Order fields.
         close_order: Model-specific close Order fields.
@@ -413,12 +408,10 @@ class BracketExecutionModel(ExecutionModel):
     same-side resizing is not supported; use
     :class:`~haymaker.components.SerialTargetExecutionModel` for that policy.
 
-    OPEN uses the incoming target Contract. CLOSE uses the held or pending-entry
-    Contract recorded for this signal, regardless of the target Contract.
-    REVERSE closes that position completely before opening the incoming
-    Contract as a new position. Book persists the held and pending-target
-    Contracts and their bracket inputs separately, so restarts and changes to
-    ACTIVE/NEXT cannot redirect a close or lose a reversal destination.
+    OPEN resolves the configured role at submission, or uses the qualified
+    target directly with automatic rolling off. CLOSE uses the actual holding.
+    REVERSE closes first and opens under a new position ID. A change of
+    selected contract alone cannot relocate an existing position.
 
     If entry completion was missed while offline, recovery installs the initial
     brackets from saved position inputs and the quantity-weighted entry fills.
@@ -436,9 +429,8 @@ class BracketExecutionModel(ExecutionModel):
         *,
         stop: AbstractBracketLeg,
         take_profit: AbstractBracketLeg | None = None,
-        auto_roll_futures: bool = True,
+        which_contract: ActiveNext = ActiveNext.NEXT,
         future_roll_executor: FutureRollExecutor | None = None,
-        roll_policy: FutureRollPolicy | None = None,
         name: str | None = None,
         open_order: Mapping[str, Any] = {},
         close_order: Mapping[str, Any] = {},
@@ -451,16 +443,6 @@ class BracketExecutionModel(ExecutionModel):
             raise TypeError("stop must be an AbstractBracketLeg")
         if take_profit is not None and not isinstance(take_profit, AbstractBracketLeg):
             raise TypeError("take_profit must be an AbstractBracketLeg or None")
-        if not isinstance(auto_roll_futures, bool):
-            raise TypeError("auto_roll_futures must be a bool")
-        configured_roll_policy = self.runtime.future_roll_policies.get(signal_key)
-        if (
-            configured_roll_policy is not None
-            and configured_roll_policy != auto_roll_futures
-        ):
-            raise ValueError(
-                f"Conflicting futures-roll policy for signal {signal_key!r}"
-            )
         self.signal_key = signal_key
         self._entry_attempt: tuple[int, str | None] | None = None
         self.stop = stop
@@ -489,16 +471,11 @@ class BracketExecutionModel(ExecutionModel):
         self.oca_type = defaults.oca_type if oca_type is None else oca_type
         if self.oca_type not in {1, 2, 3}:
             raise ValueError("oca_type must be 1, 2, or 3")
-        super().__init__(name=name)
+        super().__init__(name=name, which_contract=which_contract)
         self.future_roll_executor = self.controller.future_roller.register_executor(
             future_roll_executor
         )
         self.controller.future_roller.completedEvent += self.onFutureRollCompletedEvent
-        if roll_policy is not None:
-            self.controller.future_roller.register_policy(
-                roll_policy, signal_key=signal_key
-            )
-        self.runtime.future_roll_policies[signal_key] = auto_roll_futures
         self._failed_take_profit: str | None = None
         self.controller.register_protection_recovery(
             signal_key, self.recover_protection, restore=self.restore_brackets
@@ -517,7 +494,10 @@ class BracketExecutionModel(ExecutionModel):
         if (
             not self.controller.accepts_targets
             or self.book.safety.for_signal(self.signal_key)
-            or self.book.safety.for_contract(target.contract)
+            or (
+                not self.book.auto_roll_futures
+                and self.book.safety.for_contract(target.contract)
+            )
         ):
             return False
         if self.book.orders.outstanding_adjustments(
@@ -788,6 +768,7 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError("Pending entry has no target Contract in Book")
         if state.position_id is not None:
             raise RuntimeError("Unverified previous OPEN requires reconciliation")
+        contract = self._opening_contract(contract)
         state = self.book.create_signal_position(
             self.signal_key,
             self.name,
@@ -813,6 +794,7 @@ class BracketExecutionModel(ExecutionModel):
             params={
                 **self._current_protection_inputs(state),
                 "target_created_at": accepted.target_created_at,
+                "target_quantity": accepted.target_quantity,
                 "metadata": dict(accepted.metadata),
             },
         )
@@ -849,6 +831,7 @@ class BracketExecutionModel(ExecutionModel):
             params={
                 **self._current_protection_inputs(state),
                 "target_created_at": accepted.target_created_at,
+                "target_quantity": accepted.target_quantity,
                 "metadata": dict(accepted.metadata),
             },
         )

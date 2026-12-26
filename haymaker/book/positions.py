@@ -58,6 +58,15 @@ class Position:
         )
 
 
+def decode_target_contract(data: Any) -> ibi.Contract | None:
+    """Preserve the declaration class used in ContractRegistry keys."""
+    contract = decode_tree(data)
+    if isinstance(data, Mapping) and "Contract" in data:
+        # Contract.create otherwise specializes generic declarations by secType.
+        return ibi.Contract(**vars(contract))
+    return contract
+
+
 def encode_positions(positions: Mapping[int, Position]) -> list[dict[str, Any]]:
     """Encode only non-flat holdings in stable concrete Contract order."""
     return [
@@ -112,8 +121,8 @@ class SignalPosition:
     def __post_init__(self) -> None:
         non_empty_string(self.signal_key, "signal_key")
         non_empty_string(self.execution_model_name, "execution_model_name")
-        if self.contract is not None:
-            ib_contract(self.contract)
+        if self.contract is not None or self.filled_quantity:
+            qualified_contract(self.contract)
         object.__setattr__(
             self,
             "filled_quantity",
@@ -156,15 +165,17 @@ def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> boo
 class SignalTarget:
     """Accepted desired exposure and inputs for the next signal opening.
 
-    ``contract`` is the opening destination. Closing uses SignalPosition.contract;
-    a reversal must leave that holding and its ProtectionState unchanged.
+    ``contract`` identifies the requested instrument. An OPEN resolves
+    the current role in automatic operation. A CLOSE always uses the
+    held contract and its saved protection inputs.
 
     Args:
         signal_key: Stable signal whose desired exposure is accepted.
         execution_model_name: Owner responsible for converging this target.
         target_quantity: Absolute signed desired quantity.
         target_created_at: Accepted message time; absent for untimed recovered state.
-        contract: Destination for the next opening; may be absent when cleared.
+        contract: Registered specification or explicit qualified member.
+            A cleared or settled converted target can omit this field.
         metadata: Upstream decision context retained independently of protection.
         protection_inputs: Saved inputs for that opening, separate from held protection.
         respect_blocked_direction: Apply the processor policy on a later OPEN.
@@ -298,8 +309,6 @@ class SignalExecutionState:
     fill_recovery_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
-        if self.filled_quantity:
-            qualified_contract(self.contract)
         if self.fill_recovery_cutoff is not None:
             aware_datetime(self.fill_recovery_cutoff, "fill_recovery_cutoff")
         if isinstance(self.blocked_direction, bool) or self.blocked_direction not in (
@@ -416,7 +425,6 @@ class SignalExecutionState:
             and info.position_id == self.position_id
             and info.execution_model_name == self.execution_model_name
             and target is not None
-            and target.contract == self.contract
             and target.target_quantity == old_quantity
         ):
             target = replace(target, target_quantity=quantity)
@@ -441,7 +449,10 @@ class SignalExecutionState:
         )
 
     def corrected(
-        self, filled_quantity: float, corrected_at: datetime
+        self,
+        filled_quantity: float,
+        corrected_at: datetime,
+        target_contract: ibi.Contract | None = None,
     ) -> SignalExecutionState:
         """Align position and target without discarding the direction block."""
         flat = filled_quantity == 0
@@ -462,7 +473,7 @@ class SignalExecutionState:
             target_quantity=filled_quantity,
             target_created_at=corrected_at,
             metadata=self.target.metadata if self.target else {},
-            contract=None if flat else self.contract,
+            contract=None if flat else target_contract,
             protection_inputs=protection.protection_inputs,
         )
         return replace(
@@ -540,7 +551,7 @@ class SignalExecutionState:
                 respect_blocked_direction=data.get("respect_blocked_direction", False),
                 target_created_at=decode_tree(data.get("target_created_at")),
                 metadata=decode_metadata(data.get("target_metadata", {})),
-                contract=decode_tree(data["target_contract"]),
+                contract=decode_target_contract(data["target_contract"]),
                 protection_inputs=decode_tree(data["target_protection_inputs"]),
             )
             if data.get("target_quantity") is not None
@@ -652,6 +663,15 @@ class PositionStore:
             else {}
         )
 
+    def contract_holdings(self) -> tuple[tuple[Position, str], ...]:
+        """Return automatic contract holdings with the model that owns each one."""
+        return tuple(
+            (position, state.execution_model_name)
+            for state in self._contracts.values()
+            if state.execution_model_name is not None
+            for position in state.positions.values()
+        )
+
     def quantity_for_contract_spec(self, contract_spec_key: str) -> float:
         """Sum signed holdings across one contract specification's expiries."""
         return sum_quantities(self.for_contract_spec(contract_spec_key).values())
@@ -715,43 +735,24 @@ class PositionStore:
         return state.with_fill(info, record, roll_exit=roll_exit)
 
     def _new_position(
-        self,
-        signal_key: str,
-        execution_model_name: str,
-        contract: ibi.Contract,
-        *,
-        target_quantity: float,
-        target_created_at: datetime | None,
-        respect_blocked_direction: bool = False,
-        metadata: Mapping[str, Any] = MappingProxyType({}),
-        protection_inputs: Mapping[str, Any] = MappingProxyType({}),
+        self, contract: ibi.Contract, target: SignalTarget
     ) -> SignalExecutionState:
         """Assign a new identity before opening the signal position."""
-
         position = SignalPosition(
-            signal_key=signal_key,
-            execution_model_name=execution_model_name,
+            signal_key=target.signal_key,
+            execution_model_name=target.execution_model_name,
             contract=contract,
             position_id=str(uuid4()),
         )
         return SignalExecutionState(
             position=position,
-            target=SignalTarget(
-                signal_key=signal_key,
-                execution_model_name=execution_model_name,
-                contract=contract,
-                target_quantity=target_quantity,
-                target_created_at=target_created_at,
-                respect_blocked_direction=respect_blocked_direction,
-                metadata=metadata,
-                protection_inputs=protection_inputs,
-            ),
+            target=target,
             protection=ProtectionState(
-                signal_key=signal_key,
+                signal_key=target.signal_key,
                 position_id=position.position_id,
-                protection_inputs=protection_inputs,
+                protection_inputs=target.protection_inputs,
             ),
-            blocked_direction=self.blocked_direction(signal_key),
+            blocked_direction=self.blocked_direction(target.signal_key),
         )
 
     def _closed_position(self, signal_key: str) -> SignalExecutionState:

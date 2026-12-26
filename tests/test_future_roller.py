@@ -1,7 +1,7 @@
 """Focused futures-roll discovery, execution, and recovery tests."""
 
 from __future__ import annotations
-from runtime_helpers import replace_signal_state
+from runtime_helpers import FixtureRegistry, replace_signal_state
 from runtime_helpers import signal_execution_state
 from test_book import shared_bag
 
@@ -31,14 +31,12 @@ from haymaker.components import (
     SignalFutureRollExecutor,
     ContractFutureRollExecutor,
     FutureRollExecutor,
-    FutureRollPolicy,
-    PastToActiveRollPolicy,
-    RollDecision,
-    RollHolding,
     StandardOrderRole,
 )
 from haymaker.controller.future_roller import FutureRoller
 from haymaker.contract_selector import FutureSelector
+
+SERIES = FixtureRegistry().contract_spec_key(ibi.Future("NG"))
 
 
 def future(con_id: int, local_symbol: str) -> ibi.Future:
@@ -81,18 +79,18 @@ class FakeRegistry:
 
         if contract.conId not in self._contracts:
             raise KeyError(contract.conId)
-        return "ng-series"
+        return SERIES
 
     def active_for_series(self, series_key: str) -> ibi.Future:
         """Return the selected ACTIVE expiry."""
 
-        assert series_key == "ng-series"
+        assert series_key == SERIES
         return self.active
 
     def current_for_series(self, series_key: str) -> tuple[ibi.Future, ibi.Future]:
         """Return the accepted ACTIVE/NEXT expiry pair."""
 
-        assert series_key == "ng-series"
+        assert series_key == SERIES
         return self.active, self.next_contract
 
     def get_details(self, contract: ibi.Contract) -> SimpleNamespace:
@@ -125,7 +123,6 @@ class FakeController:
         self.book = book
         self.contract_registry = registry
         self.trader = FakeTrader(positions)
-        self.future_roll_policies: dict[str, bool] = {}
         self.ib = SimpleNamespace(
             openTrades=lambda: [t for t in self.trades if not t.isDone()]
         )
@@ -307,13 +304,14 @@ def persist_contract_position(
     *,
     quantity: float = 2,
 ) -> None:
-    """Create contract_execution ContractTarget plus authoritative completed Fill evidence."""
+    """Increase a specification target and fill on the supplied expiry."""
 
     book.update_target(
         ContractTarget(
             execution_model_name="serial",
-            contract=contract,
-            target_quantity=quantity,
+            contract=book.contract_registry.spec,
+            target_quantity=book.positions.quantity_for_contract_spec(SERIES)
+            + quantity,
             target_created_at=datetime.now(timezone.utc),
         )
     )
@@ -400,7 +398,7 @@ def persist_bracket_position(
     return trade
 
 
-def test_contract_roll_moves_fill_evidence_and_target_contract(book):
+def test_contract_roll_moves_holdings_and_preserves_the_target(book):
     old = future(1, "NGQ26")
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
@@ -421,14 +419,14 @@ def test_contract_roll_moves_fill_evidence_and_target_contract(book):
     assert info.role == StandardOrderRole.ROLL
     assert info.signal_key is None
     assert info.execution_model_name == "contract_execution-roll"
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.ROLL_ORDER_ACTIVE
 
     apply_fill(book, roll_trade, 2, "contract_execution-roll-fill")
 
     assert book.positions.filled_quantity(old) == 0
     assert book.positions.filled_quantity(active) == 2
-    assert book.targets.for_contract(active).contract is active
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert book.targets.for_contract_spec(SERIES).target_quantity == 2
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
 
 
 def test_pending_bracket_allocation_is_rebuilt_for_all_signals(book):
@@ -439,7 +437,7 @@ def test_pending_bracket_allocation_is_rebuilt_for_all_signals(book):
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     executor = roller.register_executor()
-    state = executor.create_state("ng-series", old, active, executor.holdings())
+    state = executor.create_state(SERIES, old, active, executor.holdings())
     book.update_roll(state)
     book._update_signal_state(
         replace_signal_state(
@@ -463,7 +461,7 @@ def test_offsetting_group_cannot_renet_after_first_transfer(book):
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     executor = FutureRoller(controller).register_executor()
     state = RollState(
-        series_key="ng-series",
+        series_key=SERIES,
         mode=ExecutionMode.SIGNAL,
         executor_name=executor.name,
         old_contract=old,
@@ -491,11 +489,11 @@ def test_offsetting_group_cannot_renet_after_first_transfer(book):
         replace_signal_state(book.positions._for_signal("beta"), filled_quantity=-2)
     )
     executor.recover(state)
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.BLOCKED
     assert not controller.trades
 
 
-def test_default_policy_retains_every_eligible_expiry(book):
+def test_roller_retains_every_eligible_expiry(book):
     """The third expiry is not stale merely because it is neither ACTIVE nor NEXT."""
     old, active, next_, later = [future(i, f"NG{i}") for i in range(1, 5)]
     registry = FakeRegistry(old, active, next_)
@@ -512,91 +510,6 @@ def test_default_policy_retains_every_eligible_expiry(book):
     roller.roll()
     assert controller.trades == []
     assert book.rolls.all() == ()
-
-
-class FixedSuccessorPolicy(FutureRollPolicy):
-    """Keep a fixed schedule condition true to exercise occurrence deduplication."""
-
-    def plan(self, holding, selector, *, now):
-        chain = [wrapper.contract for wrapper in selector.all_contracts]
-        index = next(
-            i for i, c in enumerate(chain) if c.conId == holding.contract.conId
-        )
-        return RollDecision(destination=chain[index + 1], occurrence="fixed-schedule")
-
-
-def test_fixed_schedule_does_not_cascade_after_completion_or_recovery(book):
-    """A fresh coordinator honors Book's completed occurrence, not old callbacks."""
-    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
-    persist_contract_position(book, active)
-    controller = make_controller(book, old, active, next_)
-    controller.trader.positions[active.conId] = 2
-    roller = FutureRoller(controller)
-    roller.register_executor()
-    roller.register_policy(FixedSuccessorPolicy(), model_name="serial")
-    roller.roll()
-    state = book.rolls.for_series("ng-series")
-    assert state.old_contract == active
-    assert state.new_contract == next_
-    # A successor beyond NEXT lets the repeated condition propose another roll.
-    later = future(4, "NG4")
-    later.lastTradeDateOrContractMonth = (
-        datetime.now(timezone.utc) + timedelta(days=180)
-    ).strftime("%Y%m%d")
-    controller.contract_registry.chain.append(later)
-    controller.contract_registry._contracts.add(4)
-    apply_fill(book, controller.trades[-1], 2, "scheduled-fill")
-    completed = book.rolls.for_series("ng-series")
-    assert len(completed.completed_occurrences) == 2
-    assert RollState.decode(completed.encode()) == completed
-    fresh = FutureRoller(controller)
-    fresh.register_executor()
-    fresh.register_policy(FixedSuccessorPolicy(), model_name="serial")
-    fresh.roll()
-    assert len(controller.trades) == 1
-
-
-def test_custom_check_refreshes_selector_date_without_mutating_graph(book):
-    """Custom early checks use their time, not the last workload start date."""
-    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
-    registry = FakeRegistry(old, active, next_)
-    selector = registry.selector_for_series("ng-series")
-    holding = RollHolding(
-        contract=active, filled_quantity=1, execution_model_name="serial"
-    )
-    policy = PastToActiveRollPolicy()
-    now = datetime.now(timezone.utc)
-    assert policy.plan(holding, selector, now=now) is None
-    future_time = now + timedelta(days=45)
-    refreshed = replace(selector, today=future_time.replace(tzinfo=None))
-    assert policy.plan(holding, refreshed, now=future_time).destination == next_
-    assert selector.active_contract == active
-
-
-@pytest.mark.parametrize("result", ["invalid", "same", "unknown"])
-def test_invalid_policy_plan_has_no_broker_or_state_side_effect(book, result):
-    """Bad endpoints fail before new roll state or orders are created."""
-    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
-    persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_)
-    roller = FutureRoller(controller)
-    roller.register_executor()
-
-    class BadPolicy(FutureRollPolicy):
-        """Return one deliberately invalid user decision."""
-
-        def plan(self, holding, selector, *, now):
-            if result == "invalid":
-                return "not a RollDecision"
-            return RollDecision(
-                destination=old if result == "same" else future(99, "NG99")
-            )
-
-    roller.register_policy(BadPolicy(), model_name="serial")
-    with pytest.raises((TypeError, ValueError, KeyError)):
-        roller.roll()
-    assert not controller.trades
-    assert not book.rolls.all()
 
 
 def test_contract_roll_waits_for_active_target_adjustment(book):
@@ -617,8 +530,7 @@ def test_contract_roll_waits_for_active_target_adjustment(book):
     roller.roll()
 
     assert (
-        book.rolls.for_series("ng-series").stage
-        is FutureRollStage.WAITING_FOR_ACTIVE_WORK
+        book.rolls.for_series(SERIES).stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
     )
     assert len(controller.trades) == 1
 
@@ -632,7 +544,7 @@ def test_contract_roll_waits_for_active_target_adjustment(book):
 def test_contract_roll_recovery_after_bag_eviction(
     book, monkeypatch, order_saver, state_saver, interrupt_write
 ):
-    """A crash between absolute writes cannot add to the destination twice."""
+    """Completion can be retried after eviction without repeating a fill."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_contract_position(book, old)
     persist_contract_position(book, active, quantity=3)
@@ -645,12 +557,12 @@ def test_contract_roll_recovery_after_bag_eviction(
         pause.setattr(executor, "_after_roll_fill", lambda state: None)
         apply_fill(book, trade, 2, "transfer-crash")
     assert not book.orders.query()
-    state = book.rolls.for_series("ng-series")
+    state = book.rolls.for_series(SERIES)
     assert state.stage is FutureRollStage.ROLL_FILLED
     original = state_saver.replace_book
 
     def interrupted(document, expected):
-        if document["state_key"] == "roll:ng-series":
+        if document["state_key"] == f"roll:{SERIES}":
             raise RuntimeError("simulated process interruption")
         original(document, expected)
 
@@ -658,7 +570,6 @@ def test_contract_roll_recovery_after_bag_eviction(
         monkeypatch.setattr(state_saver, "replace_book", interrupted)
         with pytest.raises(RuntimeError, match="simulated"):
             executor.advance(state)
-        assert "pending_write_targets" in state_saver.store["state"]
         monkeypatch.setattr(state_saver, "replace_book", original)
     fresh = Book(
         contract_registry=book.contract_registry,
@@ -671,11 +582,10 @@ def test_contract_roll_recovery_after_bag_eviction(
     controller.book = fresh
     resumed = FutureRoller(controller)
     resumed.register_executor()
-    assert resumed.recover() is (not interrupt_write)
+    assert resumed.recover()
     assert not resumed.recover()
-    assert fresh.targets.for_contract(old).target_quantity == 0
-    assert fresh.targets.for_contract(active).target_quantity == 5
-    assert fresh.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert fresh.targets.for_contract_spec(SERIES).target_quantity == 5
+    assert fresh.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
     assert len(controller.trades) == 1
 
 
@@ -700,7 +610,7 @@ def test_partial_signal_roll_fill_projects_both_concrete_positions(book, monkeyp
     assert book.positions.filled_quantity(old) == 1
     assert book.positions.filled_quantity(active) == 1
     assert book.positions._for_signal("alpha").contract == old
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.ROLL_ORDER_ACTIVE
 
 
 def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book):
@@ -721,7 +631,7 @@ def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book
         )
     state = book.update_roll(
         RollState(
-            series_key="ng-series",
+            series_key=SERIES,
             mode=ExecutionMode.SIGNAL,
             executor_name="signal-roll",
             old_contract=old,
@@ -779,7 +689,7 @@ def test_signal_roll_reinstalls_stop_before_completion(book):
     )
     assert len(replacement_stops) == 1
     assert replacement_stops[0].position_id == "alpha-position"
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
 
 
 def test_signal_roll_recovers_protection_cancellation_stage(book):
@@ -791,7 +701,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
     created_at = datetime.now(timezone.utc)
     book.update_roll(
         RollState(
-            series_key="ng-series",
+            series_key=SERIES,
             mode=ExecutionMode.SIGNAL,
             executor_name="signal-roll",
             old_contract=old,
@@ -854,7 +764,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
     assert roller.recover()
 
     assert old_stop in controller.cancelled
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
     replacement = book.orders.active(
         signal_key="alpha",
         contract=active,
@@ -875,7 +785,7 @@ def test_established_signal_roll_without_exits(book):
     roller.roll()
     apply_fill(book, controller.trades[-1], 1, "unprotected-roll")
 
-    state = book.rolls.for_series("ng-series")
+    state = book.rolls.for_series(SERIES)
     assert state.stage is FutureRollStage.COMPLETE
     assert book.positions.for_signal("alpha").contract == active
     assert len(controller.trades) == 1
@@ -926,9 +836,9 @@ def test_recovery_rebinds_active_roll_and_completes_from_fill(book):
     assert recovered.recover()
     apply_fill(book, rebound, 2, "recovered-roll-fill")
 
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
     assert book.positions.filled_quantity(active) == 2
-    assert book.targets.for_contract(active).contract is active
+    assert book.targets.for_contract_spec(SERIES).target_quantity == 2
 
 
 @pytest.mark.parametrize(
@@ -943,7 +853,7 @@ def test_recovery_requires_matching_executor_name_and_mode(book, mode, executor_
     controller = make_controller(book, old, active, next_, mode=mode)
     book.update_roll(
         RollState(
-            series_key="ng-series",
+            series_key=SERIES,
             mode=ExecutionMode.CONTRACT,
             executor_name=executor_name,
             old_contract=old,
@@ -966,7 +876,7 @@ def test_recovery_requires_matching_executor_name_and_mode(book, mode, executor_
     with pytest.raises(RuntimeError, match=f"requires {executor_name}"):
         roller.recover()
     assert not controller.trades
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.PLANNED
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.PLANNED
 
 
 def test_contract_execution_series_can_hold_an_existing_destination_position(book):
@@ -980,10 +890,11 @@ def test_contract_execution_series_can_hold_an_existing_destination_position(boo
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
-    state = book.rolls.for_series("ng-series")
+    state = book.rolls.for_series(SERIES)
     assert state.stage is FutureRollStage.ROLL_ORDER_ACTIVE
     assert len(controller.trades) == 1
-    assert state.target_transfers[1].target_quantity == 3
+    assert state.net_quantity == 1
+    assert book.targets.for_contract_spec(SERIES).target_quantity == 3
 
 
 def restore_unfinished(book, order_saver, state_saver):
@@ -1040,7 +951,7 @@ def test_restart_roll_without_terminal_history(
     assert replacement.order.ocaGroup == profit.order.ocaGroup != stop.order.ocaGroup
     assert replacement.order.totalQuantity == profit.order.totalQuantity == 2
     completed = restore_unfinished(fresh, order_saver, state_saver)
-    checkpoint = completed.rolls.for_series("ng-series")
+    checkpoint = completed.rolls.for_series(SERIES)
     assert checkpoint.stage is FutureRollStage.COMPLETE
     assert not checkpoint.participants and not checkpoint.brackets
     assert completed.positions.by_contract() == {active: 2}
@@ -1066,9 +977,7 @@ def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_
     book.apply_fill(combo, leg)
     assert book.positions.by_contract() == ({old: 1, active: 1} if bag_first else {})
     fresh = restore_unfinished(book, order_saver, state_saver)
-    assert (
-        fresh.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
-    )
+    assert fresh.rolls.for_series(SERIES).stage is FutureRollStage.ROLL_ORDER_ACTIVE
     combo = fresh.orders.by_id(combo.order.orderId).trade
     assert not fresh.apply_fill(combo, leg)
     second = execution_fill(combo, 2, "new")._replace(contract=active)
@@ -1078,12 +987,10 @@ def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_
         assert fresh.positions.by_contract() == {active: 2}
     fresh.apply_fill(combo, second)
     assert fresh.positions.by_contract() == {active: 2}
-    assert (
-        fresh.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
-    )
+    assert fresh.rolls.for_series(SERIES).stage is FutureRollStage.ROLL_ORDER_ACTIVE
     combo.orderStatus.status = ibi.OrderStatus.Filled
     fresh.rebind_trade(combo)
-    checkpoint = fresh.rolls.for_series("ng-series")
+    checkpoint = fresh.rolls.for_series(SERIES)
     assert checkpoint.stage is FutureRollStage.ROLL_FILLED
     assert checkpoint.reference_price == 1.25
     assert not fresh.apply_fill(combo, second)
@@ -1106,7 +1013,7 @@ def test_roll_missing_cancellation_blocks_until_reset(
     resumed.register_executor()
     resumed.recover()
     blocked = restore_unfinished(controller.book, order_saver, state_saver)
-    assert blocked.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
+    assert blocked.rolls.for_series(SERIES).stage is FutureRollStage.BLOCKED
     assert blocked.positions.by_contract() == {old: 1}
     assert not controller.trades
     blocked.clear_state()
@@ -1135,7 +1042,7 @@ def test_roll_rejects_inconsistent_leg_evidence(book, invalid):
     with pytest.raises(ValueError, match="roll"):
         book.apply_fill(combo, leg)
     assert book.positions.by_contract() == {old: -2}
-    assert book.rolls.for_series("ng-series").stage is FutureRollStage.ROLL_ORDER_ACTIVE
+    assert book.rolls.for_series(SERIES).stage is FutureRollStage.ROLL_ORDER_ACTIVE
 
 
 def test_replacement_fill_before_roll_advancement(
@@ -1172,19 +1079,21 @@ async def test_signed_roll_movements_with_unrelated_holder(
 
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     book.publish_identity(mode=ExecutionMode.SIGNAL, account="paper")
-    monkeypatch.setattr(book.contract_registry, "series_key", lambda c: "ng-series")
+    monkeypatch.setattr(book.contract_registry, "series_key", lambda c: SERIES)
     for key, quantity in zip(("alpha", "beta"), quantities):
         persist_bracket_position(book, old, signal_key=key, quantity=quantity)
     persist_bracket_position(book, active, signal_key="other", quantity=4)
-    persist_bracket_position(book, old, signal_key="stay", quantity=6)
     controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
     roller = FutureRoller(controller)
     roller.register_executor()
-    controller.future_roll_policies = {"alpha": True, "stay": False, "other": False}
-    assert {h.signal_key for h in roller.executor.holdings()} == {"alpha", "beta"}
+    assert {h.signal_key for h in roller.executor.holdings()} == {
+        "alpha",
+        "beta",
+        "other",
+    }
 
     def check(remaining, moved):
-        expected = {active: 4 + moved, old: 6 + remaining}
+        expected = {c: q for c, q in ((active, 4 + moved), (old, remaining)) if q}
         assert book.positions.by_contract() == expected
         assert read_positions(state_saver) == {c.conId: q for c, q in expected.items()}
         restored = restore_unfinished(book, order_saver, state_saver)
@@ -1216,7 +1125,7 @@ async def test_signed_roll_movements_with_unrelated_holder(
             moved = i if net > 0 else -i
             check(net - moved, moved)
     assert await wait_for_condition(
-        lambda: book.rolls.for_series("ng-series").stage is FutureRollStage.COMPLETE
+        lambda: book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
     )
     check(0, net)
     assert len(quotes) == int(net == 0)
@@ -1386,12 +1295,12 @@ def test_restart_submission_boundary(
     restarted = make_controller(fresh, old, active, next_, mode=ExecutionMode.SIGNAL)
     resumed = FutureRoller(restarted)
     resumed.register_executor()
-    saved = fresh.rolls.for_series("ng-series")
+    saved = fresh.rolls.for_series(SERIES)
     if interrupt in {"unsent", "accepted"}:
         assert saved.stage is FutureRollStage.SUBMITTING_ROLL
         with pytest.raises(RuntimeError, match="requires broker review"):
             resumed.recover()
-        assert fresh.rolls.for_series("ng-series").stage is FutureRollStage.BLOCKED
+        assert fresh.rolls.for_series(SERIES).stage is FutureRollStage.BLOCKED
     else:
         assert saved.stage is FutureRollStage.ROLL_ORDER_ACTIVE
         assert saved.roll_order_id == controller.trades[0].order.orderId

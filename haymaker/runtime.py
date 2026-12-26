@@ -178,7 +178,6 @@ class RuntimeContext:
         timeout_policy: Default timeout interval and action.
         controller: Live controller installed by ``LiveRuntime``.
         request_restart: Supervisor restart callback, bound before startup.
-        future_roll_policies: Per-source automatic futures-roll policy.
         run_started_at: Fixed process/component-graph creation timestamp.
         workload_generation: Supervised workload-start generation counter.
     """
@@ -196,7 +195,6 @@ class RuntimeContext:
     request_restart: Callable[[str], bool | None] | None = field(
         default=None, repr=False
     )
-    future_roll_policies: dict[str, bool] = field(default_factory=dict, repr=False)
     run_started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     workload_generation: int = 0
 
@@ -237,8 +235,10 @@ class LiveRuntime:
             self.frame_store_provider = create_frame_store_provider(
                 self.mongo_service.mongo_client
             )
+        futures = dict(self.config.futures)
+        auto_roll_futures = futures.pop("auto_roll_futures", True)
         if self.contract_registry is None:
-            self.contract_registry = ContractRegistry(**dict(self.config.futures))
+            self.contract_registry = ContractRegistry(**futures)
         blotter = blotter_factory(
             self.config.blotter,
             base_directory=self.config.storage.base_directory,
@@ -246,7 +246,11 @@ class LiveRuntime:
             database=self.config.storage.mongodb.database,
         )
         if self.book is None:
-            self.book = self._create_book(self.config.book, blotter=blotter)
+            self.book = self._create_book(
+                self.config.book, blotter=blotter, auto_roll_futures=auto_roll_futures
+            )
+        elif self.book.auto_roll_futures is not auto_roll_futures:
+            raise ValueError("Injected Book conflicts with futures.auto_roll_futures")
         self.book.contract_registry = self.contract_registry
         self.book.prepare_live_writes()
         trader = Trader(self.ib)
@@ -287,12 +291,15 @@ class LiveRuntime:
         if self.config.logging.get("log_broker", False):
             self._broker_logger = IBHandlers(self.ib)
 
-    def _create_book(self, settings: Mapping[str, Any], *, blotter) -> Book:
+    def _create_book(
+        self, settings: Mapping[str, Any], *, blotter, auto_roll_futures: bool
+    ) -> Book:
         """Construct Book persistence from configuration and runtime storage.
 
         Args:
             settings: Merged ``book`` configuration section.
             blotter: Runtime blotter owned by the constructed Book.
+            auto_roll_futures: Target interpretation for both execution modes.
 
         Returns:
             Book using runtime-owned Mongo savers.
@@ -328,6 +335,7 @@ class LiveRuntime:
                 tz_aware=True,
             ),
             blotter=blotter,
+            auto_roll_futures=auto_roll_futures,
             **options,
         )
 
@@ -359,9 +367,6 @@ class LiveRuntime:
         self.context.workload_generation += 1
         try:
             log.debug("Will run controller...")
-            self.context.controller.set_future_roll_policies(
-                self.context.future_roll_policies
-            )
             # Recovery builds price-sensitive protective orders before any
             # streamer starts; it needs actual Contract ticks, not fallbacks.
             await self.startup_jobs.init_data()

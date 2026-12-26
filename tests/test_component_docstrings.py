@@ -104,18 +104,20 @@ def open_session(contract: ibi.Contract) -> ibi.ContractDetails:
     )
 
 
-async def test_signal_strategy_example(example_runtime, monkeypatch):
+@pytest.mark.parametrize("auto_roll_futures", [True, False])
+async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_futures):
     runtime = example_runtime
     broker = runtime.ib
     strategy = runpy.run_path(str(DOCS / "examples/signal_strategy.py"))
     registry = runtime.contract_registry
-    registry.today = datetime(2026, 8, 28, 20)
+    registry.today = datetime(2026, 9, 10, 20)
     monkeypatch.setattr(
         "haymaker.components.dataframe_aggregators.utc_now_naive",
         lambda: registry.today,
     )
     contract = ibi.Future("ES", "20260918", "CME", conId=101, localSymbol="ESU6")
-    registry.reset_data([[open_session(contract)]])
+    december = ibi.Future("ES", "20261218", "CME", conId=102, localSymbol="ESZ6")
+    registry.reset_data([[open_session(contract), open_session(december)]])
     persistence = runtime.signal_persistence_factory.return_value
     persistence.save.return_value = "trend-history"
     strategy["frames"].save_frequency = 0  # No periodic writes in this test.
@@ -142,14 +144,25 @@ async def test_signal_strategy_example(example_runtime, monkeypatch):
     assert (entry.order.action, entry.order.totalQuantity) == ("BUY", 1)
     target = runtime.book.targets.for_signal(strategy["signal_key"])
     assert target.metadata["audit_symbol"] == "trend-history"
+    assert strategy["streamer"].contract == strategy["frames"].contract == contract
+    assert target.contract == (
+        strategy["contract_spec"] if auto_roll_futures else contract
+    )
+    member = december if auto_roll_futures else contract
+    assert entry.contract == member
     await broker.fill(entry, price=100)
     _, stop_trade = broker.submitted
     stop = stop_trade.order
     assert (stop.action, stop.totalQuantity, stop.auxPrice) == ("SELL", 1, 99)
-    assert runtime.book.positions.filled_quantity(contract) == 1
+    assert stop_trade.contract == member
+    assert runtime.book.positions.filled_quantity(member) == 1
 
-    start = datetime(2026, 8, 31, tzinfo=timezone.utc)
-    registry.today = start.replace(tzinfo=None) + timedelta(hours=50)
+    start = registry.today.replace(tzinfo=timezone.utc)
+    # A new UTC date advances selection, but an existing subscription
+    # continues delivering September bars until the next workload.
+    registry.today = start.replace(tzinfo=None) + timedelta(hours=100)
+    assert registry.get_contract(strategy["contract_spec"]) == december
+    assert strategy["streamer"].contract == strategy["frames"].contract == contract
     bars.extend(
         ibi.BarData(
             date=start + timedelta(hours=i),
@@ -159,17 +172,23 @@ async def test_signal_strategy_example(example_runtime, monkeypatch):
             close=100,
             average=100,
         )
-        for i in range(50)
+        for i in range(100)
     )
     strategy["streamer"].on_new_bar(bars)
     await settle_events()
+    assert persistence.save.call_args.kwargs["active_contract"] == contract
     close = broker.submitted[-1]
     assert close.order.ocaGroup == stop.ocaGroup and stop.ocaGroup
-    assert close.order.orderType == "MKT"
+    assert close.order.orderType == "MKT" and close.contract == member
     await broker.fill(close, price=100)
     assert stop_trade.orderStatus.status == ibi.OrderStatus.Cancelled
-    assert runtime.book.positions.filled_quantity(contract) == 0
-    assert broker.quantities.get(contract, 0) == 0
+    assert not runtime.book.positions.by_contract()
+    assert broker.quantities == {member: 0}
+
+    runtime.workload_generation += 1
+    strategy["strategy"].onStart({})
+    assert strategy["streamer"].contract == strategy["frames"].contract == december
+    assert strategy["frames"]._df.empty
 
 
 async def test_contract_strategy_example(example_runtime):
@@ -201,13 +220,17 @@ async def test_contract_strategy_example(example_runtime):
         (trade.contract.symbol, trade.order.action, trade.order.totalQuantity)
         for trade in broker.submitted
     ] == [("AAPL", "BUY", 2), ("MSFT", "BUY", 2)]
+    assert {t.contract.symbol for t in runtime.book.targets.all()} == {"AAPL", "MSFT"}
+    assert all(not t.contract.conId for t in runtime.book.targets.all())
+    assert strategy["execution"].contract is None
     for trade in broker.submitted:
         await broker.fill(trade, price=11)
     assert runtime.book.positions.by_contract() == broker.quantities
     with pytest.raises(ValueError, match="whole number"):
         strategy["execution"].onData(
             components.PositionTarget(
-                contract=broker.submitted[0].contract, target_quantity=0.5
+                contract=registry.contract_spec_for(broker.submitted[0].contract),
+                target_quantity=0.5,
             )
         )
     assert len(broker.submitted) == 2

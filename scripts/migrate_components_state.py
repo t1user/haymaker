@@ -300,7 +300,9 @@ def convert_latest_strategy_snapshot(
                 "fill_recovery_cutoff": None,
                 "target_quantity": quantity,
                 "target_created_at": snapshot_time,
-                "target_contract": tree(contract) if quantity else None,
+                # The snapshot is settled. Its held expiry is not a declaration
+                # or a pending instruction to open on the same contract.
+                "target_contract": None,
                 "target_metadata": {},
                 "target_protection_inputs": tree(protection_inputs),
                 "position_id": position_id,
@@ -426,11 +428,13 @@ def _validate_restoration(
     orders: Iterable[Mapping[str, Any]],
     states: Sequence[Mapping[str, Any]],
     account: str | None,
+    auto_roll_futures: bool,
 ) -> dict[str, Any]:
     """Decode only current state and unfinished orders in an isolated Book."""
     book = Book(
         order_saver=_ValidationSaver(orders, "orderId"),
         state_saver=_ValidationSaver(states, "state_key"),
+        auto_roll_futures=auto_roll_futures,
         save_async=False,
         restore=True,
     )
@@ -448,6 +452,7 @@ def _validate_restoration(
     _validate_legacy_protection(book)
     return {
         "validated": True,
+        "auto_roll_futures": book.auto_roll_futures,
         "accounts": [account] if account else [],
         "positions_by_con_id": {
             str(contract.conId): quantity
@@ -755,11 +760,15 @@ class _Plan:
             return None
         return trade.contract, quantity, price
 
-    def finish(self, digest: str) -> None:
+    def finish(self, digest: str, auto_roll_futures: bool) -> None:
         if self.account is None and self.stops:
             raise ValueError("Missing account for protected positions")
         self.digest = digest
-        meta = book_metadata(mode=ExecutionMode.SIGNAL.value, account=self.account)
+        meta = book_metadata(
+            mode=ExecutionMode.SIGNAL.value,
+            account=self.account,
+            auto_roll_futures=auto_roll_futures,
+        )
         meta.update(
             provenance(
                 source_database=self.source,
@@ -775,7 +784,10 @@ class _Plan:
             state["source_fingerprint"] = digest
             self.add("state", state)
         self.restored = _validate_restoration(
-            self.rows("orders", "unfinished=1"), self.states, self.account
+            self.rows("orders", "unfinished=1"),
+            self.states,
+            self.account,
+            auto_roll_futures,
         )
 
     def rows(self, name: str, condition: str = "1") -> Iterable[dict[str, Any]]:
@@ -887,6 +899,7 @@ def migrate(
     apply: bool = False,
     strategy_collection: str = "strategies",
     source_stopped: bool = False,
+    auto_roll_futures: bool = True,
 ) -> dict[str, Any]:
     """Copy settled accounting into a separate database, preserving the source.
 
@@ -896,6 +909,7 @@ def migrate(
         target_database: Fresh database, or an unfinished identical conversion.
         apply: Write only after source and in-memory restoration checks pass.
         strategy_collection: Legacy whole-system snapshot collection.
+        auto_roll_futures: Target application's `futures.auto_roll_futures` setting.
         source_stopped: Operator confirms the old runtime was stopped after
             reconciliation and its final persistence flush. Required to apply.
 
@@ -927,7 +941,7 @@ def migrate(
     ):
         plan = _Plan(db, source_database)
         digest, counts = _scan_source(source, strategy_collection, plan)
-        plan.finish(digest)
+        plan.finish(digest, auto_roll_futures)
         report = plan.report()
         ready = plan.check_target(target, complete=False)
 
@@ -956,6 +970,7 @@ def migrate(
                     for row in states
                 ],
                 plan.account,
+                auto_roll_futures,
             )
             if restored != plan.restored:
                 raise RuntimeError("Target holdings differ after restoration")
@@ -1002,6 +1017,12 @@ def parse_args() -> argparse.Namespace:
         help="legacy snapshot collection (use the old profile's strategy_collection_name)",
     )
     parser.add_argument(
+        "--auto-roll-futures",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="match futures.auto_roll_futures in the new application (default enabled)",
+    )
+    parser.add_argument(
         "--source-stopped",
         action="store_true",
         help="confirm the old runtime stopped after reconciliation and final persistence flush",
@@ -1026,6 +1047,7 @@ def main() -> None:
             apply=args.apply,
             strategy_collection=args.strategy_collection,
             source_stopped=args.source_stopped,
+            auto_roll_futures=args.auto_roll_futures,
         )
     print(json.dumps(report, default=str, indent=2, sort_keys=True))
 

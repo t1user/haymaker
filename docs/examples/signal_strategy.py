@@ -6,6 +6,7 @@ from typing import Any
 import ib_insync as ibi
 import pandas as pd
 
+from haymaker.enums import ActiveNext
 from haymaker.components import (
     BinarySignalProcessor,
     BracketExecutionModel,
@@ -52,19 +53,20 @@ class MinimumDistanceStop(FixedStop):
         return super()._order(params)
 
 
-contract = ibi.Future("ES", exchange="CME")
+contract_spec = ibi.Future("ES", exchange="CME")
 signal_key = "trend.es.hourly"
 streamer = HistoricalDataStreamer(
-    contract,
+    contract_spec,
     durationStr=100,
     barSizeSetting="1 hour",
     whatToShow="TRADES",
     datastore=True,
 )
+streamer.which_contract = ActiveNext.ACTIVE
 frames = FuturesPandasAggregator()
 signals = TrendModel(
     signal_key,
-    contract,
+    contract_spec,
     SignalType.STATE,
     metadata_fields=["mean_range"],
     persistence=True,
@@ -72,6 +74,7 @@ signals = TrendModel(
 execution = BracketExecutionModel(
     signal_key,
     name="trend_es_brackets",
+    which_contract=ActiveNext.NEXT,
     stop=MinimumDistanceStop(3, vol_field="mean_range"),
 )
 strategy = streamer.pipe(

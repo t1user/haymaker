@@ -54,6 +54,7 @@ class BarAggregator(Atom):
         source timestamp, even when the group still carries its opening date.
     """
 
+    _uses_subscription_contract = True
     _compatible_with = (HistoricalDataStreamer,)
 
     def __init__(
@@ -108,9 +109,6 @@ class BarAggregator(Atom):
         return super().onStart(data, source)
 
     def sync_with_streamer(self, streamer: Atom) -> None:
-        # sync contract with streamer
-        # these 2 properties together ensure that self.contract
-        # will be the same as on streamer
         """Adopt the streamer's contract specification and selection role."""
         self.which_contract = streamer.which_contract
         self.contract = streamer.contract_spec

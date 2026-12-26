@@ -206,13 +206,37 @@ persistence objects.
    interval and callback directly and do not consult this section.
 
 ``futures``
-   ``futures_roll_bdays`` controls when the selector advances ``ACTIVE`` and
-   the default policy considers only ``past_contracts`` for rolling into
-   ACTIVE. Later expiries stay in place. See :ref:`execution:Futures rolling`.
-   ``futures_roll_margin_bdays`` advances ``NEXT`` earlier so strategy
-   atoms may route new entries away from the expiring contract while market
-   data and existing positions remain on ``ACTIVE``. Selector dates are
-   evaluated as timezone-naive UTC and refreshed on supervised workload start.
+   Choose how targets identify an instrument and when the selector advances.
+   See :ref:`futures-settings`.
+
+.. _futures-settings:
+
+Futures settings
+----------------
+
+The bundled settings apply to the entire application in either execution
+mode.
+
+.. code-block:: yaml
+
+   futures:
+     auto_roll_futures: true
+     futures_roll_bdays: 3
+     futures_roll_margin_bdays: 3
+
+Keep ``auto_roll_futures: true`` to target registered specifications and
+have Haymaker roll past holdings. Set it to ``false`` to target qualified
+contracts and manage expiries yourself. This also disables scheduled roll
+discovery. Both settings keep selectors available for data and strategy code.
+Book saves this choice. Follow :ref:`target-cutover` before changing it.
+
+``futures_roll_bdays`` counts business days back from the wrapper's
+reference date to the ACTIVE roll date. ``futures_roll_margin_bdays``
+advances NEXT that many weekdays earlier. The selector uses a timezone-naive
+UTC date. For a Monday roll, ACTIVE retains the old expiry through Sunday.
+The registry refreshes the date on lookup and rebuilds the chain on
+workload startup. ``controller.future_roll_time`` sets the daily UTC
+discovery time. See :ref:`execution:Futures rolling` and :ref:`wrapper-example`.
 
 .. _flex-execution-reports:
 

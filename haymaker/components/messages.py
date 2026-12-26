@@ -17,7 +17,6 @@ from ..validators import (
     ib_contract,
     non_empty_string,
     optional_aware_datetime,
-    qualified_contract,
     readonly_mapping,
 )
 
@@ -213,7 +212,8 @@ class PositionTarget:
     """Represent an absolute signed execution setpoint.
 
     Args:
-        contract: Concrete execution Contract with a non-zero ``conId``.
+        contract: Registered ``contract_spec`` with automatic rolling, or a
+            qualified member with user-managed expiries.
         target_quantity: Absolute signed quantity desired after convergence.
         created_at: Time at which this target superseded an earlier target.
         signal_key: Optional signal execution input identity.
@@ -233,10 +233,9 @@ class PositionTarget:
         copied by consumers that need to modify them. PositionTarget is
         intentionally unhashable.
 
-        Contract execution adjusts this exact Contract. Signal execution execution
-        instead identifies a position by signal_key: OPEN uses this Contract,
-        CLOSE uses Book's held Contract, and REVERSE closes the held Contract
-        before opening this one. No user-defined contract execution key is needed.
+        Contract execution pursues the total for this specification or the
+        exact holding in user-managed operation. Signal execution identifies
+        a position by ``signal_key``. A CLOSE always uses the held contract.
     """
 
     contract: ibi.Contract
@@ -249,7 +248,7 @@ class PositionTarget:
     __hash__: ClassVar[Any] = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "contract", qualified_contract(self.contract))
+        object.__setattr__(self, "contract", ib_contract(self.contract))
         object.__setattr__(
             self,
             "target_quantity",

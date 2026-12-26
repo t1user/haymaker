@@ -2,7 +2,7 @@ import logging
 import operator as op
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Literal
@@ -13,6 +13,7 @@ import pandas as pd
 
 from . import misc
 from .contract_selector import FutureSelector, custom_bday
+from .enums import ActiveNext
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +96,9 @@ class FuturesStitcher:
     roll_margin_bdays : int | None
         Business days before roll when next contract becomes active. Passed
         to FutureSelector if selector is None.
+    which_contract : ActiveNext
+        Use ACTIVE history by default. Pass NEXT when stitching observations
+        from a streamer that changes expiry at the early-entry boundary.
     tz_info : ZoneInfo
         The instrument's local timezone. Used to interpret roll_hour — e.g.
         roll_hour=10 with tz_info=ZoneInfo("US/Eastern") means "roll at 10am
@@ -133,6 +137,7 @@ class FuturesStitcher:
     roll_hour: int = 11
     buffer_bdays: int = 3
     _intraday: bool | None = None
+    which_contract: ActiveNext = field(default=ActiveNext.ACTIVE, kw_only=True)
 
     def __post_init__(self):
         assert self.adjust_type is None or self.adjust_type in [
@@ -205,7 +210,9 @@ class FuturesStitcher:
         output: list[ContractSlice] = []
         tz_aware: bool | None = None
 
-        for contract, (start_date, roll_day) in self._selector.date_ranges.items():
+        for contract, (start_date, roll_day) in self._selector.date_ranges_for(
+            self.which_contract
+        ).items():
             try:
                 df = self.source[contract]
             except KeyError:

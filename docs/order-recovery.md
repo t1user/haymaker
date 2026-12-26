@@ -18,10 +18,11 @@ normal trading and recovery.
   `book.rolls` and `book.portfolios`. Book coordinates accounting mutations
   across owners. Keep their private mutation hooks out of components and
   Controller. All owners share a single `PersistenceWriter` and queue.
-- Before the normal collection reads, check
-  `reset_in_progress` and replay the single `pending_write_targets` slot in
-  `state`. Load current state, verify schema 2 and use one filtered order
-  read with `{"terminated": false}`. If state is empty, use `has_orders()`
+- Check `reset_in_progress` and `pending_write_targets` before loading state.
+  Verify schema 3 and the saved `auto_roll_futures` setting before replaying
+  a pending write, including a first write that contains the Book marker.
+  Ordinary restore verifies the marker in the single state read. Load orders
+  with one filtered read for `{"terminated": false}`. If state is empty, use `has_orders()`
   to distinguish a new installation from a missing schema marker. Haymaker
   is the sole writer. Validate boolean `terminated` on writes and in offline
   conversion. Do not inspect archived flags at startup. Keep the full unique
@@ -33,7 +34,9 @@ normal trading and recovery.
   defines their field changes and Book persists their accounting effects.
 - `SignalPosition`, `SignalTarget` and `ProtectionState` share one internal
   `SignalExecutionState` and one flat write. `ContractExecutionState` groups
-  positions and concrete targets by registered declaration.
+  positions and targets by declaration. Preserve the execution model for
+  automatic holdings after withdrawing a decision. A target can disappear
+  before the order retires. Roll discovery must still find its holding.
 - Use the `orders`, `state` and `blotter` collections. Key state records by
   `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`,
   `book:current`, `roll:{series_key}`, `portfolio:{portfolio_key}` or
@@ -108,6 +111,13 @@ can duplicate work.
   precede a working order. Rejection ends the submitting decision only.
   Preserve newer targets. A local Modify event records a request. Reject
   changes to side or quantity before sending.
+- For OPEN, CLOSE and TARGET_ADJUSTMENT record the target quantity and
+  creation time with the order. Mark local cancellation requests before the
+  broker call. For a confirmed cancellation compare cached executions on
+  recovery and account all known fills before withdrawing the matching
+  decision. Persist settlement with that withdrawal so duplicate callbacks
+  and reconciliation cannot repeat the alert. Keep a partial OPEN reserved
+  through reconciliation and protection. See the [operator checks](source/recovery.rst#unexpected-cancellations-and-rejections).
 - Ignore absent orders' fees. Keep early reports in
   `OrderInfo.pending_commissions` until the execution arrives. A fee never moves
   quantity. Use `OrderInfo.commission_status()` for waits, reporting and retirement.
@@ -280,7 +290,8 @@ comparison during that adjustment.
   `Controller.execute_reset` and `execute_emergency_reset` delegate to `Reset`
   and `EmergencyReset`. Give cancellations a bounded grace period,
   then liquidate even if some cancellations are unconfirmed because
-  getting flat takes priority.
+  getting flat takes priority. Do not start a BAG from discovery or a
+  waiting roll while reset is in progress.
   Require each liquidation to finish with executions covering its submitted
   size. Keep its OrderInfo through the wait because a paid order can leave
   Book. Clear state only after all pre-reset orders are terminal and a fresh
@@ -318,6 +329,9 @@ zero until complete readback, filtered restore and source checks succeed. Refuse
 changed-source retries, foreign/mixed targets and incompatible in-flight work.
 Keep provenance indexes sparse for later runtime writes. Arctic libraries stay
 untouched. See [State conversion](source/recovery.rst#state-conversion) for the workflow.
+Match the target rolling setting in both isolated restores. Never convert
+component targets by adding expiry decisions or inferring intent from positions.
+See [schema changes](source/recovery.rst#changing-the-rolling-setting-or-book-schema).
 Test conversion with fakes only. Never run a real migration during code work.
 
 ## Offline execution audit

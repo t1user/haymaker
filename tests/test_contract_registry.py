@@ -61,11 +61,11 @@ def test_reset_data(registry):
 
 
 def test_reset_data_refreshes_selector_date_from_utc_clock(monkeypatch):
-    dates = iter((datetime(2026, 7, 20), datetime(2026, 7, 21)))
+    today = datetime(2026, 7, 20)
     monkeypatch.setattr(
         contract_registry_module,
         "utc_now_naive",
-        lambda: next(dates),
+        lambda: today,
     )
     registry = ContractRegistry()
     for contract_spec in contract_specs:
@@ -73,6 +73,8 @@ def test_reset_data_refreshes_selector_date_from_utc_clock(monkeypatch):
 
     registry.reset_data(details)
     first_dates = {selector.today for selector in registry.selectors}
+    today = datetime(2026, 7, 21)
+    assert registry.get_selector(contract_specs[0]).today == today
     registry.reset_data(details)
     second_dates = {selector.today for selector in registry.selectors}
 

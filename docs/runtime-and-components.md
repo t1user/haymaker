@@ -42,7 +42,12 @@ Verify with `tests/test_supervisor.py` and `tests/test_controller.py`.
 - Contract specifications are registered at component construction. Runtime
   initializes Contract details/selectors before Controller reconciliation.
   Streamers start afterward. Rebuild selectors using one naive UTC timestamp
-  per workload. Supervised daily restarts refresh ACTIVE/NEXT roles.
+  per workload. On a new UTC date the registry refreshes the selector
+  for new queries, order submissions and discovery. Keep a streamer's
+  subscribed contract, aggregator data and ACTIVE audit reference
+  unchanged until the next workload. Register futures wrappers before
+  selector construction. Use the same wrappers and role for history
+  requests and price stitching.
 - `Atom.contract` resolves `which_contract`. `contract_spec` returns a
   copy of the declaration. Accessing `contract_selector` raises until both
   Contract registration and selector initialization are available.
@@ -55,7 +60,8 @@ Verify with `tests/test_supervisor.py` and `tests/test_controller.py`.
   Explicit `nth_contract(n)` raises out of range, while NEXT retains its
   intentional last-available fallback.
 
-Check `tests/test_contract_registry.py` and `tests/test_contract_selector.py`.
+Check `tests/test_contract_registry.py`, `tests/test_contract_selector.py`,
+`tests/test_stitcher.py` and `tests/test_dataframe_aggregators.py`.
 Changing the selected Contract can invalidate cached bars. It cannot change
 a held position. See [roll sequencing](futures-rolling.md).
 
@@ -91,7 +97,9 @@ because an IB bar label can precede its completion.
 SignalModel owns envelope construction. Changes to calculations must preserve
 the [signal hooks](source/components.rst#signals-and-allocation), including
 value validation, Contract selection and the pandas final-row conversion.
-Do not put roll policy in SignalModels. See `tests/test_base.py`,
+Emit `contract_spec` by default in automatic operation. User-managed
+strategies can select another qualified member with `select_signal_contract`.
+Keep the concrete audit reference separate. See `tests/test_base.py`,
 `tests/test_signal_models.py` and `tests/test_signal_processors.py`.
 
 ## Signal execution processing and allocation
@@ -127,16 +135,15 @@ SignalType restrictions and explicit policy ownership of synchronization,
 lateness, duplicates, EVENT accumulation, `as_of` and recomputation. Check
 `tests/test_portfolio.py` and the [persistence boundary](source/storage.rst#custom-portfolio-recovery).
 
-- Portfolio chooses signal allocations and concrete Contracts, including which
-  held expiries to reduce. Execution must not substitute a different expiry.
+- Combine signal contributions per registered declaration in automatic
+  execution and per qualified member with user-managed expiries.
   `positions_for_contract_spec` queries filled holdings via registry membership.
   It does not reconstruct desired per-signal allocations from broker net fills.
 - Use `book.positions.filled_quantity(contract)` and `book.positions.by_contract()` in
   either execution mode. They include confirmed movements during signal rolls.
   For contract execution, `for_contract_spec(key)` and `quantity_for_contract_spec(key)`
   on `book.positions` give the breakdown and signed total under one declaration.
-  Route, supersede and converge targets per concrete Contract. Keep working
-  orders separate from holdings.
+  Keep working orders separate from holdings.
 
 ## Execution and routing
 
@@ -177,8 +184,15 @@ even if a completion event was missed.
 - Idle targets/holdings do not pin a model. Resolve every idle reassignment
   before applying any. Recovery predicates must work from Contract, quantity
   and creation time. Metadata-based recovery routing is unsupported.
-- SerialTargetExecutionModel permits one active adjustment per concrete conId,
-  supports same-side resizing and independently converges multiple expiries.
+- Use `book.validate_target_contract` before acceptance. Use the same
+  address for routing, supersession, adjustment ownership, recovery,
+  verification and completion feedback. `book.orders.adjustments_for_target`
+  reserves the whole `contract_spec_key` in automatic operation and the
+  exact `conId` otherwise. Do not bind a shared model to one specification.
+- `SerialTargetExecutionModel` resolves increases with its own `which_contract`.
+  In automatic operation reduce the earliest holding first and flatten before
+  reversing. Recompute after each order. An accepted target can change
+  during an adjustment or a roll. See [execution](source/execution.rst#execution-and-routing).
 - Target verification waits for OPEN/CLOSE/TARGET_ADJUSTMENT and pending roll
   work. Standing STOP_LOSS/TAKE_PROFIT orders do not delay verification.
   Abandon superseded checks.
@@ -192,10 +206,10 @@ Controller calls the registered model after [position comparison](order-recovery
 A target expresses a new decision. Using its inputs to replace an older
 position's stop could change risk before a reversal has even closed.
 
-- `BracketExecutionModel` owns one signal position. OPEN uses the incoming
-  Contract. CLOSE uses Book's held or pending entry Contract. REVERSE closes that
-  position completely before opening the incoming Contract under a new
-  position_id. Hold `contract/protection_inputs` separately from pending
+- `BracketExecutionModel` owns one signal position. Resolve OPEN at submission
+  using the model's role or the user-managed qualified member. CLOSE uses
+  Book's held Contract. REVERSE closes completely before opening under a new
+  `position_id`. Hold `contract/protection_inputs` separately from pending
   `target_contract/target_protection_inputs`. Target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
 - After a partial protective exit, converge on the remainder saved by Book.
@@ -215,16 +229,16 @@ position's stop could change risk before a reversal has even closed.
   through the flat interval. Protective and manual exits have their own roles.
 - Check `book.safety` before accepting targets, converging, installing initial
   protection or starting a roll for a pending manual close. Controller releases
-  the holding after verifying cancellations and broker quantity. Keep other
-  concrete expiries independent.
+  the holding after verifying cancellations and broker quantity. Respect
+  the same target reservation during a manual close.
 - On a partial protective exit, reduce a satisfied target with its holding
   in the fill operation. Preserve other decisions and skip exits captured
   by unfinished rolls. A full protective exit clears the target and blocks
   the exited direction.
 - Reserve a cancelled partial signal OPEN until immediate reconciliation
   verifies its executions and fresh broker net. Save `partial_entry_finalized`
-  with the held entry basis and any reduction of the original target. Match
-  `params["target_created_at"]` at full precision. Save signal and contract
+  with the held entry basis. Apply the [cancellation rule](order-recovery.md#callback-order).
+  Match `params["target_created_at"]` at full precision. Save signal and contract
   target times as ISO strings because BSON dates truncate microseconds. A pending fee
   can keep the finalized order resident after its position closes.
 

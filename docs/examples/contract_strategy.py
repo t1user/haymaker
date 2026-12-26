@@ -32,7 +32,8 @@ class UpBar(SignalModel):
     """Request a long position on an up bar and flat otherwise."""
 
     def calculate_signal(self, data: ibi.RealTimeBar) -> SignalCalculation:
-        return SignalCalculation(value=int(data.close > data.open_), as_of=data.time)
+        up = data.close > data.open_
+        return SignalCalculation(value=int(up), as_of=data.time)
 
 
 class StockPortfolio(Portfolio):
@@ -41,9 +42,8 @@ class StockPortfolio(Portfolio):
     def process(self, signal: Signal) -> Iterable[PositionTarget]:
         if signal.value not in (0, 1):
             raise ValueError("Expected a flat or long STATE signal")
-        yield PositionTarget(
-            contract=signal.contract, target_quantity=2 if signal.value else 0
-        )
+        shares = 2 if signal.value else 0
+        yield PositionTarget(contract=signal.contract, target_quantity=shares)
 
 
 class WholeShares(SerialTargetExecutionModel):

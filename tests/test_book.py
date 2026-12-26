@@ -323,7 +323,7 @@ def test_shared_contract_positions_follow_fills_not_targets(book, signal_key):
     book.update_target(
         ContractTarget(
             execution_model_name="model",
-            contract=opening.contract,
+            contract=book.contract_registry.spec,
             target_quantity=10,
             target_created_at=datetime.now(timezone.utc),
         )
@@ -865,7 +865,7 @@ def test_contract_holding_survives_order_completion(order_saver, state_saver):
 def test_target_state_rejects_stale_target(book):
     newer = ContractTarget(
         execution_model_name="serial",
-        contract=contract(),
+        contract=book.contract_registry.spec,
         target_quantity=2,
         target_created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
     )
@@ -878,7 +878,7 @@ def test_target_state_rejects_stale_target(book):
     book.update_target(newer)
 
     assert book.update_target(older) is newer
-    assert book.targets.for_contract(contract()).target_quantity == 2
+    assert book.targets.for_contract(book.contract_registry.spec).target_quantity == 2
 
 
 def test_trade_rebinding_matches_perm_id(book):
@@ -960,7 +960,7 @@ def test_clear_state_persists_flat_tombstones_before_restart(
     book.update_target(
         ContractTarget(
             execution_model_name="serial",
-            contract=contract(2),
+            contract=book.contract_registry.spec,
             target_quantity=3,
             target_created_at=datetime.now(timezone.utc),
         )
@@ -970,7 +970,7 @@ def test_clear_state_persists_flat_tombstones_before_restart(
     book.clear_state()
 
     assert book.positions._for_signal("alpha") is None
-    assert book.targets.for_contract(contract()) is None
+    assert book.targets.for_contract(book.contract_registry.spec) is None
     assert book.portfolios.load("allocation") is None
 
     recovered = Book(
@@ -986,7 +986,7 @@ def test_clear_state_persists_flat_tombstones_before_restart(
     assert position.position_id is None
     assert position.blocked_direction is None
     assert position.protection_inputs == {}
-    assert recovered.targets.for_contract(contract()) is None
+    assert recovered.targets.for_contract(book.contract_registry.spec) is None
     assert recovered.portfolios.load("allocation") == {}
 
 
@@ -999,7 +999,7 @@ def test_clear_state_durably_resets_contract_holdings(
         book.update_target(
             ContractTarget(
                 execution_model_name="serial",
-                contract=trade_.contract,
+                contract=book.contract_registry.spec,
                 target_quantity=2,
                 target_created_at=datetime.now(timezone.utc),
             )
@@ -1027,13 +1027,13 @@ def test_clear_state_durably_resets_contract_holdings(
         save_async=False,
         restore=True,
     )
-    assert recovered.targets.for_contract(contract()) is None
+    assert recovered.targets.for_contract(book.contract_registry.spec) is None
     assert recovered.positions.filled_quantity(contract()) == 0
 
     recovered.update_target(
         ContractTarget(
             execution_model_name="serial",
-            contract=trade_.contract,
+            contract=book.contract_registry.spec,
             target_quantity=1,
             target_created_at=datetime.now(timezone.utc),
         )
@@ -1047,7 +1047,7 @@ def test_contract_fill_after_clear_cutoff_is_accounted(book, caplog):
     book.update_target(
         ContractTarget(
             execution_model_name="serial",
-            contract=trade_.contract,
+            contract=book.contract_registry.spec,
             target_quantity=2,
             target_created_at=datetime.now(timezone.utc),
         )
@@ -1208,8 +1208,12 @@ def test_contract_execution_rejects_duplicate_and_overlapping_holdings(
     with pytest.raises(ValueError, match="duplicate position"):
         ContractExecutionState.decode({**owner, "positions": owner["positions"] * 2})
 
+    with pytest.raises(ValueError, match="Missing execution model"):
+        ContractExecutionState.decode({**owner, "execution_model_name": None})
+
     other = ibi.Contract(secType="FUT", symbol="OTHER")
     overlap = ContractExecutionState(
+        execution_model_name="serial",
         contract_spec=other,
         contract_spec_key=ContractRegistry.hash_contract(other),
         positions=ContractExecutionState.decode(owner).positions,
@@ -1502,7 +1506,7 @@ def test_unfinished_roll_needs_group_movements(shared_bag, stage):
     data["participants"][0]["requires_trade"] = True
     with pytest.raises(ValueError, match="unfinished"):
         RollState.decode(data)
-    done = replace(state._released(), completed_occurrences=("expiry",))
+    done = state._released()
     assert "old_movement" not in done.encode()
     assert RollState.decode(done.encode()) == done
 
@@ -1553,15 +1557,16 @@ def test_partial_entry_checkpoint_survives_restore(
     )
     item = fill(opening)._replace(commissionReport=ibi.CommissionReport())
     book.apply_fill(opening, item)
-    opening.orderStatus.status = "Cancelled"
-    opening.orderStatus.filled = 1
-    book.rebind_trade(opening)
-    assert info.pending_partial_entry
     latest = when.replace(microsecond=123457) if superseded else when
     if superseded:
         book.update_signal_target(
             replace(book.targets.for_signal("alpha"), target_created_at=latest)
         )
+    opening.orderStatus.status = "Cancelled"
+    opening.orderStatus.filled = 1
+    book.rebind_trade(opening)
+    assert info.pending_partial_entry
+    assert (book.targets.for_signal("alpha") is not None) == superseded
     order_saver.round_trip_bson()
     state_saver.round_trip_bson()
     restored = Book(
@@ -1569,6 +1574,7 @@ def test_partial_entry_checkpoint_survives_restore(
     )
     entry = restored.orders.by_id(1)
     assert entry.unsettled
+    restored.session_compared()
     confirmed = Mock()
     restored.finalize_partial_entry(entry, confirmed)
     confirmed.assert_called_once_with()
@@ -1579,8 +1585,10 @@ def test_partial_entry_checkpoint_survives_restore(
     assert not final.orders.outstanding_adjustments()
     assert final.protection.for_signal("alpha").entry_quantity == 1
     target = final.targets.for_signal("alpha")
-    assert target.target_created_at == latest
-    assert target.target_quantity == (2 if superseded else 1)
+    if superseded:
+        assert target.target_created_at == latest and target.target_quantity == 2
+    else:
+        assert target is None
 
 
 def test_restore_status_permanent_id():

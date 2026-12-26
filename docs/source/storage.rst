@@ -139,10 +139,10 @@ Create a separate ``SignalFramePersistence`` instance for every persisted
 model. Supply frames in increasing index order. Within a generation,
 ``QueuedSignalFramePersistence`` appends only rows newer than the last
 index accepted by the queue. An older frame or a failed enqueue leaves
-that index unchanged. A change of ACTIVE starts a full write even when
-the new frame ends earlier. The audit metadata records the signal,
-run start and ACTIVE Contract. A supervised restart continues that run.
-A new process starts another. Append-only history does not capture later
+that index unchanged. The audit metadata records the signal, run start
+and ACTIVE Contract at workload startup. A supervised restart continues
+the run. If ACTIVE changed, the model starts a full write even when the
+new frame ends earlier. A new process starts another run. Append-only history does not capture later
 back-adjustments to previously accepted rows.
 
 A custom policy's ``save()`` method runs synchronously on the Signal-emission
@@ -178,13 +178,22 @@ Keep the process stopped, preserve the evidence, verify and finish the
 remaining reset work offline, and obtain fresh broker confirmation that the
 account is flat before clearing the marker under operator review.
 
-Book schema 2 requires ``book:current`` in ``state`` and a boolean
+Book schema 3 records ``auto_roll_futures`` alongside ``execution_mode``
+and the account in ``book:current``. Restoration requires that marker in
+``state`` and a boolean
 ``terminated`` on every order. A new installation may start with both
 collections empty. Book writes the marker with its first change. A missing
 marker on a populated store or an unsupported version blocks restoration.
 Haymaker is the sole writer. The persistence writer and offline converter
 validate ``terminated``. Startup skips archived orders and relies on that
-validation.
+validation. Follow :ref:`target-cutover` for an earlier schema or a
+different rolling setting.
+
+A contract execution document stores one position per held ``conId``.
+In automatic operation it retains the owning model even when the target
+is absent. Its ``targets`` list contains at most one decision for the
+registered declaration. With user-managed expiries it can contain one
+decision per qualified member. Book computes the total from positions.
 
 Build the indexes offline during conversion before deployment. Keep full
 unique indexes on ``orderId`` and ``state_key`` in their respective collections.
@@ -209,18 +218,11 @@ Each attributed order stores its signed instruction in
 ``signed_total_quantity``. Broker diagnostics record the size IB supplies
 at the time of observation. A price amendment preserves the instruction's
 size. An OCA reduction can change the broker's working size
-independently. Book can restore earlier schema 2 records from the saved
-order when its side and size agree with accounted executions and ownership.
-Review ambiguous records offline before resuming.
+independently. Keep both quantities for review.
 
-Unfinished signal rolls store the exit order IDs, accounted quantities and
-replacement options. The reader accepts earlier checkpoints with an Order
-and a zero-fill baseline. Earlier readers cannot resume the new checkpoints.
-Complete or resolve in-progress rolls before downgrading.
-
-After sparse broker diagnostics are persisted, older readers can reject
-records with omitted size or identity fields. Check stored records and
-reconcile with the broker before deploying an older version.
+Unfinished rolls retain their endpoints, participants, generation and
+submission evidence. Signal rolls also store the exit order IDs, accounted
+quantities and replacement options. See :ref:`execution:Interrupted rolls`.
 
 The ordered ``fills`` on each order identify the executions Book has
 accounted for. Each ``deduplication_key`` must be unique within the order.
@@ -261,8 +263,8 @@ Reading current positions from MongoDB
 Read only the ``state`` collection. These are persisted Book quantities. Queued
 writes can lag the running Book and IB's live net can differ from both.
 
-#. Read ``book:current`` and check ``schema_version`` (2), ``account`` and
-   ``execution_mode``. Missing metadata or a missing mode means unknown. A known
+#. Read ``book:current`` and check that ``schema_version`` is 3. Verify
+   ``account``, ``auto_roll_futures`` and ``execution_mode``. Missing metadata or a missing mode means unknown. A known
    mode with no holdings has an empty balance. A null account is unverified.
 #. Select ``state_type`` equal to ``contract_execution`` for ``CONTRACT`` or
    ``signal_execution`` for ``SIGNAL``. Unwind ``positions`` and sum signed

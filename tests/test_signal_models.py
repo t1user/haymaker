@@ -29,27 +29,23 @@ class Model(PandasSignalModel):
         return result
 
 
-def test_signal_contract_hook_can_pass_contract_spec_to_contract_portfolio(
-    atom_runtime,
-):
-    """User overrides only Contract selection; the framework builds the envelope."""
-
-    class ContractSpecModel(Model):
+@pytest.mark.parametrize("auto_roll_futures", [False])
+def test_user_managed_selection_preserves_observation(atom_runtime, auto_roll_futures):
+    class FollowingExpiryModel(Model):
         def select_signal_contract(self) -> ibi.Contract:
-            """Leave concrete Contract selection to the contract Portfolio."""
-            return self.contract_spec
+            return self.contract_selector.nth_contract(1).contract
 
-    contract_spec = ibi.Stock("AAPL", "SMART", "USD")
-    model = ContractSpecModel("alpha", contract_spec, SignalType.STATE)
-    qualified = ibi.Stock("AAPL", "SMART", "USD", conId=123)
-    atom_runtime.contract_registry.reset_data(
-        [[ibi.ContractDetails(contract=qualified)]]
+    model = FollowingExpiryModel(
+        "alpha", ibi.Future("ES", exchange="CME"), SignalType.STATE
     )
-    frame = pd.DataFrame({"close": [12]})
-    signal = model.create_signal(frame)
-    assert model.contract == qualified
-    assert signal.contract == contract_spec
-    assert signal.contract.conId == 0
+    sep = ibi.Future("ES", "20260918", conId=1)
+    dec = ibi.Future("ES", "20261218", conId=2)
+    registry = atom_runtime.contract_registry
+    registry.today = datetime(2026, 9, 1)
+    registry.reset_data([[ibi.ContractDetails(contract=c) for c in (sep, dec)]])
+    signal = model.create_signal(pd.DataFrame({"close": [12]}))
+    assert model.contract == sep
+    assert signal.contract == dec
     assert signal.signal_key == "alpha"
     assert signal.value == 1
     assert signal.metadata["atr"] == 2.5
@@ -152,7 +148,7 @@ def install_selector(
     )
 
 
-def test_signal_models_are_identity_based_dataclasses_without_roll_policy(
+def test_signal_models_are_identity_based_dataclasses(
     atom_runtime,
 ):
     first = model()
@@ -160,7 +156,6 @@ def test_signal_models_are_identity_based_dataclasses_without_roll_policy(
 
     assert is_dataclass(first)
     assert first != second
-    assert atom_runtime.future_roll_policies == {}
 
 
 def test_signal_model_rejects_non_string_signal_key(atom_runtime):
@@ -628,7 +623,9 @@ def test_active_contract_change_starts_new_complete_generation(
     assert "ESU6" in sink.calls[1][1]
 
 
-def test_signal_uses_selected_contract_but_saved_data_uses_active(
+@pytest.mark.parametrize("auto_roll_futures", [True, False])
+def test_signal_address_and_active_audit_contract(
+    auto_roll_futures,
     atom_runtime,
     monkeypatch,
 ):
@@ -667,7 +664,9 @@ def test_signal_uses_selected_contract_but_saved_data_uses_active(
     subject.onData(frame())
     result = output[0]
 
-    assert result.contract == next_contract
+    assert result.contract == (
+        subject.contract_spec if auto_roll_futures else next_contract
+    )
     assert "ESM6" in sink.calls[0][1]
     assert sink.calls[0][3]["active_contract"] == misc.tree(active)
 

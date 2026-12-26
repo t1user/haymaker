@@ -103,7 +103,7 @@ class Reset:
         residual_trades: list[ibi.Trade] = []
         for position in positions:
             if position.position and position.contract.conId not in logical_contracts:
-                target = self.controller.book.targets.for_contract(position.contract)
+                target = self.controller.book.targets.for_holding(position.contract)
                 residual_trade = self.controller.trade(
                     position.contract,
                     _liquidation_order(
@@ -228,6 +228,8 @@ class EmergencyReset:
     def run(self) -> None:
         """Disable trading and request the emergency reset, propagating failures."""
         self.controller.disable_trading("emergency reset requested (--nuke)")
+        for info in self.controller.book.orders.active():
+            self.controller.book.request_cancellation(info.trade)
         self.controller.ib.reqGlobalCancel()
         self._close_positions()
         log.critical("Emergency reset requested (--nuke).")
@@ -245,7 +247,7 @@ class EmergencyReset:
                 and self.controller.book.rolls.for_signal(states[0].signal_key) is None
             ):
                 state = states[0]
-            target = self.controller.book.targets.for_contract(position.contract)
+            target = self.controller.book.targets.for_holding(position.contract)
             model = target.execution_model_name if target else "nuke_liquidation"
             self.controller._submit_registered_trade(
                 position.contract,

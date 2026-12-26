@@ -36,12 +36,13 @@ Document = dict[str, Any]
 Destination = tuple[str, str | int]
 
 
-BOOK_SCHEMA_VERSION = 2
+BOOK_SCHEMA_VERSION = 3
 
 
 def book_metadata(
     *,
     mode: str | None = None,
+    auto_roll_futures: bool = True,
     account: str | None = None,
     reset_at: datetime | None = None,
 ) -> Document:
@@ -52,6 +53,7 @@ def book_metadata(
         "scope": "current",
         "schema_version": BOOK_SCHEMA_VERSION,
         "execution_mode": mode,
+        "auto_roll_futures": auto_roll_futures,
         "account": account,
         "reset_at": reset_at,
     }
@@ -102,7 +104,14 @@ def _rank(target: Document) -> int:
 class PersistenceWriter:
     """Collect final values on the loop and commit one change per queue item."""
 
-    def __init__(self, orders: AbstractBaseSaver, state: AbstractBaseSaver) -> None:
+    def __init__(
+        self,
+        orders: AbstractBaseSaver,
+        state: AbstractBaseSaver,
+        *,
+        auto_roll_futures: bool = True,
+    ) -> None:
+        self.auto_roll_futures = auto_roll_futures
         self._stores = {"orders": orders, "state": state}
         self._queue: SyncQueueRunner | None = None
         self._failure: Exception | None = None
@@ -143,6 +152,24 @@ class PersistenceWriter:
         self._revisions.pop(("orders", key), None)
         self._provenance.pop(("orders", key), None)
 
+    def check_identity(self, marker: Mapping[str, Any]) -> None:
+        """Reject incompatible target addresses before restoring or replaying writes."""
+        if (
+            marker.get("schema_version") != BOOK_SCHEMA_VERSION
+            or marker.get("state_type") != "book"
+        ):
+            raise ValueError(
+                "Unsupported Book schema. Recover unfinished work with its original version "
+                "and review existing targets before cutover."
+            )
+        saved = marker.get("auto_roll_futures")
+        if saved is not self.auto_roll_futures:
+            raise ValueError(
+                f"Book auto_roll_futures={saved!r} conflicts with futures.auto_roll_futures="
+                f"{self.auto_roll_futures}. Recover with the original setting and settle "
+                "all work before switching to a fresh Book."
+            )
+
     def recover(self, *, replay: bool = True) -> None:
         """Finish a prepared operation before any owner reads its collection."""
         state = self._stores["state"]
@@ -151,6 +178,14 @@ class PersistenceWriter:
                 "Interrupted Book reset requires offline completion and fresh broker flatness verification"
             )
         slots = state.read({"state_key": _PENDING})
+        if not slots and replay:
+            # Ordinary restore checks the marker in its single state read.
+            return
+        markers = state.read({"state_key": "book:current"})
+        if len(markers) > 1:
+            raise ValueError("Ambiguous Book schema marker")
+        if markers:
+            self.check_identity(markers[0])
         if not slots:
             return
         if not replay:
@@ -191,6 +226,9 @@ class PersistenceWriter:
             if destination in seen or target["key"] != destination[1]:
                 raise ValueError("Invalid pending Book destination")
             seen.add(destination)
+            if destination == ("state", "book:current"):
+                # The first operation can include the only copy of the marker.
+                self.check_identity(document)
             expected = target["expected"]
             if expected is not None and _revision(expected) == revision:
                 raise ValueError("Invalid prior revision")
@@ -198,6 +236,8 @@ class PersistenceWriter:
             raise ValueError("Damaged pending Book write")
         if targets != sorted(targets, key=_rank):
             raise ValueError("Unordered pending Book write")
+        if not markers and ("state", "book:current") not in seen:
+            raise ValueError("Missing Book schema marker")
         self._apply(targets, revision, _PENDING)
 
     def enable_async(self) -> None:
@@ -273,7 +313,7 @@ class PersistenceWriter:
     ) -> None:
         metadata: Destination = ("state", "book:current")
         if metadata not in self._revisions and metadata not in changes:
-            changes[metadata] = book_metadata()
+            changes[metadata] = book_metadata(auto_roll_futures=self.auto_roll_futures)
         revision = uuid4().hex
         targets = []
         total_bytes = 0

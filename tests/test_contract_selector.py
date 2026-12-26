@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import runpy
 from typing import Type
 
 import pytest
@@ -22,6 +24,8 @@ from haymaker.contract_selector import (
     FutureSelector,
     GoldComex,
     NoOffset,
+    future_wrapper_factory,
+    register_future_wrapper,
     selector_factory,
     utc_now_naive,
 )
@@ -193,16 +197,28 @@ def test_date_ranges_correct_dates_assigned_to_contract():
         assert roll_dates[contract] == roll_date
 
 
+def test_next_stays_on_last_expiry_inside_the_margin():
+    member = es_details_dict["ESU6"]
+    today = datetime(2026, 9, 11)
+    selector = FutureSelector.from_details([member], today=today)
+    assert selector.active_contract == selector.next_contract == member.contract
+    with pytest.raises(IndexError):
+        selector.nth_contract(1)
+    start, stop = selector.date_ranges_next[selector.next_contract]
+    assert start <= today < stop
+
+
 def test_date_ranges_next_shift_active_ranges_by_roll_margin():
     selector = FutureSelector.from_details(es_chain, roll_margin_bdays=5)
     margin = pd.offsets.BusinessDay(selector.roll_margin_bdays)
 
     assert list(selector.date_ranges_next) == list(selector.date_ranges)
     assert selector.date_ranges_next is selector.date_ranges_next
+    last = next(reversed(selector.date_ranges))
     for contract, (start, stop) in selector.date_ranges.items():
         assert selector.date_ranges_next[contract] == (
             start - margin,
-            stop - margin,
+            stop if contract == last else stop - margin,
         )
 
 
@@ -518,3 +534,29 @@ def test_FuturesSelector_correct_previuos_contract_during_active_change_over():
         localSymbol="NQZ5",
         tradingClass="NQ",
     )
+
+
+def test_register_future_wrapper(monkeypatch):
+    monkeypatch.setattr(
+        contract_selector_module,
+        "_future_wrappers",
+        contract_selector_module._future_wrappers.copy(),
+    )
+    today = datetime(2025, 3, 10)
+    original = FutureSelector.from_details(gold_chain, today=today)
+    example = Path(__file__).parents[1] / "docs/examples/gold_selection.py"
+    wrapper = runpy.run_path(str(example))["MyGoldComex"]
+    live = FutureSelector.from_details(gold_chain, today=today)
+    historical = FutureSelector.from_contracts(gold_contract_list, today=today)
+    assert original.active_contract.localSymbol == "GCJ5"
+    assert live.active_contract.localSymbol == "GCM5"
+    assert live.active_contract == historical.active_contract
+    assert historical.date_ranges == live.date_ranges
+    assert future_wrapper_factory(Future("MGC")) is GoldComex
+    assert future_wrapper_factory(Future("ES")) is NoOffset
+    with pytest.raises(ValueError):
+        register_future_wrapper(" ", wrapper)
+    with pytest.raises(TypeError):
+        register_future_wrapper("GC", object)
+    with pytest.raises(TypeError):
+        register_future_wrapper("GC", AbstractBaseFutureWrapper)

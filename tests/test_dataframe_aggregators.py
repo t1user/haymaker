@@ -154,6 +154,50 @@ def test_FuturesPandasAggregator_has_the_same_contract_as_Streamer(
     assert aggregator.contract is streamer.contract
 
 
+@pytest.mark.parametrize(
+    "role,boundary",
+    [(ActiveNext.ACTIVE, "2026-09-09"), (ActiveNext.NEXT, "2026-09-08")],
+)
+async def test_history_stitches_on_the_streamer_selection_boundary(
+    atom_runtime_factory, monkeypatch, role, boundary
+):
+    registry = ContractRegistry(
+        today=datetime(2026, 9, 16), futures_roll_bdays=7, futures_roll_margin_bdays=1
+    )
+    atom_runtime_factory(contract_registry=registry)
+    streamer = HistoricalDataStreamer(
+        contract=ibi.Future("ES", exchange="CME"),
+        durationStr="20 D",
+        barSizeSetting="1 hour",
+        whatToShow="TRADES",
+    )
+    streamer.which_contract = role
+    sep = ibi.Future("ES", "20260918", conId=1, localSymbol="ESU6")
+    dec = ibi.Future("ES", "20261218", conId=2, localSymbol="ESZ6")
+    mar = ibi.Future("ES", "20270319", conId=3, localSymbol="ESH7")
+    registry.reset_data([[ibi.ContractDetails(contract=c) for c in (sep, dec, mar)]])
+    aggregator = make_aggregator()
+    aggregator.sync_with_streamer(streamer)
+    monkeypatch.setattr(
+        "haymaker.components.dataframe_aggregators.utc_now_naive",
+        lambda: registry.today,
+    )
+
+    async def load(contract, start, stop):
+        dates = pd.date_range(start, stop, freq="h")
+        return pd.DataFrame(
+            {"close": 100 if contract == sep else 105, "volume": contract.conId},
+            index=dates,
+        )
+
+    monkeypatch.setattr(aggregator, "_acquire_data_for_contract", load)
+    history = await aggregator.acquire_back_data(pd.DataFrame())
+    roll = pd.Timestamp(boundary)
+    assert history.loc[roll - timedelta(hours=12), "volume"] == sep.conId
+    assert history.loc[roll + timedelta(hours=12), "volume"] == dec.conId
+    assert (history.close == 105).all()
+
+
 def test_params_extracted_from_streamer():
     contract_spec = ibi.Future("NQ", exchange="CME")
     streamer = HistoricalDataStreamer(
@@ -858,7 +902,7 @@ def test_aggregator_datapoints_from_int(registry_runtime):
 
 
 @pytest.mark.asyncio
-async def test_pull_history_from_broker(registry_runtime):
+async def test_pull_history_from_broker(registry_runtime, monkeypatch):
     """Test if using streamer parameters."""
 
     input_contract = ibi.Future(symbol="ES", exchange="CME")
@@ -890,6 +934,15 @@ async def test_pull_history_from_broker(registry_runtime):
         tradingClass="ES",
     )
     aggregator.ib.reqHistoricalDataAsync = AsyncMock()
+    # The active expiry trades for 23 hours, but this historical member
+    # trades for only 30 minutes. Its 120 bars need two sessions.
+    start = datetime(2024, 12, 16, 9)
+    monkeypatch.setattr(
+        aggregator.contract_registry.get_details(es),
+        "trading_hours",
+        [(start, start + timedelta(minutes=30))],
+    )
+    assert aggregator.session_length == timedelta(hours=23)
 
     await aggregator._pull_history_from_broker(es, datetime(2025, 12, 10, 9, 0))
 
@@ -901,7 +954,7 @@ async def test_pull_history_from_broker(registry_runtime):
     assert call_kwargs["whatToShow"] == what_to_show
     assert call_kwargs["barSizeSetting"] == bar_size_setting
     assert call_kwargs["useRTH"] == useRTH
-    assert call_kwargs["durationStr"] == "3600 S"
+    assert call_kwargs["durationStr"] == "2 D"
 
 
 def volume_frame(volumes: list[int]) -> pd.DataFrame:

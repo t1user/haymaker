@@ -31,7 +31,10 @@ For example, fills of 0.1 and 0.2 together satisfy a target of 0.3.
    expiries = self.book.positions.for_contract_spec(key)
    total = self.book.positions.quantity_for_contract_spec(key)
    signal_target = self.book.targets.for_signal("breakout")
-   contract_target = self.book.targets.for_contract(contract)
+   if self.book.auto_roll_futures:
+       contract_target = self.book.targets.for_contract_spec(key)
+   else:
+       contract_target = self.book.targets.for_contract(contract)
    protection = self.book.protection.for_signal("breakout")
    working = self.book.orders.active(contract=contract)
    order = self.book.orders.by_id(order_id)  # permId fallback: by_perm_id(...)
@@ -54,16 +57,40 @@ its accepted target, protection and direction block. Protective flattening
 clears the opening target in the same operation as the fill. A reversal keeps
 held protection inputs separate from the next opening's inputs.
 
-Each ``contract_execution:{contract_spec_key}`` groups positions and targets
-under the snapshotted declaration. A December holding of +2 and a March holding
-of +1 total +3. Closing December leaves March at +1. A roll of both December
-contracts into March leaves March at +3. A newer explicit March target wins
-over a planned transfer. Orders use registered membership, including both
-endpoints of a roll. Changing ACTIVE or NEXT never changes ownership.
+For either setting, ``book.targets.for_contract(address)`` takes the same
+``contract`` as a PositionTarget. Use ``book.targets.for_holding(contract)``
+to find the decision for a concrete holding. A withdrawn decision returns
+``None``. The position and its ownership survive.
 
 Live startup publishes the registered mode in ``book:current`` even when flat.
-Book retains the verified account across restarts. A conflict prevents strategy
-startup. See :doc:`storage` for current-state reads.
+Book retains the verified account and the rolling setting across restarts.
+A conflict blocks startup. See :ref:`target-cutover` and :doc:`storage`.
+
+.. _cancelled-decisions:
+
+Unexpected cancellations and rejections
+----------------------------------------
+
+An unexpected confirmed cancellation of an OPEN, CLOSE or TARGET_ADJUSTMENT
+requires operator attention. This includes a cancelled remainder. Look for an
+ERROR with the order ID, role, owner, contract, requested target, executions
+and remaining position. Recovery reports a newly discovered cancellation too.
+A pending or failed request leaves the outcome unresolved. A local
+cancellation request or the routine cancellation of a sibling bracket
+after a close does not trigger this alert.
+
+Check the order status, actual fills, fees and remaining working orders.
+Compare Book with broker positions on each concrete contract. Verify the
+remaining stop quantity and OCA group before deciding whether to trade
+again. A partial OPEN must pass :ref:`execution:Initial and missing protection`.
+A cancelled reversal close cannot open the replacement.
+
+Book withdraws only the decision that submitted the order, matched by
+identity and creation time. Haymaker never retries its unfilled quantity on
+restart. A newer decision can proceed after settlement using actual holdings.
+A fresh decision can request the original quantity again. Check the latest
+target before intervening. A rejection also ends its submitting decision
+and counts toward the model's rejection limit. Cancellations do not.
 
 Manual closes and unknown executions
 ------------------------------------
@@ -82,8 +109,11 @@ remaining and keeps the accepted target. Convergence pauses for that holding
 across restarts. A cancelled remainder or terminal shortfall stops trading.
 An order for only three requires review on its first live execution.
 
-The final fill sets the target to zero for that signal or concrete Contract.
-Other expiries retain their targets. A signal close clears protection inputs
+The final fill sets the signal or user-managed expiry target to zero.
+Other independent targets remain in force. In automatic contract execution
+a manual close of the last holding sets the target to zero. If another
+expiry remains open, Book withdraws the decision and leaves the other
+holding alone. A signal close clears protection inputs
 and preserves the direction block. Controller cancels that position's remaining
 exits. An earlier partial stop fill reduces the size you need to close.
 A competing exit during the manual close requires review. If the workload
@@ -306,9 +336,13 @@ immediate OrderInfo registration, status and rejection handling, Fill and
 commission processing, Trade rebinding, blotter attribution, aggregate broker
 reconciliation, target verification and futures-roll coordination.
 Target verification waits up to the configured retry limit for OPEN, CLOSE,
-TARGET_ADJUSTMENT and pending rolls on the same signal or Contract.
+TARGET_ADJUSTMENT and pending rolls for the same target.
 Standing stops and take-profits do not delay the check. Controller skips
-superseded targets and compares current targets with Book holdings.
+superseded targets. It compares each signal with its own position, even
+when signals offset. In contract execution it compares the signed total
+in automatic operation and the exact expiry with user-managed targets.
+A matching total can still conceal a discrepancy on each expiry. Broker
+reconciliation always compares by account and concrete ``conId``.
 
 Controller processes open order, status, modification, execution and commission
 callbacks synchronously during startup, reconciliation, trading and workload
@@ -498,7 +532,7 @@ Accounting API
    :members: for_signal, for_contract, by_signal, signal_positions_for_contract, filled_quantity, by_contract, for_contract_spec, quantity_for_contract_spec
 
 .. autoclass:: haymaker.book.targets.TargetStore
-   :members: for_signal, for_contract, all
+   :members: for_signal, for_contract, for_contract_spec, for_holding, all
 
 .. autoclass:: haymaker.book.rolls.RollStore
    :members: for_series, for_signal, for_contract, all
@@ -509,12 +543,36 @@ Accounting API
 .. autoclass:: haymaker.controller.Controller
    :members: trade, cancel
 
+.. _target-cutover:
+
+Changing the rolling setting or Book schema
+===========================================
+
+A populated Book requires its original execution mode and rolling setting.
+Startup refuses an earlier schema or a different ``auto_roll_futures``.
+Do not edit the marker or use ``--cold-start`` to bypass that check.
+
+Recover with the version and configuration that wrote the data. Reconcile
+orders, executions, fees, protection and unfinished rolls before switching.
+Back up the settled database and the strategy configuration. Review each
+saved target and its creation time with the Portfolio owner. Two expiry
+targets can represent independent decisions. Neither their sum nor the
+current holdings can establish the intended new target.
+
+For a fresh Book, first verify flatness with the broker and confirm that
+no orders, unaccounted evidence, pending writes or decisions remain to
+recover. Keep the original data for audit. Start with empty collections
+under the chosen setting and submit reviewed decisions through the
+strategy. Carrying positions or decisions across the boundary requires a
+separately reviewed offline conversion and isolated restore. The converter
+below accepts only ``dev`` snapshots. See :ref:`recovery:Cutover and rollback`.
+
 .. _state-conversion:
 
 State conversion
 ================
 
-See :doc:`naming-migration` for strategy edits and the saved-field rename reference.
+See :doc:`naming-migration` for strategy edits.
 
 The standalone converter is dry-run by default and never modifies its source.
 Select the actual legacy snapshot collection from the old profile's
@@ -527,6 +585,11 @@ Select the actual legacy snapshot collection from the old profile's
        --target-db fresh_components \
        --strategy-collection models \
        --source-stopped
+
+The converter defaults to ``--auto-roll-futures``. For a deployment with
+``futures.auto_roll_futures: false``, include ``--no-auto-roll-futures``
+in both the dry-run and the authorized conversion. Verify the reported
+setting against the intended application before deployment.
 
 Before cutover, reconcile the old runtime, finish entries, closes, reversals and
 futures rolls, then stop it and flush its persistence queues. Existing positions
@@ -573,7 +636,9 @@ copied through a legacy roll cannot establish the intervening spreads.
 Missing evidence leaves the basis unknown and preserves valid surviving exits.
 Converted models use ``legacy:<signal_key>`` names. The adapted strategy
 must use those names and the same signal keys.
-Settled targets equal held quantities. Converted orders retain historical fill evidence
+Settled targets equal held quantities. They have no pending opening address.
+The next decision supplies one under the selected setting. Converted orders
+retain historical fill evidence
 and legacy accounting keys. Book takes the reconciled quantity directly from
 the snapshot. Newer or explicitly unaccounted fills,
 missing snapshot signals, duplicate identities, multiple accounts and working
@@ -683,8 +748,8 @@ on restart. Never reopen an archived order automatically.
 Cutover and rollback
 =====================
 
-1. Verify the intended TWS username, API client ID, account, execution mode
-   and selector membership for every held or working Contract. Check the
+1. Verify the intended TWS username, API client ID, account, execution mode,
+   rolling setting and selector membership for every held or working Contract. Check the
    strategy's signal keys and model names. Back up the source. Reserve a
    fresh target. Keep Flex recovery disabled until representative generated
    references have survived a round trip through the intended report profile.

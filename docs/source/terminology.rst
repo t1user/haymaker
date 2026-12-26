@@ -14,9 +14,9 @@ here, in the interfaces and in the terminology test.
    * - Signal
      - ``SignalPosition``
      - ``SignalTarget``
-   * - Concrete contract
-     - ``Position``
-     - ``ContractTarget``
+   * - Contract execution
+     - One ``Position`` per concrete contract
+     - One ``ContractTarget`` per specification or per user-managed expiry
 
 A **signal**, identified by ``signal_key``, is a stable named stream. A
 ``Signal`` message is one observation on that stream. ``PositionRequest``
@@ -35,7 +35,7 @@ preserves it; a subsequent opening or reversal creates a new ID.
 order records remain authoritative for protective order status and fills.
 
 **Signal execution** manages independent signal positions.
-**Contract execution** manages aggregate positions for concrete contracts.
+**Contract execution** combines signal contributions into absolute targets.
 One process uses one execution family.
 ``BracketExecutionModel`` and ``SerialTargetExecutionModel`` retain
 those mechanism-specific names. Models declare ``ExecutionMode.SIGNAL`` or
@@ -54,13 +54,25 @@ contract. Before initialization it retains the declaration behavior;
 ``atom.contract_spec`` returns a copy of the saved declaration. Qualification
 membership and ACTIVE/NEXT selection determine resolution.
 
-A qualified **contract** is identified by ``conId``. A futures **series** groups
-related expiries and retains ``series_key`` for selection and rolling.
-``Position`` always belongs to one concrete ``conId``, including stocks.
-Contract execution groups these holdings and their concrete targets under the
-registered declaration's ``contract_spec_key``. Signal execution holds at most one
-Contract per signal. The aggregate for a concrete Contract sums signed holdings
-and accounts for confirmed movements during unfinished signal rolls.
+A qualified **contract** has a concrete ``conId``. The registry assigns
+each qualified member to a ``contract_spec_key``. A futures **series**
+uses this key as its ``series_key``. ACTIVE is the current eligible expiry.
+NEXT is the expiry for early entry. It usually equals ACTIVE. Both roles
+resolve to the same contract for a stock.
+
+A **target** describes desired exposure. The process setting
+``futures.auto_roll_futures`` determines what ``PositionTarget.contract``
+identifies. Automatic rolling uses the registered ``contract_spec``.
+User-managed expiries use an explicit qualified member. A zero target
+requests flat. A missing target means there is no current decision.
+
+Contract execution compares a target with the signed sum for its
+specification in automatic operation and with the exact holding in
+user-managed operation. Signal execution always compares the target with
+the one position for its ``signal_key``. A **roll** moves existing holdings
+between expiries and preserves the decision. Broker reconciliation counts
+each concrete contract separately, including confirmed movements during
+unfinished signal rolls.
 
 Order evidence
 --------------

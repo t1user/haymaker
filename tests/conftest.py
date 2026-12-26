@@ -196,8 +196,15 @@ def state_saver():
 
 
 @pytest.fixture
-def book(order_saver, state_saver):
+def auto_roll_futures() -> bool:
+    """Use production defaults unless a test exercises user-managed targets."""
+    return True
+
+
+@pytest.fixture
+def book(order_saver, state_saver, auto_roll_futures):
     return Book(
+        auto_roll_futures=auto_roll_futures,
         contract_registry=FixtureRegistry(),
         order_saver=order_saver,
         state_saver=state_saver,

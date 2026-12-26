@@ -561,10 +561,12 @@ def test_models_collection_copy_preserves_source_and_restores_existing_protectio
         state_saver.save(document)
         if document["state_type"] == "signal_execution":
             assert document["source_collection"] == "models"
+            assert document["target_contract"] is None
             assert "positions" in document and "applied_fill_keys" not in document
         else:
             assert document["state_key"] == "book:current"
             assert document["execution_mode"] == "SIGNAL"
+            assert document["auto_roll_futures"] is True
             assert document["source_collection"] == "state"
     book = Book(
         order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
@@ -972,9 +974,10 @@ def test_conversion_keeps_missing_fees_resident():
     assert not document["generated_reference"]
 
 
-def apply_fake(client):
+def apply_fake(client, *, auto_roll_futures=True):
     return migrate(
         client,
+        auto_roll_futures=auto_roll_futures,
         source_database="legacy",
         target_database="fresh",
         source_stopped=True,
@@ -1131,7 +1134,10 @@ async def test_settled_flat_conversion_starts_new_short_with_fresh_inputs(
     old_stop["trade"] = tree(stop)
     before = deepcopy(snapshot)
     first = convert_latest_strategy_snapshot(snapshot, source_database="legacy")
-    apply_fake(client)
+    report = apply_fake(client, auto_roll_futures=False)
+    assert report["book_restoration"]["auto_roll_futures"] is False
+    with pytest.raises(RuntimeError, match="conversion"):
+        apply_fake(client)
     assert snapshot == before
     assert first == convert_latest_strategy_snapshot(snapshot, source_database="legacy")
     for row in client["fresh"]["state"].documents:
@@ -1140,7 +1146,11 @@ async def test_settled_flat_conversion_starts_new_short_with_fresh_inputs(
         assert row["position_id"] == "position"
         order_saver.save(row)
     book = Book(
-        order_saver=order_saver, state_saver=state_saver, restore=True, save_async=False
+        auto_roll_futures=False,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        restore=True,
+        save_async=False,
     )
     broker = PositionBroker()
     runtime = atom_runtime_factory(ib=broker, book_=book)

@@ -23,15 +23,19 @@ Contract selection
 .. autoclass:: haymaker.enums.ActiveNext
 
 .. autoclass:: haymaker.contract_registry.ContractRegistry
-   :members: contract_spec_key, contract_spec_for, contracts_for, get_selector
+   :members: contract_spec_key, contract_spec_for, contracts_for, get_selector, get_contract, get_details
 
 .. autoclass:: haymaker.contract_selector.AbstractBaseContractSelector
 
 .. autoclass:: haymaker.contract_selector.AbstractBaseFutureWrapper
    :members: roll_day, last_trading_day
 
+.. autofunction:: haymaker.contract_selector.register_future_wrapper
+
+.. autoclass:: haymaker.contract_selector.GoldComex
+
 .. autoclass:: haymaker.contract_selector.FutureSelector
-   :members: nth_contract, active_contract, next_contract, contracts, all_contracts, past_contracts
+   :members: nth_contract, active_contract, next_contract, contracts, all_contracts, past_contracts, date_ranges, date_ranges_next, date_ranges_for
 
 .. autoclass:: haymaker.details_processor.Details
 
@@ -124,7 +128,7 @@ Signals and allocation
    :members: calculate_signal, create_signal, validate_signal_value, onData, select_signal_contract
 
 .. autoclass:: haymaker.components.PandasSignalModel
-   :members: df, row_to_calculation, calculate_signal, onData
+   :members: df, row_to_calculation, calculate_signal, onStart, onData
 
 .. autoclass:: haymaker.components.BinarySignalProcessor
    :members: process
@@ -199,18 +203,10 @@ Bracket legs
 Futures rolling
 ---------------
 
-.. autoclass:: haymaker.components.FutureRollPolicy
-   :members: plan
-
-.. autoclass:: haymaker.components.PastToActiveRollPolicy
-
-.. autoclass:: haymaker.components.RollDecision
-
 .. autoclass:: haymaker.components.FutureRollExecutor
    :members: holdings, create_state, advance, recover
 
 .. autoclass:: haymaker.components.ContractFutureRollExecutor
-   :members: target_transfers
 
 .. autoclass:: haymaker.components.SignalFutureRollExecutor
 

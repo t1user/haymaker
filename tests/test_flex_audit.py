@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from haymaker.book import FillRecord
+from haymaker.book.persistence import book_metadata
 from haymaker.controller.controller import SyncOutcome
 from test_book import fill, order_info, trade
 from test_controller import controller_runtime, set_broker_state
@@ -77,7 +78,7 @@ class Archive:
 
     def find_one(self, query, projection):
         if query.get("state_key") == "book:current":
-            return {"account": ACCOUNT, "reset_at": WINDOW[0], "schema_version": 2}
+            return book_metadata(account=ACCOUNT, reset_at=WINDOW[0])
         if "state_key" in query:
             return {"fill_recovery_cutoff": TIME}
         return next(iter(self.find(query, projection).limit(1)), None)

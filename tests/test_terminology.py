@@ -20,6 +20,7 @@ RETIRED = (
     r"(?i:\b\w*episode\w*\b)",
     r"\bone[-_ ]to[-_ ]one\b",
     r"\b(?:BracketFutureRollExecutor|DirectFutureRollExecutor)\b",
+    r"\b(?:FutureRollPolicy|PastToActiveRollPolicy|RollDecision|roll_policy|roll_policies|future_roll_policies|target_transfers)\b",
     r"\bFutureRollMode\b|\bExecutionMode\.(?:BRACKET|DIRECT)\b",
     r"\b(?:target_)?bracket_inputs\b",
     r"\bpositions\.quantity\b",
@@ -100,6 +101,7 @@ def test_maintained_domain_terminology():
         ROOT / "haymaker/backtester",
         ROOT / "tests/test_dashboard",
         ROOT / "tests/test_backtester",
+        ROOT / "tests/test_event_backtester.py",
     }
     for directory in ("haymaker", "tests", "scripts", "docs", ".github"):
         # Check maintained material only. Prune excluded trees before descent.

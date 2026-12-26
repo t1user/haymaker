@@ -11,7 +11,7 @@ import asyncio
 import logging
 import random
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import cached_property
 from typing import Any, Awaitable, ClassVar, Generator, Literal, cast
@@ -30,11 +30,10 @@ from haymaker.details_processor import typical_session_length
 from haymaker.durationStr_converters import (
     barSizeSetting_to_timedelta,
     datapoints_to_timedelta,
+    datapoints_to_durationStr,
     durationStr_to_datapoints,
-    ensure_duration_str,
     offset_durationStr,
 )
-from haymaker.enums import ActiveNext
 from haymaker.research.numba_tools import volume_grouper
 from haymaker.components.streamers import HistoricalDataStreamer, Streamer
 
@@ -72,10 +71,10 @@ class FuturesPandasAggregator(Atom):
     previously persisted history and emits the complete, monotonically
     indexed DataFrame.
 
-    For futures, the component restricts each contract to its active period,
-    obtains missing previous-contract data from the datastore or broker, and
-    joins the contracts into a continuous series. The current implementation
-    therefore requires a futures Contract and ``FutureSelector``.
+    The component uses the streamer's ACTIVE or NEXT date ranges for both
+    history requests and price adjustment. It obtains earlier bars from
+    the datastore or broker and joins them into a continuous series.
+    It requires a futures Contract and ``FutureSelector``.
 
     The default datastore and
     ``HistoricalDataStreamer(datastore=True)`` resolve the same runtime-cached
@@ -115,6 +114,7 @@ class FuturesPandasAggregator(Atom):
 
     # ================================================================================
 
+    _uses_subscription_contract = True
     _compatible_with: ClassVar[tuple[type[Streamer], ...]] = (HistoricalDataStreamer,)
 
     _streamer_params: dict[str, Any] = field(
@@ -195,16 +195,13 @@ class FuturesPandasAggregator(Atom):
         """Adopt the historical streamer's role, specification and request settings."""
         if not is_dataclass(streamer):
             raise TypeError(f"Streamer: {streamer} must be a dataclass")
-        # sync contract with streamer
-        # these 2 properties together ensure that self.contract
-        # will be the same as on streamer
-        self.which_contract = streamer.which_contract
-        self.contract = streamer.contract_spec
-        if not isinstance(self.contract, ibi.Future):
+        if not isinstance(streamer.contract, ibi.Future):
             raise TypeError(
                 f"FuturesPandasAggregator requires a futures Contract, "
-                f"not {self.contract!r}"
+                f"not {streamer.contract!r}"
             )
+        self.which_contract = streamer.which_contract
+        self.contract = streamer.contract_spec
         self._streamer_params = {
             f.name: getattr(streamer, f.name) for f in fields(streamer)
         }
@@ -387,11 +384,18 @@ class FuturesPandasAggregator(Atom):
                 df = misc.concat_dfs(df, current_df)
             dfs[contract] = df
 
-        return (
-            dfs[cast(ibi.Future, self.contract)]
-            if len(dfs) == 1
-            else FuturesStitcher(dfs).data
+        if len(dfs) == 1:
+            return dfs[cast(ibi.Future, self.contract)]
+        # Keep the qualified wrappers and offsets, but only require frames
+        # for the expiries in the requested history window.
+        selector = cast(FutureSelector, self.contract_selector)
+        history = replace(
+            selector,
+            futuresChain=[w for w in selector.all_contracts if w.contract in dfs],
         )
+        return FuturesStitcher(
+            dfs, selector=history, which_contract=self.which_contract
+        ).data
 
     def _compute_date_range(
         self, contract: ibi.Future
@@ -405,12 +409,7 @@ class FuturesPandasAggregator(Atom):
         :meth:`.required_timedelta`
         """
         selector = cast(FutureSelector, self.contract_selector)
-        date_ranges = (
-            selector.date_ranges_next
-            if self.which_contract is ActiveNext.NEXT
-            else selector.date_ranges
-        )
-        start, stop = date_ranges[contract]
+        start, stop = selector.date_ranges_for(self.which_contract)[contract]
         now = utc_now_naive()
         start_date = max(start, self.offset_by_durationStr(now))
         stop_date = min(stop, now)
@@ -451,11 +450,17 @@ class FuturesPandasAggregator(Atom):
 
         params["endDateTime"] = self.to_datetime(stop_date)
         params["contract"] = contract
-        params["durationStr"] = ensure_duration_str(
-            self._streamer_params["durationStr"],
-            self._streamer_params["barSizeSetting"],
-            self.session_length,
-        )
+        duration = self._streamer_params["durationStr"]
+        if isinstance(duration, int):
+            details = self.contract_registry.get_details(contract)
+            if not details or not details.trading_hours:
+                raise ValueError(f"Missing trading hours for {contract}")
+            duration = datapoints_to_durationStr(
+                duration,
+                params["barSizeSetting"],
+                typical_session_length(details.trading_hours),
+            )
+        params["durationStr"] = duration
         log.warning(f"{self!s} calling broker with params: {params}")
         data_from_broker = await self._historical_data_with_retry(**params)
         if data_from_broker:
@@ -575,6 +580,8 @@ class FuturesPandasAggregator(Atom):
         """Discard the old frame and timestamp before rebuilding history."""
         self._df = pd.DataFrame()
         self._last_data_point = None
+        self.__dict__.pop("session_length", None)
+        self.__dict__.pop("datapoints", None)
         super().onContractChanged(old_contract, new_contract)
 
     def __str__(self) -> str:

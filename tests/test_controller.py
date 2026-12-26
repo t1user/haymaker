@@ -487,18 +487,6 @@ def test_direct_controller_does_not_schedule_future_roll(controller):
     assert controller._future_roll_timer is None
 
 
-def test_controller_copies_future_roll_policies(controller):
-    policies = {"automatic": True, "manual": False}
-
-    controller.set_future_roll_policies(policies)
-    policies["manual"] = True
-
-    assert controller.future_roll_policies == {
-        "automatic": True,
-        "manual": False,
-    }
-
-
 def test_direct_construction_defers_future_roll_until_runtime_start(
     atom_runtime, monkeypatch
 ):

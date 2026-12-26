@@ -193,7 +193,7 @@ class LiveConfig:
         blotter: Blotter enablement and saver specification.
         orders: Default IB order fields.
         timeout: Default streamer timeout policy.
-        futures: Live futures selection offsets.
+        futures: Application-wide target interpretation and futures selection offsets.
     """
 
     connection: Mapping[str, Any]

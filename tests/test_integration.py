@@ -1,6 +1,8 @@
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
+import pytest
+
 import ib_insync as ibi
 
 from haymaker.base import Atom, Pipe
@@ -21,6 +23,8 @@ from haymaker.components import (
     SignalType,
 )
 from haymaker.controller import Controller
+from haymaker.contract_registry import ContractRegistry
+from haymaker.details_processor import Details
 
 
 class FakeTrader:
@@ -66,21 +70,38 @@ class IntegrationSignalModel(SignalModel):
         )
 
 
-def contract(symbol="ES", con_id=1):
-    return ibi.Future(
-        conId=con_id,
-        symbol=symbol,
-        exchange="CME",
-        localSymbol=f"{symbol}M6",
+ES = ibi.Future("ES", exchange="CME")
+
+
+@pytest.fixture
+def execution_runtime(atom_runtime_factory, monkeypatch):
+    registry = ContractRegistry(today=datetime(2026, 9, 11))
+    registry.register_contract_spec(ES)
+    registry.reset_data(
+        [
+            [
+                ibi.ContractDetails(
+                    contract=ibi.Future(
+                        "ES", expiry, "CME", conId=index, localSymbol=symbol
+                    ),
+                    timeZoneId="UTC",
+                )
+                for index, (expiry, symbol) in enumerate(
+                    [("20260918", "ESU6"), ("20261218", "ESZ6")], 1
+                )
+            ]
+        ]
     )
+    monkeypatch.setattr(Details, "is_open", lambda self: True)
+    return atom_runtime_factory(contract_registry=registry)
 
 
-def test_signal_execution_pipeline_submits_attributed_open(atom_runtime):
+def test_signal_execution_pipeline_submits_attributed_open(execution_runtime):
     trader = FakeTrader()
     controller = Controller(trader=trader)
-    atom_runtime.bind_controller(controller)
+    execution_runtime.bind_controller(controller)
     source = Source()
-    signal_model = IntegrationSignalModel("alpha", contract(), SignalType.STATE)
+    signal_model = IntegrationSignalModel("alpha", ES, SignalType.STATE)
     processor = BinarySignalProcessor(respect_blocked_direction=True)
     wrapper = PortfolioWrapper(FixedSizeAllocator(2))
     execution = BracketExecutionModel(
@@ -94,13 +115,16 @@ def test_signal_execution_pipeline_submits_attributed_open(atom_runtime):
 
     assert len(trader.trades) == 1
     trade = trader.trades[0]
+    assert signal_model.contract.localSymbol == "ESU6"
+    assert trade.contract.localSymbol == "ESZ6"
     assert trade.order.action == "BUY"
     assert trade.order.totalQuantity == 2
-    info = atom_runtime.book.orders.by_id(trade.order.orderId)
+    info = execution_runtime.book.orders.by_id(trade.order.orderId)
     assert info.signal_key == "alpha"
     assert info.execution_model_name == "alpha_brackets"
     assert (
-        info.position_id == atom_runtime.book.positions._for_signal("alpha").position_id
+        info.position_id
+        == execution_runtime.book.positions._for_signal("alpha").position_id
     )
 
 
@@ -116,17 +140,17 @@ class AggregatePortfolio(Portfolio):
         total = sum(self.values.values())
         return (
             PositionTarget(
-                contract=contract(),
+                contract=signal.contract,
                 target_quantity=total,
                 metadata={"sources": dict(self.values)},
             ),
         )
 
 
-def test_contract_execution_pipeline_routes_aggregate_target(atom_runtime):
+def test_contract_execution_pipeline_routes_aggregate_target(execution_runtime):
     trader = FakeTrader()
     controller = Controller(trader=trader)
-    atom_runtime.bind_controller(controller)
+    execution_runtime.bind_controller(controller)
     portfolio = AggregatePortfolio()
     model = SerialTargetExecutionModel(name="serial")
     router = ExecutionRouter(
@@ -137,7 +161,7 @@ def test_contract_execution_pipeline_routes_aggregate_target(atom_runtime):
     portfolio.onData(
         Signal(
             signal_key="alpha",
-            contract=contract(),
+            contract=ES,
             value=2,
             signal_type=SignalType.STATE,
         )
@@ -145,7 +169,7 @@ def test_contract_execution_pipeline_routes_aggregate_target(atom_runtime):
     portfolio.onData(
         Signal(
             signal_key="beta",
-            contract=contract(),
+            contract=ES,
             value=-1,
             signal_type=SignalType.STATE,
             created_at=datetime.now(timezone.utc),
@@ -153,4 +177,4 @@ def test_contract_execution_pipeline_routes_aggregate_target(atom_runtime):
     )
 
     assert len(trader.trades) == 1
-    assert atom_runtime.book.targets.for_contract(contract()).target_quantity == 1
+    assert execution_runtime.book.targets.for_contract(ES).target_quantity == 1

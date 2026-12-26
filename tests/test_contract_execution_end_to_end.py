@@ -61,6 +61,11 @@ def signal(source: str, con_id: int, value: float) -> Signal:
 
 
 @pytest.fixture
+def auto_roll_futures():
+    return False
+
+
+@pytest.fixture
 def contract_execution(atom_runtime_factory):
     """Use real contract_execution components and the independent IB event harness."""
     broker = PositionBroker()
@@ -203,8 +208,8 @@ async def test_manual_close_reserves_only_one_expiry(contract_execution, monkeyp
     assert model.accept(PositionTarget(contract=first.contract, target_quantity=1))
 
 
-@pytest.mark.parametrize("cancel", [True, False])
-async def test_live_adjustment_split_fills(contract_execution, cancel):
+@pytest.mark.parametrize("cancel", ["external", "local", None])
+async def test_live_adjustment_split_fills(contract_execution, cancel, caplog):
     runtime, broker, portfolio, model, _ = contract_execution
     reached = []
     model.targetReachedEvent += reached.append
@@ -213,18 +218,34 @@ async def test_live_adjustment_split_fills(contract_execution, cancel):
     await settle_events()
     if cancel:
         broker.delay_cancellations = True
-        broker.cancelOrder(first.order)
+        if cancel == "local":
+            runtime.controller.cancel(first)
+        else:
+            broker.cancelOrder(first.order)
         assert first.orderStatus.status == "PendingCancel"
+        assert runtime.book.targets.for_contract(first.contract).target_quantity == 2
     await broker.fill_with_delayed_status(first, 1)
     assert runtime.book.positions.filled_quantity(first.contract) == 1
     assert runtime.book.orders.outstanding_adjustments(contract=first.contract)
     assert broker.submitted == [first] and not reached
     if cancel:
         portfolio.onData(signal("alpha", 101, 3))
+        assert broker.submitted == [first]
+        assert "Unexpected cancellation" not in caplog.text
         broker.confirm_cancel(first)
         await settle_events()
+        alerts = [r for r in caplog.records if "Unexpected cancellation" in r.message]
+        if cancel == "external":
+            (alert,) = alerts
+            assert "target=2" in alert.message and "filled=1" in alert.message
+        else:
+            assert not alerts
+        assert runtime.book.orders.rejection_count(model.name) == 0
         assert not reached and len(broker.submitted) == 2
         assert broker.submitted[1].order.totalQuantity == 2
+        await broker.fill(broker.submitted[1])
+        assert [t.target_quantity for t in reached] == [3]
+        assert runtime.book.positions.filled_quantity(first.contract) == 3
     else:
         await broker.fill_with_delayed_status(first, 1)
         assert broker.submitted == [first]

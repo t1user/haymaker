@@ -55,7 +55,7 @@ async def test_fail_preserves_accounting_and_blocks_recovery(
         controller.book.update_target(
             ContractTarget(
                 execution_model_name="serial",
-                contract=held,
+                contract=controller.book.contract_registry.spec,
                 target_quantity=2,
                 target_created_at=now,
             )

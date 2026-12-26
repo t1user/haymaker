@@ -10,7 +10,7 @@ import ib_insync as ibi
 
 from ...base import Atom
 from ...book import OrderInfo, ContractTarget
-from ...validators import qualified_contract
+from ...validators import ib_contract
 from ..messages import PositionTarget, StandardOrderRole
 from .models import ExecutionModel
 
@@ -126,6 +126,7 @@ class ExecutionRouter(Atom):
                 self._blocked_reason,
             )
             return
+        self.book.validate_target_contract(data.contract)
         model = self._model_for_rules(data)
         try:
             owner = self.book.orders.owner_for_contract(
@@ -157,30 +158,41 @@ class ExecutionRouter(Atom):
 
     def _working_order_block_reason(self) -> str | None:
         """Check active contract adjustments against the current routing rules."""
-        grouped: dict[int, list[OrderInfo]] = {}
+        grouped: dict[str | int, list[OrderInfo]] = {}
         for info in self.book.orders.outstanding_adjustments(
             role=StandardOrderRole.TARGET_ADJUSTMENT
         ):
             if info.signal_key is not None:
                 return f"Active TARGET_ADJUSTMENT orderId={info.orderId} has signal attribution"
-            grouped.setdefault(info.trade.contract.conId, []).append(info)
-        for con_id, orders in grouped.items():
+            if not info.contract_spec_key:
+                return f"Missing contract_spec for orderId={info.orderId}"
+            key = (
+                info.contract_spec_key
+                if self.book.auto_roll_futures
+                else info.trade.contract.conId
+            )
+            grouped.setdefault(key, []).append(info)
+        for key, orders in grouped.items():
             owners = {info.execution_model_name for info in orders}
             if len(owners) != 1:
-                return f"conId={con_id} has active adjustments owned by multiple models: {sorted(owners)}"
+                return f"{key} has active adjustments owned by multiple models: {sorted(owners)}"
             owner = next(iter(owners))
-            state = self.book.targets.for_contract(orders[0].trade.contract)
+            state = (
+                self.book.targets.for_contract_spec(key)
+                if isinstance(key, str)
+                else self.book.targets.for_contract(orders[0].trade.contract)
+            )
             if state is None:
-                return f"active TARGET_ADJUSTMENT for conId={con_id} has no recoverable ContractTarget"
-            key = self.book.targets.contract_spec_key(state.contract)
-            if any(info.contract_spec_key != key for info in orders):
-                return f"Active adjustment and target disagree on contract_spec for conId={con_id}"
+                return f"active TARGET_ADJUSTMENT for {key} has no recoverable ContractTarget"
             try:
+                declaration = self.book.validate_target_contract(state.contract)
+                if any(info.contract_spec_key != declaration for info in orders):
+                    return f"Active adjustment and target disagree on contract_spec for {key}"
                 selected = self._model_for_rules(self._target_from_state(state))
             except Exception as exc:
-                return f"active TARGET_ADJUSTMENT for conId={con_id} cannot be routed: {exc}"
+                return f"active TARGET_ADJUSTMENT for {key} cannot be routed: {exc}"
             if selected.name != owner:
-                return f"active TARGET_ADJUSTMENT for conId={con_id} belongs to {owner!r}, but current rules select {selected.name!r}"
+                return f"active TARGET_ADJUSTMENT for {key} belongs to {owner!r}, but current rules select {selected.name!r}"
         return None
 
     def _idle_target_assignments(self) -> tuple[ContractTarget, ...]:
@@ -188,10 +200,7 @@ class ExecutionRouter(Atom):
 
         assignments: list[ContractTarget] = []
         for state in self.book.targets.all():
-            if self.book.orders.outstanding_adjustments(
-                contract=state.contract,
-                role=StandardOrderRole.TARGET_ADJUSTMENT,
-            ):
+            if self.book.orders.adjustments_for_target(state.contract):
                 continue
             model = self._model_for_rules(self._target_from_state(state))
             if model.name == state.execution_model_name:
@@ -211,17 +220,17 @@ class ExecutionRouter(Atom):
 
 
 def contract_is(contract: ibi.Contract) -> TargetPredicate:
-    """Build a predicate matching one concrete Contract by conId.
+    """Match a declaration by its registry key or an explicit member by conId.
+
+    Build the predicate during strategy composition, after runtime setup.
+    Execution verifies the target's registry membership before routing.
 
     Args:
-        contract: Qualified Contract with non-zero ``conId``.
-
-    Returns:
-        PositionTarget predicate suitable for ExecutionRule.
+        contract: The address used by the Portfolio in this application.
     """
-
-    contract = qualified_contract(contract)
-    return lambda target: target.contract.conId == contract.conId
+    key_for = Atom.runtime.book.targets.contract_key
+    expected = key_for(ib_contract(contract))
+    return lambda target: key_for(target.contract) == expected
 
 
 def symbol_is(symbol: str) -> TargetPredicate:
@@ -274,7 +283,7 @@ def where(predicate: TargetPredicate) -> TargetPredicate:
 
     Note:
         Predicates used for recoverable contract execution must be deterministic
-        from the persisted concrete Contract, target quantity, and
+        from the persisted target address, quantity, and
         creation time.
         Signal metadata is not part of ContractTarget recovery.
     """

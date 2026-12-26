@@ -8,37 +8,31 @@ executor compatible until completion.
 
 ## Discovery and reservation
 
-- Controller owns discovery and recovery coordination. One configured
-  FutureRollExecutor family owns durable sequencing. Contract and signal
-  families cannot mix. Preserve mode/executor name while a roll is incomplete.
-  Reserve both contract endpoints through BLOCKED. Only COMPLETE releases
-  them for independent target adjustments.
-- Defer discovery on a cached endpoint mismatch until reconciliation succeeds.
-  Keep callbacks and the workload generation active while adjustments settle.
+- Use one FutureRollExecutor family for the process. Preserve its mode
+  and name until all accepted rolls complete. Resume saved endpoints and
+  generations independently of the current selection.
+- Only discover work with `book.auto_roll_futures` enabled and outside reset.
+  Enumerate Book positions, including contract holdings whose submitting
+  decision was rejected or cancelled. Match qualified `conId` values to
+  the registry selector's `past_contracts` and move those holdings to
+  ACTIVE. Leave early NEXT and later holdings alone.
+- Serialize scheduled discovery with [reconciliation](order-recovery.md#sync-order).
+  Coalesce requests without losing the next comparison. Defer on cached
+  endpoint discrepancies. Keep callbacks active while adjustments settle.
   Only lifecycle suspension invalidates them.
-- Default PastToActiveRollPolicy rolls only selector `past_contracts` into ACTIVE,
-  retaining NEXT and later eligible expiries. Custom FutureRollPolicy selects
-  triggers and same-series destinations from a date-refreshed selector.
-  Stable RollDecision occurrence labels prevent repeated fixed-schedule rolls.
-  Custom schedulers may call `controller.future_roller.roll()`.
-- Bracket models default to `auto_roll_futures=True`. `False` is the per-signal
-  opt-out. Runtime publishes the declarations to Controller after composition.
-  Filter holdings using `Controller.future_roll_policies` before applying any
-  trigger or destination policy. SignalModels do not declare this policy.
-- Contract rolls wait for endpoint adjustments and save repeat-safe target
-  transfers. Set the old target to zero and add its previous quantity to the
-  destination target. Newer explicit targets take precedence. serial convergence resumes after completion.
-
-Scheduled discovery follows [serialized sync](order-recovery.md#sync-order).
-Coalesce requests during discovery without losing work after the current
-comparison. On signal roll completion notify all participants before
-requesting fresh reconciliation and the bracket policy check.
-
-Contract discovery enumerates `book.targets.all()`, then checks the
-corresponding holdings. Withdrawal of a rejected decision can therefore
-hide a non-flat holding. `target_transfers()` uses zero for a missing
-destination target, even if that expiry has a holding. Verify actual
-positions separately from targets. Persist transfers with completion.
+- Reserve a contract specification or participating signals through BLOCKED.
+  Accept newer targets while the roll waits. A contract roll waits for all
+  adjustments on the specification, then reads the remaining quantity on
+  the old expiry. If that expiry is flat, complete without a BAG.
+- Before a BAG in either mode, confirm `SUBMITTING_ROLL` through the shared
+  writer. Only the requesting continuation in the same workload may send
+  the order. Recheck reset, safety and holdings. Register its actual ID and
+  order in one mutation. An orphaned intent requires broker review. Never
+  retry based on a matching spread size or broker net.
+- Compare fresh broker quantities on both expiries before release. COMPLETE
+  resumes convergence against the latest decision, if any. Preserve the
+  target and its timestamp through every stage. Signal completion notifies
+  participants before requesting reconciliation and the bracket policy check.
 
 ## Signal roll checkpoints
 
@@ -51,7 +45,7 @@ A queued write alone cannot authorize an irreversible broker action.
   broker acknowledgement. Refresh all holdings together and
   block replaced positions. Submit one BAG for the signed sum of eligible
   quantities. A zero net needs one quote unless every signal is flat.
-  Compare both endpoints including unrelated and opted-out holders.
+  Include unrelated holders in both endpoint comparisons.
 - Before cancellation save each old exit ID, already accounted quantity
   and intended replacement terms. A partial exit can roll its remainder.
   Wait for a sibling resize or cancellation when its size still disagrees.
@@ -64,14 +58,6 @@ A queued write alone cannot authorize an irreversible broker action.
   Compare fresh quantities on both expiries. Restore the original terms only
   after a verified zero-fill BAG rejection and fresh comparison. Block for
   review after restoration.
-- Before sending a signal roll BAG, confirm its exact `SUBMITTING_ROLL`
-  operation through the shared writer. Register the actual ID with the
-  order in one mutation. An orphaned intent requires broker review.
-- Only the live signal executor that requested a submission checkpoint
-  may send the BAG after acknowledgement. Recheck connection generation,
-  reset, safety and holdings. Losing the continuation before registration
-  requires review. Never retry by matching spread size or broker net.
-
 Serialize fresh position requests with sync. Obtain the zero-net quote
 before cancellation. Broker absence or pending cancellation never proves
 cancellation. A verified rejection can restore the old exits only after
@@ -112,7 +98,7 @@ Keep unrelated holdings on both expiries.
   per signal in RollState. Bind PendingCancel without resending.
 - Save old exit terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
-  Release temporary state with final target transfers and retain schedule markers.
+  Release temporary state only on completion.
 - Add the signed spread once to absolute exit prices, including fixed
   stop prices, triggers and any explicit trailing stop level. Keep distances
   and offsets unchanged, including TRAIL `auxPrice`.
@@ -122,8 +108,7 @@ Keep unrelated holdings on both expiries.
   amount or its original inputs before cancelling.
 - Book transfers the position and adds the signed spread to
   `ProtectionState.price_adjustment` once. Preserve the original entry facts.
-  In the same write move a matching nonzero target on the old Contract with its holding.
-  Keep flat, opposite and separately directed targets unchanged.
+  Preserve the signal's position ID and accepted decision.
   A legacy position without a verified basis retains an unknown adjustment.
 - For established holdings, confirm old cancellations before transferring
   the logical holding. Confirm the batch checkpoint, then send captured exits

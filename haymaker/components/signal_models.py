@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import singledispatchmethod
@@ -71,13 +71,13 @@ class SignalModel(Atom, ABC):
 
     Construct during strategy import. Each input accepted by your calculation
     produces one Signal. Contract selection happens when the message is
-    built. Override :meth:`select_signal_contract` to choose a different
-    member and :meth:`validate_signal_value` to reject values outside your
-    domain. See :ref:`contract-example`.
+    built. With user-managed expiries, override :meth:`select_signal_contract`
+    to select another qualified member. Override :meth:`validate_signal_value`
+    to reject values outside your domain. See :ref:`contract-example`.
 
     Args:
         signal_key: Stable identity used by Portfolio, Book, and execution.
-        contract: Contract to which generated Signals apply.
+        contract: Instrument declaration registered during composition.
         signal_type: State-replacement or event semantics.
 
     Subclasses implement :meth:`calculate_signal` and return only calculated
@@ -161,13 +161,13 @@ class SignalModel(Atom, ABC):
     def select_signal_contract(self) -> ibi.Contract:
         """Choose the Signal Contract without constructing its other fields.
 
-        The default is ``self.contract``, resolved using ``which_contract``.
-        Override to return ``self.contract_selector.nth_contract(n).contract``
-        for another futures maturity, or ``self.contract_spec`` for a
-        custom contract Portfolio to interpret. Signal execution allocation requires a
-        qualified Contract. This selection does not change ACTIVE audit data.
+        Automatic rolling uses the registered ``contract_spec``. With
+        user-managed expiries the default is ``self.contract``. Override
+        this hook to select another qualified member, for example
+        ``self.contract_selector.nth_contract(1).contract``. This selection
+        leaves the ACTIVE audit reference unchanged.
         """
-        return self.contract
+        return self.contract_spec if self.book.auto_roll_futures else self.contract
 
     def validate_signal_value(self, value: float | SignalPair) -> None:
         """Validate model-specific value constraints before Signal emission.
@@ -274,6 +274,13 @@ class PandasSignalModel(SignalModel, ABC):
         self.metadata_fields = self._normalize_metadata_fields(self.metadata_fields)
         super().__post_init__()
         self.persistence = self._resolve_persistence(self.persistence)
+        self._audit_contract: ibi.Contract | None = None
+
+    def onStart(self, data: Any, source: Atom | None = None) -> Awaitable[None] | None:
+        """Use the workload's ACTIVE contract for this subscription's audit history."""
+        if self.persistence is not False:
+            self._audit_contract = self.contract_selector.active_contract
+        return super().onStart(data, source)
 
     @staticmethod
     def _validate_persistence(
@@ -340,7 +347,8 @@ class PandasSignalModel(SignalModel, ABC):
             reference = persistence.save(
                 frame,
                 signal_key=self.signal_key,
-                active_contract=self.contract_selector.active_contract,
+                active_contract=self._audit_contract
+                or self.contract_selector.active_contract,
                 run_started_at=self.runtime.run_started_at,
             )
             if reference is not None and not isinstance(reference, str):

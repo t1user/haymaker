@@ -1,5 +1,6 @@
 import pickle
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -192,28 +193,53 @@ def test_adjust_wap_not_adjusted():
     pd.testing.assert_series_equal(adjusted["WAP"], df["WAP"])
 
 
-def test_params_passed_from_FuturesStitcher_to_FutureSelector_both_not_None():
-    sticher = FuturesStitcher({Mock(): Mock()}, roll_bdays=666, roll_margin_bdays=999)
-    assert sticher._selector.roll_bdays == 666
-    assert sticher._selector.roll_margin_bdays == 999
-
-
-def test_params_passed_from_FuturesStitcher_to_FutureSelector_one_not_None():
-    sticher = FuturesStitcher({Mock(): Mock()}, roll_bdays=666)
-    assert sticher._selector.roll_bdays == 666
-    assert sticher._selector.roll_margin_bdays is not None
-
-
-def test_params_passed_from_FuturesStitcher_to_FutureSelector_other_one_not_None():
-    sticher = FuturesStitcher({Mock(): Mock()}, roll_margin_bdays=666)
-    assert sticher._selector.roll_margin_bdays == 666
-    assert sticher._selector.roll_bdays is not None
-
-
-def test_params_passed_from_FuturesStitcher_to_FutureSelector_both_None():
-    sticher = FuturesStitcher({Mock(): Mock()}, roll_margin_bdays=666)
-    assert sticher._selector.roll_bdays is not None
-    assert sticher._selector.roll_margin_bdays is not None
+@pytest.mark.parametrize(
+    "offsets,roll_day,next_day",
+    [
+        ({}, datetime(2026, 9, 15), datetime(2026, 9, 10)),
+        # Neither Monday boundary should advance over the weekend.
+        (
+            {"roll_bdays": 4, "roll_margin_bdays": 5},
+            datetime(2026, 9, 14),
+            datetime(2026, 9, 7),
+        ),
+        (
+            {"roll_bdays": 7, "roll_margin_bdays": 2},
+            datetime(2026, 9, 9),
+            datetime(2026, 9, 7),
+        ),
+    ],
+)
+def test_stitcher_and_live_selector_use_same_roll_dates(offsets, roll_day, next_day):
+    sep = ibi.Future("ES", "20260918", conId=1, localSymbol="ESU6")
+    dec = ibi.Future("ES", "20261218", conId=2, localSymbol="ESZ6")
+    dates = pd.bdate_range("2026-09-01", "2026-09-18")
+    history = {
+        c: pd.DataFrame({"close": price}, index=dates)
+        for c, price in [(sep, 100), (dec, 105)]
+    }
+    stitcher = FuturesStitcher(history, **offsets)
+    live = FutureSelector.from_details(
+        [ibi.ContractDetails(contract=c) for c in history], today=next_day, **offsets
+    )
+    assert replace(live, today=next_day - timedelta(days=1)).next_contract == sep
+    assert live.active_contract == sep
+    assert live.next_contract == dec
+    before_roll = replace(live, today=roll_day - timedelta(days=1))
+    assert before_roll.active_contract == sep and not before_roll.past_contracts
+    after_roll = replace(live, today=roll_day)
+    assert after_roll.active_contract == dec
+    assert [w.contract for w in after_roll.past_contracts] == [sep]
+    assert live.nth_contract(0).roll_day == roll_day
+    assert stitcher._selector.date_ranges_next[dec][0] == next_day
+    assert stitcher._selector.date_ranges[dec][0] == roll_day
+    record = stitcher.inspect().iloc[0]
+    assert (record.roll_day, record.old_contract, record.new_contract) == (
+        roll_day,
+        "ESU6",
+        "ESZ6",
+    )
+    assert (stitcher.data.close == 105).all()
 
 
 @pytest.fixture(scope="module")

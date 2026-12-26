@@ -190,9 +190,9 @@ class Portfolio(Atom, ABC):
     Concrete implementations own input state, synchronization, duplicate,
     lateness, timeout, and recomputation policy. Base Portfolio immediately
     passes each valid Signal to :meth:`process` and emits every returned
-    absolute target. Each target addresses its exact qualified Contract; the
-    Portfolio chooses how to allocate among expiries and must aggregate all
-    signal allocations for a Contract before emitting its setpoint.
+    absolute target. Combine contributions per registered ``contract_spec``
+    with automatic rolling, or per qualified contract when managing
+    expiries yourself.
     """
 
     def __init__(

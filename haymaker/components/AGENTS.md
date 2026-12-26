@@ -15,7 +15,9 @@ strategies, read the strategy project's instructions too. Use the
 - For signals or allocation, check the
   [pending direction rule](../../docs/runtime-and-components.md#signal-execution-processing-and-allocation).
   Use the same Book direction for processor decisions and intent validation.
-  Keep Portfolio and PortfolioWrapper separate. One execution mode per process.
+  Keep Portfolio and PortfolioWrapper separate. Use one execution mode and
+  one [rolling setting](../../docs/source/configuration.rst#futures-settings)
+  per process. Validate target addresses against the registry.
 - Before execution, routing or bracket work, read
   [model recovery](../../docs/runtime-and-components.md#execution-and-routing)
   and [accounting](../../docs/order-recovery.md). Use Controller for broker
@@ -23,6 +25,7 @@ strategies, read the strategy project's instructions too. Use the
 - For selection, roll orders, exits or roll recovery, follow
   [roll sequencing](../../docs/futures-rolling.md). Preserve reservations,
   confirmed writes, cancellation evidence and fresh endpoint comparisons.
+  Discover rolls from holdings. Never change a decision to move an expiry.
 - Check [storage](../../docs/source/storage.rst) before changing persistence.
   Read [supervisor instructions](../supervisor/AGENTS.md) for changes to restart
   behavior. Keep timeout ownership and workload generations separate.

@@ -170,11 +170,9 @@ def test_position_request_requires_typed_signal_and_intent():
         request(intent="OPEN")
 
 
-def test_signal_allows_contract_spec_contract_but_target_requires_concrete_contract():
-    assert signal(contract=contract(0)).contract.conId == 0
-
-    with pytest.raises(ValueError, match="non-zero conId"):
-        target(contract=contract(0))
+@pytest.mark.parametrize("factory", [signal, target])
+def test_messages_allow_contract_spec_before_execution_validation(factory):
+    assert factory(contract=contract(0)).contract.conId == 0
 
 
 @pytest.mark.parametrize("factory", [signal, target])

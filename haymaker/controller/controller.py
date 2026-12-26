@@ -21,7 +21,8 @@ from haymaker.base import Atom
 from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.metadata import DecisionMetadata
-from haymaker.book.positions import compatible_exits
+from haymaker.book.positions import SignalTarget, compatible_exits
+from haymaker.book.targets import ContractTarget
 from haymaker.book.rolls import ProtectionTerms
 from haymaker.book.orders import (
     EMERGENCY_CLOSE,
@@ -107,7 +108,6 @@ class Controller(Atom):
     missing_brackets: MissingBracketsPolicy = "ignore"
     ignore_errors: tuple[int, ...] | list[int] = field(default_factory=tuple)
     future_roll_time: tuple[int, int] | None = None
-    future_roll_policies: dict[str, bool] = field(default_factory=dict)
     health_check_observables: list[list[Callable[[], bool]]] = field(
         default_factory=list
     )
@@ -230,7 +230,7 @@ class Controller(Atom):
 
     def __str__(self) -> str:
         future_roll = "off"
-        if self.future_roll_time is not None:
+        if self.book.auto_roll_futures and self.future_roll_time is not None:
             hour, minute = self.future_roll_time
             future_roll = f"{hour:02}:{minute:02} UTC"
         return (
@@ -285,22 +285,18 @@ class Controller(Atom):
             raise ValueError("execution_model_name is required")
         await asyncio.sleep(self.execution_verification_delay)
         if await self.verify_target_integrity(target, execution_model_name):
-            contracts = (
-                (target.contract,)
-                if target.signal_key is None
-                else self._position_contracts(target)
-            )
-            for contract in contracts or (target.contract,):
+            for contract in self._position_contracts(target):
                 self.verify_position_with_broker(contract)
 
     def _position_contracts(self, target: PositionTarget) -> tuple[ibi.Contract, ...]:
-        """Verify held execution identity, not a CLOSE message's destination."""
-        state = (
-            self.book.positions.for_signal(target.signal_key)
-            if target.signal_key is not None
-            else None
-        )
-        return (state.contract,) if state is not None and state.contract else ()
+        """Broker comparisons always use concrete contracts, even for flat targets."""
+        if target.signal_key is not None:
+            state = self.book.positions.for_signal(target.signal_key)
+            if state and state.contract:
+                return (state.contract,)
+        if self.book.auto_roll_futures:
+            return self.contract_registry.contracts_for(target.contract)
+        return (target.contract,)
 
     def set_health_check(self, func: Callable[[], bool]) -> None:
         """Register a health check; report each failure occurrence independently."""
@@ -406,11 +402,6 @@ class Controller(Atom):
             and (self._sync_abort_event is None or not self._sync_abort_event.is_set())
         )
 
-    def set_future_roll_policies(self, policies: Mapping[str, bool]) -> None:
-        """Publish a private copy of the signal roll declarations for all executors."""
-
-        self.future_roll_policies = dict(policies)
-
     def register_protection_recovery(
         self,
         signal_key: str,
@@ -515,7 +506,9 @@ class Controller(Atom):
     def roll_futures(self, *args: object) -> None:
         """Run one scheduled futures-roll discovery pass."""
 
-        if self._broker_ready or self._sync_lock.locked():
+        if self.book.auto_roll_futures and (
+            self._broker_ready or self._sync_lock.locked()
+        ):
             self.request_position_sync()
 
     @property
@@ -632,7 +625,7 @@ class Controller(Atom):
     def schedule_future_roll(self) -> None:
         """Install the single app-lifetime daily UTC roll callback."""
 
-        if self.future_roll_time is None:
+        if not self.book.auto_roll_futures or self.future_roll_time is None:
             return
         if self._future_roll_timer is not None:
             log.warning("Future roll already scheduled; ignoring duplicate request.")
@@ -1085,7 +1078,7 @@ class Controller(Atom):
         if not trade.order.orderId:
             log.warning("Broker Trade has no order ID for cancellation")
             return None
-        self.book.orders.match_trade(trade)
+        self.book.request_cancellation(trade)
         return self.trader.cancel(trade)
 
     def modify(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
@@ -1453,7 +1446,7 @@ class Controller(Atom):
         while self._active_target_orders(target, execution_model_name) or (
             self.book.rolls.for_signal(target.signal_key)
             if target.signal_key is not None
-            else self.book.rolls.for_contract(target.contract)
+            else self.book.contract_roll(target.contract)
         ):
             if retries >= self.execution_verification_max_retries:
                 break
@@ -1463,20 +1456,18 @@ class Controller(Atom):
                 return False
         if not self._target_is_latest(target, execution_model_name):
             return False
-        position = (
-            self.book.positions.for_signal(target.signal_key)
-            if target.signal_key is not None
-            else None
-        )
-        actual = (
-            position.filled_quantity
-            if position is not None
-            else (self.book.positions.filled_quantity(target.contract))
-        )
+        if target.signal_key is not None:
+            position = self.book.positions.for_signal(target.signal_key)
+            actual = position.filled_quantity if position else 0
+        elif self.book.auto_roll_futures:
+            key = self.contract_registry.contract_spec_key(target.contract)
+            actual = self.book.positions.quantity_for_contract_spec(key)
+        else:
+            actual = self.book.positions.filled_quantity(target.contract)
         if actual != target.target_quantity:
             log.error(
                 "Target not achieved for %s: target=%s actual=%s",
-                target.signal_key or target.contract.localSymbol,
+                target.signal_key or target.contract.localSymbol or target.contract,
                 target.target_quantity,
                 actual,
             )
@@ -1487,8 +1478,9 @@ class Controller(Atom):
     ) -> tuple[OrderInfo, ...]:
         """Return only orders whose completion can converge this target."""
 
+        if target.signal_key is None:
+            return self.book.orders.adjustments_for_target(target.contract)
         return self.book.orders.outstanding_adjustments(
-            contract=target.contract if target.signal_key is None else None,
             signal_key=target.signal_key,
             execution_model_name=execution_model_name,
         )
@@ -1498,25 +1490,21 @@ class Controller(Atom):
     ) -> bool:
         """Return whether Book still identifies this exact accepted setpoint."""
 
-        if self.book.safety.for_contract(target.contract):
-            return False
+        state: SignalTarget | ContractTarget | None
         if target.signal_key is not None:
-            signal_target = self.book.targets.for_signal(target.signal_key)
-            return (
-                signal_target is not None
-                and signal_target.execution_model_name == execution_model_name
-                and signal_target.contract is not None
-                and signal_target.contract.conId == target.contract.conId
-                and signal_target.target_quantity == target.target_quantity
-                and signal_target.target_created_at == target.created_at
-            )
-        target_state = self.book.targets.for_contract(target.contract)
+            if self.book.safety.for_signal(target.signal_key):
+                return False
+            state = self.book.targets.for_signal(target.signal_key)
+        else:
+            if self.book.manual_close_pending(target.contract):
+                return False
+            state = self.book.targets.for_contract(target.contract)
         return (
-            target_state is not None
-            and target_state.execution_model_name == execution_model_name
-            and target_state.contract.conId == target.contract.conId
-            and target_state.target_quantity == target.target_quantity
-            and target_state.target_created_at == target.created_at
+            state is not None
+            and state.execution_model_name == execution_model_name
+            and state.contract == target.contract
+            and state.target_quantity == target.target_quantity
+            and state.target_created_at == target.created_at
         )
 
     def verify_position_with_broker(self, contract: ibi.Contract) -> None:
@@ -1554,7 +1542,7 @@ class Controller(Atom):
         ):
             raise ValueError("Manual close conflicts with an unresolved roll")
         states = self.book.positions.signal_positions_for_contract(contract)
-        target = self.book.targets.for_contract(contract)
+        target = self.book.targets.for_holding(contract)
         signal_key = position_id = None
         if (
             len(states) == 1
@@ -1567,6 +1555,12 @@ class Controller(Atom):
             signal_key, position_id = state.signal_key, state.position_id
             model = state.execution_model_name
         elif not states and target and self.execution_mode == ExecutionMode.CONTRACT:
+            if (
+                self.book.contract_roll(target.contract)
+                or self.book.orders.adjustments_for_target(target.contract)
+                or self.book.manual_close_pending(target.contract)
+            ):
+                raise ValueError("Manual close conflicts with pending contract work")
             model = target.execution_model_name
         else:
             raise ValueError("Ambiguous manual close ownership")

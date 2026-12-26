@@ -279,6 +279,9 @@ def load_live_config(
     book = _section(config, "book")
     if book.get("save_async", True) is not True:
         raise ConfigError("Live book.save_async must be true")
+    futures = _section(config, "futures")
+    if not isinstance(futures.get("auto_roll_futures", True), bool):
+        raise ConfigError("futures.auto_roll_futures must be a boolean")
     return LiveConfig(
         connection=_section(config, "connection"),
         logging=_section(config, "logging"),
@@ -291,7 +294,7 @@ def load_live_config(
         blotter=_section(config, "blotter"),
         orders=_section(config, "orders"),
         timeout=_section(config, "timeout"),
-        futures=_section(config, "futures"),
+        futures=futures,
     )
 
 

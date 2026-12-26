@@ -22,6 +22,7 @@ from haymaker.components import (
     symbol_is,
     contract_is,
 )
+from haymaker.contract_registry import ContractRegistry
 from haymaker.controller import Controller
 
 
@@ -58,6 +59,11 @@ class FakeTrader:
 
     def positions(self):
         return {}
+
+
+@pytest.fixture
+def auto_roll_futures():
+    return False
 
 
 @pytest.fixture
@@ -181,9 +187,24 @@ def working_adjustment(
     )
 
 
-def test_contract_predicate_matches_exact_concrete_contract():
-    predicate = contract_is(contract(con_id=1))
-    assert predicate(target(1, con_id=1))
+@pytest.mark.parametrize("auto_roll_futures", [True, False])
+def test_contract_predicate_uses_the_configured_address(
+    atom_runtime_factory, auto_roll_futures
+):
+    declaration = ibi.Future("ES", exchange="CME", conId=1)
+    member = ibi.Future("ES", "20260918", "CME", conId=1, localSymbol="ESU6")
+    registry = ContractRegistry(today=datetime(2026, 9, 1))
+    registry.register_contract_spec(declaration)
+    registry.reset_data([[ibi.ContractDetails(contract=member)]])
+    runtime = atom_runtime_factory(contract_registry=registry)
+    address = declaration if auto_roll_futures else member
+    assert runtime.book.validate_target_contract(address) == registry.hash_contract(
+        declaration
+    )
+    predicate = contract_is(declaration)
+    assert predicate(PositionTarget(contract=address, target_quantity=1))
+    if auto_roll_futures:
+        assert not predicate(PositionTarget(contract=member, target_quantity=1))
     assert not predicate(target(1, con_id=2))
 
 
@@ -331,53 +352,6 @@ def test_serial_recovery_resumes_persisted_target(execution_runtime):
     model.onStart({})
 
     assert trader.trades[0].order.totalQuantity == 2
-
-
-def test_bracket_model_registers_automatic_future_roll_by_default(
-    execution_runtime,
-):
-    runtime, _, _ = execution_runtime
-
-    BracketExecutionModel("alpha", name="brackets", stop=FixedStop(2))
-
-    assert runtime.future_roll_policies == {"alpha": True}
-
-
-def test_bracket_model_can_disable_automatic_future_roll(execution_runtime):
-    runtime, _, _ = execution_runtime
-
-    BracketExecutionModel(
-        "alpha",
-        name="brackets",
-        stop=FixedStop(2),
-        auto_roll_futures=False,
-    )
-
-    assert runtime.future_roll_policies == {"alpha": False}
-
-
-def test_bracket_model_rejects_invalid_or_conflicting_future_roll_policy(
-    execution_runtime,
-):
-    runtime, _, _ = execution_runtime
-
-    with pytest.raises(TypeError, match="auto_roll_futures must be a bool"):
-        BracketExecutionModel(
-            "invalid",
-            name="invalid",
-            stop=FixedStop(2),
-            auto_roll_futures=1,  # type: ignore[arg-type]
-        )
-    assert runtime.future_roll_policies == {}
-
-    BracketExecutionModel("alpha", name="first", stop=FixedStop(2))
-    with pytest.raises(ValueError, match="Conflicting futures-roll policy"):
-        BracketExecutionModel(
-            "alpha",
-            name="second",
-            stop=FixedStop(2),
-            auto_roll_futures=False,
-        )
 
 
 def test_bracket_model_rejects_missing_or_stale_intent(execution_runtime):

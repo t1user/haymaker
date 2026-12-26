@@ -43,6 +43,11 @@ from haymaker.controller.sync_brackets import BracketSync
 
 
 @pytest.fixture
+def auto_roll_futures():
+    return False
+
+
+@pytest.fixture
 async def entry_path(atom_runtime_factory, request):
     """Build the complete signal execution pipeline with real Controller accounting."""
     broker = PositionBroker()
@@ -93,6 +98,7 @@ def restart_entry(atom_runtime_factory, order_saver, state_saver, monkeypatch):
         """Detach all old model callbacks and restore the actual saved documents."""
         runtime.controller.suspend_broker_work()
         book = Book(
+            auto_roll_futures=False,
             order_saver=order_saver,
             state_saver=state_saver,
             save_async=save_async,
@@ -1262,7 +1268,7 @@ async def test_cancelled_entry_checks_cached_fills_before_release(
 
 @pytest.mark.parametrize("paid", [False, True])
 async def test_partial_cancellation_restart_and_late_fee(
-    entry_path, restart_entry, paid, order_saver, state_saver
+    entry_path, restart_entry, paid, order_saver, state_saver, caplog
 ):
     runtime, broker, _, _ = entry_path
     entry = broker.submitted[0]
@@ -1277,7 +1283,8 @@ async def test_partial_cancellation_restart_and_late_fee(
     assert await controller.run() is SyncOutcome.OK
     model.recover()
     state = fresh.book.positions._for_signal("alpha")
-    assert state.target_quantity == state.protection.entry_quantity == 1
+    assert state.target is None
+    assert state.filled_quantity == state.protection.entry_quantity == 1
     assert (fresh.book.orders.by_id(1) is None) == paid
     assert len(session.submitted) == 3
     assert session.submitted[1].order.totalQuantity == 1
@@ -1292,6 +1299,21 @@ async def test_partial_cancellation_restart_and_late_fee(
     assert not restored.book.positions.by_contract()
     assert not restored.book.orders.outstanding_adjustments()
     assert len(final.submitted) == 3
+    alerts = [r for r in caplog.records if "Unexpected cancellation" in r.message]
+    (alert,) = alerts
+    assert alert.levelname == "ERROR"
+    for fact in (
+        "OPEN",
+        "orderId=1",
+        "model=brackets",
+        "owner=alpha",
+        "ESU6",
+        "target=3",
+        "filled=1",
+        "open position=1",
+        "Operator attention required",
+    ):
+        assert fact in alert.message
 
 
 async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch):

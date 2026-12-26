@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import ib_insync as ibi
 
+from ..contract_registry import ContractRegistry
 from ..saver import AbstractBaseSaver
 from .metadata import decode_metadata, encode_metadata
 from .persistence import PersistenceWriter, utc_now
@@ -391,6 +392,7 @@ class OrderInfo(OrderAttribution):
         params: Diagnostic inputs captured at submission.
         signed_total_quantity: Signed local instruction, independent of the Trade.
         partial_entry_finalized: A cancelled partial OPEN has been reconciled.
+        cancellation: Local request or settled decision, retained across recovery.
         fills: Normalized execution evidence already observed.
         pending_commissions: Fee callbacks waiting for independent execution evidence.
         required_quantity: Largest verified quantity due in normalized executions.
@@ -414,6 +416,7 @@ class OrderInfo(OrderAttribution):
     _awaiting_positions: bool = field(default=False, init=False, repr=False)
     report_ready_at: datetime | None = None
     partial_entry_finalized: bool = False
+    cancellation: Literal["requested", "settled"] | None = None
     generated_reference: bool = False
     terminated: bool = field(default=False, init=False)
     _awaiting_session: bool = field(default=False, init=False, repr=False)
@@ -586,6 +589,7 @@ class OrderInfo(OrderAttribution):
             or self.discrepancy
             or not self.terminal
             or self.pending_partial_entry
+            or (self.pending_commissions and self.cancelled)
             or self.execution_gap()
         )
 
@@ -940,6 +944,7 @@ class OrderInfo(OrderAttribution):
         return {
             "terminated": self.terminated,
             "partial_entry_finalized": self.partial_entry_finalized,
+            "cancellation": self.cancellation,
             "generated_reference": self.generated_reference,
             "orderId": self.orderId,
             "clientId": self.clientId,
@@ -1024,6 +1029,7 @@ class OrderInfo(OrderAttribution):
             rejection_code=data.get("rejection_code"),
             required_quantity=data["required_quantity"],
             partial_entry_finalized=data.get("partial_entry_finalized", False),
+            cancellation=data.get("cancellation"),
             discrepancy=data["discrepancy"],
             execution_resolution=data["execution_resolution"],
             submitted_at=decode_tree(data["submitted_at"]),
@@ -1299,10 +1305,11 @@ class OrderStore:
         contract: ibi.Contract | None = None,
         role: str | None = None,
         execution_model_name: str | None = None,
+        contract_spec_key: str | None = None,
     ) -> tuple[OrderInfo, ...]:
         """Find adjustments still working or awaiting execution accounting.
 
-        Filter by signal or concrete Contract and optionally by role and owner.
+        Filter by signal, registered specification or concrete contract and by role or owner.
         A pending fee or write alone does not reserve the target.
         """
         return tuple(
@@ -1314,8 +1321,20 @@ class OrderStore:
                 execution_model_name=execution_model_name,
             )
             if info.role in {"OPEN", "CLOSE", "TARGET_ADJUSTMENT", EMERGENCY_CLOSE}
+            and (
+                contract_spec_key is None or info.contract_spec_key == contract_spec_key
+            )
             and info.unsettled
         )
+
+    def adjustments_for_target(self, contract: ibi.Contract) -> tuple[OrderInfo, ...]:
+        """Reserve the declaration or exact expiry addressed by a contract target."""
+        if self._writer.auto_roll_futures:
+            return self.outstanding_adjustments(
+                contract_spec_key=ContractRegistry.hash_contract(contract),
+                role="TARGET_ADJUSTMENT",
+            )
+        return self.outstanding_adjustments(contract=contract, role="TARGET_ADJUSTMENT")
 
     def owner_for_contract(
         self,
@@ -1326,7 +1345,8 @@ class OrderStore:
         """Return the unambiguous active-order owner for one Contract.
 
         Args:
-            contract: Concrete qualified Contract used to find active orders.
+            contract: Target address for TARGET_ADJUSTMENT, otherwise a
+                qualified contract.
             role: Optional exact order-role filter.
 
         Returns:
@@ -1336,22 +1356,14 @@ class OrderStore:
             RuntimeError: More than one model owns matching active orders.
         """
 
-        con_id = qualified_contract(contract).conId
-        orders = (
-            self.outstanding_adjustments if role == "TARGET_ADJUSTMENT" else self.active
-        )
-        candidates = {
-            info.execution_model_name for info in orders(contract=contract, role=role)
-        }
-        return self._one_active_order_model(candidates, f"conId={con_id}")
-
-    @staticmethod
-    def _one_active_order_model(candidates: set[str], identity: str) -> str | None:
-        """Require unambiguous ownership among relevant working orders."""
-
+        if role == "TARGET_ADJUSTMENT":
+            orders = self.adjustments_for_target(contract)
+        else:
+            orders = self.active(contract=qualified_contract(contract), role=role)
+        candidates = {info.execution_model_name for info in orders}
         if len(candidates) > 1:
             raise RuntimeError(
-                f"Ambiguous active-order ownership for {identity}: "
+                f"Ambiguous active-order ownership for {contract!r}: "
                 f"{sorted(candidates)}"
             )
         return next(iter(candidates), None)

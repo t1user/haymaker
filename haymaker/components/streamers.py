@@ -42,6 +42,7 @@ class Streamer(Atom, ABC):
     update event to ``Atom.dataEvent``, and remain active while the runtime
     IB client is connected. Instantiate streamers during strategy composition;
     the live runtime starts every registered instance once per workload.
+    The subscription retains its concrete Contract until the next startup.
 
     Attributes:
         timeout: ``True`` uses the runtime timeout policy, a positive number
@@ -53,6 +54,7 @@ class Streamer(Atom, ABC):
         application reuse.
     """
 
+    _uses_subscription_contract = True
     instances: ClassVar[list["Streamer"]] = []
     timeout: bool | float = True
 

@@ -23,7 +23,6 @@ from ..saver import AbstractBaseSaver
 from .orders import FillRecord, OrderAttribution, OrderInfo, fill_direction
 from .persistence import utc_now, PersistenceWriter
 from .positions import sum_quantities
-from .targets import ContractTarget
 
 
 def roll_endpoints(
@@ -373,16 +372,12 @@ class RollState:
         mode: Exclusive contract or signal accounting mode.
         executor_name: Stable FutureRollExecutor recovery identity.
         old_contract: Concrete held Future being left.
-        new_contract: Concrete policy-selected Future being entered.
+        new_contract: Concrete ACTIVE Future selected at discovery.
         participants: Frozen logical holdings included in this operation.
         old_movement: Signed group execution quantity on the original expiry.
         new_movement: Signed group execution quantity on the destination expiry.
         generation: Unique identity shared with orders submitted for this roll.
         brackets: Captured exits and registration progress by signal.
-        target_transfers: Idempotent concrete target snapshots for contract rolls.
-        occurrence_keys: Schedule markers to record upon successful completion.
-        completed_occurrences: Previously completed schedule markers retained
-            when the next operation replaces this series' current record.
         participant_index: Durable cursor for serial participant processing.
         stage: Last durably accepted roll stage.
         roll_order_id: Current BAG order id, when one is active or filled.
@@ -407,9 +402,6 @@ class RollState:
     new_movement: float = 0
     generation: str = field(default_factory=lambda: uuid4().hex)
     brackets: Mapping[str, RollBrackets] = field(default_factory=dict)
-    target_transfers: Sequence[ContractTarget] = ()
-    occurrence_keys: Sequence[str] = ()
-    completed_occurrences: Sequence[str] = ()
     participant_index: int = 0
     stage: FutureRollStage = FutureRollStage.PLANNED
     roll_order_id: int | None = None
@@ -431,10 +423,11 @@ class RollState:
             raise TypeError("mode must be an ExecutionMode")
         if not isinstance(self.stage, FutureRollStage):
             raise TypeError("stage must be a FutureRollStage")
-        if self.stage is FutureRollStage.SUBMITTING_ROLL and (
-            self.mode is not ExecutionMode.SIGNAL or self.roll_order_id is not None
+        if (
+            self.stage is FutureRollStage.SUBMITTING_ROLL
+            and self.roll_order_id is not None
         ):
-            raise ValueError("Submission intent requires an unregistered signal roll")
+            raise ValueError("Submission intent requires an unregistered roll")
         if not isinstance(self.old_contract, ibi.Future) or not isinstance(
             self.new_contract, ibi.Future
         ):
@@ -458,13 +451,6 @@ class RollState:
             {p.signal_key for p in participants}
         ) != len(participants):
             raise ValueError("Duplicate signal in roll")
-        transfers = tuple(self.target_transfers)
-        if not all(isinstance(target, ContractTarget) for target in transfers):
-            raise TypeError("target_transfers must contain ContractTarget values")
-        object.__setattr__(self, "target_transfers", transfers)
-        for name in ("occurrence_keys", "completed_occurrences"):
-            keys = tuple(non_empty_string(key, name) for key in getattr(self, name))
-            object.__setattr__(self, name, tuple(dict.fromkeys(keys)))
         if not isinstance(self.participant_index, int) or isinstance(
             self.participant_index, bool
         ):
@@ -539,17 +525,15 @@ class RollState:
         return self.stage in {FutureRollStage.COMPLETE, FutureRollStage.BLOCKED}
 
     def _released(self) -> RollState:
-        """Keep schedule markers after completion or an explicit reset."""
+        """Release movement and protection state after completion or reset."""
         return replace(
             self,
             participants=(),
             participant_index=0,
             old_movement=0,
             new_movement=0,
-            target_transfers=(),
             brackets={},
             reference_price=None,
-            occurrence_keys=(),
             stage=FutureRollStage.COMPLETE,
             roll_order_id=None,
             failure_reason=None,
@@ -743,10 +727,7 @@ class RollState:
                     "new_movement": self.new_movement,
                 }
             ),
-            "target_transfers": [t.encode() for t in self.target_transfers],
             "participant_index": self.participant_index,
-            "occurrence_keys": list(self.occurrence_keys),
-            "completed_occurrences": list(self.completed_occurrences),
             "stage": self.stage.value,
             "roll_order_id": self.roll_order_id,
             "reference_price": self.reference_price,
@@ -813,12 +794,7 @@ class RollState:
                 RollParticipant.decode(participant)
                 for participant in data["participants"]
             ),
-            target_transfers=tuple(
-                ContractTarget.decode(t) for t in data.get("target_transfers", ())
-            ),
             participant_index=int(data.get("participant_index", 0)),
-            occurrence_keys=tuple(data.get("occurrence_keys", ())),
-            completed_occurrences=tuple(data.get("completed_occurrences", ())),
             stage=stage,
             roll_order_id=data.get("roll_order_id"),
             reference_price=data.get("reference_price"),
@@ -829,7 +805,7 @@ class RollState:
 
 
 class RollStore:
-    """Own per-series recovery checkpoints, not roll policy or broker sequencing."""
+    """Store the latest recovery checkpoint for each registered futures series."""
 
     def __init__(self, saver: AbstractBaseSaver, writer: PersistenceWriter) -> None:
         """Share Book's ordered state persistence."""

@@ -51,7 +51,7 @@ def test_restoration_reads_each_physical_collection_once(
         signal_execution_state(signal_key="alpha", execution_model_name="b")
     )
     target = ContractTarget(
-        contract=contract(),
+        contract=book.contract_registry.spec,
         execution_model_name="serial",
         target_quantity=2,
         target_created_at=datetime.now(timezone.utc),
@@ -74,7 +74,7 @@ def test_restoration_reads_each_physical_collection_once(
         call({"state_key": "pending_write_targets"}),
         call({}),
     ]
-    assert recovered.targets.for_contract(contract()) == target
+    assert recovered.targets.for_contract(book.contract_registry.spec) == target
     assert recovered.positions._for_signal("alpha").filled_quantity == 0
     assert recovered.portfolios.load("allocation") == {"weights": {"ES": 0.5}}
 
@@ -86,7 +86,7 @@ def test_stale_target_cannot_change_accounting_cutoff(book):
     book.apply_fill(opening, fill(opening))
     timestamp = datetime.now(timezone.utc)
     target = ContractTarget(
-        contract=opening.contract,
+        contract=book.contract_registry.spec,
         execution_model_name="serial",
         target_quantity=3,
         target_created_at=timestamp,
@@ -97,7 +97,7 @@ def test_stale_target_cannot_change_accounting_cutoff(book):
         target_created_at=timestamp - timedelta(days=1),
     )
     assert book.update_target(stale) is target
-    assert book.targets.for_contract(contract()) == target
+    assert book.targets.for_contract(book.contract_registry.spec) == target
     assert book.positions.filled_quantity(opening.contract) == 1
 
 
@@ -141,7 +141,7 @@ async def test_all_owners_persist_evidence_before_holdings(
     book.apply_fill(opening, fill(opening))
     book.update_target(
         ContractTarget(
-            contract=contract(),
+            contract=book.contract_registry.spec,
             execution_model_name="serial",
             target_quantity=3,
             target_created_at=datetime.now(timezone.utc),

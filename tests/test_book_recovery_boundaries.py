@@ -49,6 +49,15 @@ def test_interrupted_signal_projection_recovers_once(
     with pytest.raises(RuntimeError, match="interrupted position"):
         book.apply_fill(opening, execution)
     monkeypatch.setattr(state_saver, "save", save)
+    with pytest.raises(ValueError, match="original setting"):
+        Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            auto_roll_futures=False,
+            save_async=False,
+            restore=True,
+        )
+    assert state_saver.read({"state_key": "pending_write_targets"})
     for _ in range(2):
         recovered = restore(order_saver, state_saver)
         assert recovered.positions._for_signal("alpha").filled_quantity == 1
@@ -648,11 +657,23 @@ def test_archive_requires_current_schema_marker(book, order_saver, state_saver, 
     if damage == "missing":
         state_saver.store["state"].clear()
     elif damage == "old":
-        metadata["schema_version"] = 1
+        metadata["schema_version"] = 2
     else:
         metadata["schema_version"] = None
     with pytest.raises(ValueError, match="schema"):
         restore(order_saver, state_saver)
+
+
+def test_cold_start_cannot_change_target_identity(book, order_saver, state_saver):
+    book.publish_identity(account="test")
+    cold = Book(
+        order_saver=order_saver,
+        state_saver=state_saver,
+        auto_roll_futures=False,
+        save_async=False,
+    )
+    with pytest.raises(ValueError, match="original setting"):
+        cold.prepare_live_writes()
 
 
 @pytest.mark.parametrize("fields", [{}, {"terminated": 0}, {"terminated": "false"}])

@@ -47,7 +47,7 @@ def test_public_records_separate_filled_desired_and_protection(book, state_saver
     target = SignalTarget(
         signal_key="alpha",
         execution_model_name="model",
-        contract=contract(2),
+        contract=book.contract_registry.spec,
         target_quantity=-3,
         target_created_at=now + timedelta(seconds=1),
         protection_inputs={"atr": 20},
@@ -150,6 +150,9 @@ def test_retired_interfaces_are_absent(atom_runtime):
         "PositionIntent",
         "BracketFutureRollExecutor",
         "DirectFutureRollExecutor",
+        "FutureRollPolicy",
+        "PastToActiveRollPolicy",
+        "RollDecision",
     ):
         assert not hasattr(components, name)
     for name in (

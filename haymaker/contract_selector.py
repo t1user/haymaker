@@ -7,8 +7,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from inspect import isabstract
 from logging import getLogger
-from typing import ClassVar, Self, Type
+from typing import ClassVar, Self
 
 import ib_insync as ibi
 import pandas as pd
@@ -16,6 +17,8 @@ import pandas_market_calendars as mcal  # type: ignore
 from pandas.tseries.offsets import CustomBusinessDay
 
 from . import misc
+from .enums import ActiveNext
+from .validators import non_empty_string
 
 log = getLogger(__name__)
 
@@ -136,6 +139,11 @@ class AbstractBaseFutureWrapper(ABC):
 
 @dataclass
 class GoldComex(AbstractBaseFutureWrapper):
+    """Select even delivery months for GC and MGC using the first notice rule.
+
+    Override ``active_months`` or ``last_trading_day`` in a subclass and
+    register it for the intended symbol before constructing a selector.
+    """
 
     active_months: ClassVar[list[int]] = [2, 4, 6, 8, 10, 12]
 
@@ -212,12 +220,42 @@ class NoOffset(AbstractBaseFutureWrapper):
         return self.lastTradeDateOrContractMonth
 
 
-def future_wrapper_factory(contract: ibi.Contract) -> Type[AbstractBaseFutureWrapper]:
-    return {
-        "GC": GoldComex,
-        "MGC": GoldComex,
-        "ZS": SoybeanCbot,
-    }.get(contract.symbol, NoOffset)
+_future_wrappers: dict[str, type[AbstractBaseFutureWrapper]] = {
+    "GC": GoldComex,
+    "MGC": GoldComex,
+    "ZS": SoybeanCbot,
+}
+
+
+def register_future_wrapper(
+    symbol: str, wrapper_class: type[AbstractBaseFutureWrapper]
+) -> None:
+    """Set one symbol's selection rules before building any selectors.
+
+    Call during strategy composition or before constructing a historical
+    selector or stitcher. Registration affects future lookups in this process.
+    Existing selectors keep their wrappers.
+
+    Args:
+        symbol: Exact IB symbol, for example ``"GC"``.
+        wrapper_class: Concrete wrapper implementing the reference date and
+            optionally restricting eligible months via ``active_months``.
+    """
+    non_empty_string(symbol, "symbol")
+    if symbol != symbol.strip():
+        raise ValueError("symbol must have no surrounding whitespace")
+    if (
+        not isinstance(wrapper_class, type)
+        or not issubclass(wrapper_class, AbstractBaseFutureWrapper)
+        or isabstract(wrapper_class)
+    ):
+        raise TypeError("Expected a concrete AbstractBaseFutureWrapper subclass")
+    _future_wrappers[symbol] = wrapper_class
+
+
+def future_wrapper_factory(contract: ibi.Contract) -> type[AbstractBaseFutureWrapper]:
+    """Look up the registered wrapper for this symbol, defaulting to NoOffset."""
+    return _future_wrappers.get(contract.symbol, NoOffset)
 
 
 # ######################################################################
@@ -361,7 +399,7 @@ class FutureSelector(AbstractBaseContractSelector):
             raise NoContractFound("Passed detailsChain is empty!")
 
         return cls(
-            [future_wrapper(future) for future in futuresChain],
+            [future_wrapper(future, roll_bdays) for future in futuresChain],
             roll_bdays,
             roll_margin_bdays,
             today or utc_now_naive(),
@@ -370,10 +408,7 @@ class FutureSelector(AbstractBaseContractSelector):
     @cached_property
     def contracts(self) -> list[AbstractBaseFutureWrapper]:
         """Return eligible wrappers with a future roll day, starting at ACTIVE."""
-        # all contracts are already sorted so just filter by date
-        return [
-            c for c in self.all_contracts if self._bdays(self.today, c.roll_day) > 0
-        ]
+        return [c for c in self.all_contracts if c.roll_day > self.today]
 
     @cached_property
     def all_contracts(self) -> list[AbstractBaseFutureWrapper]:
@@ -386,9 +421,7 @@ class FutureSelector(AbstractBaseContractSelector):
     @cached_property
     def past_contracts(self) -> list[AbstractBaseFutureWrapper]:
         """Return eligible wrappers whose roll day has arrived, in roll order."""
-        return [
-            c for c in self.all_contracts if self._bdays(self.today, c.roll_day) <= 0
-        ]
+        return [c for c in self.all_contracts if c.roll_day <= self.today]
 
     @cached_property
     def date_ranges(self) -> dict[ibi.Future, tuple[datetime, datetime]]:
@@ -421,23 +454,39 @@ class FutureSelector(AbstractBaseContractSelector):
         """Return contract ranges shifted to the NEXT selection boundary.
 
         NEXT changes to the succeeding contract ``roll_margin_bdays`` before
-        ACTIVE rolls. The futures chain is expected to contain a successor for
-        every range used by a consumer.
+        ACTIVE rolls. Without a successor NEXT stays on the last eligible
+        contract through its normal ACTIVE range.
         """
 
         margin = pd.offsets.BusinessDay(self.roll_margin_bdays)
+        last = self.all_contracts[-1].contract
         return {
-            contract: (start - margin, stop - margin)
+            contract: (start - margin, stop if contract == last else stop - margin)
             for contract, (start, stop) in self.date_ranges.items()
         }
 
-    @staticmethod
-    def _bdays(from_: datetime, to_: datetime) -> int:
-        return len(pd.bdate_range(from_, to_)) - 1
+    def date_ranges_for(
+        self, which_contract: ActiveNext
+    ) -> dict[ibi.Future, tuple[datetime, datetime]]:
+        """Choose the same history boundaries for bar requests and stitching.
+
+        Args:
+            which_contract: The streamer's ACTIVE or NEXT role.
+        """
+        if which_contract is ActiveNext.ACTIVE:
+            return self.date_ranges
+        if which_contract is ActiveNext.NEXT:
+            return self.date_ranges_next
+        raise ValueError("Historical selection requires ACTIVE or NEXT")
 
     @property
     def bdays_till_roll(self) -> int:
-        return self._bdays(self.today, self._active_contract().roll_day)
+        """Count weekdays after today through the ACTIVE roll date."""
+        return len(
+            pd.bdate_range(
+                self.today, self._active_contract().roll_day, inclusive="right"
+            )
+        )
 
     def nth_contract(self, index: int) -> AbstractBaseFutureWrapper:
         """Return an exact eligible chain member; zero denotes ACTIVE.

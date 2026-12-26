@@ -65,12 +65,25 @@ comes from qualification, not symbol guessing. Identical declarations share
 registration; distinct declarations resolving to overlapping conIds raise.
 The registry keeps declaration copies so qualification cannot mutate identity.
 
-SignalModels normally emit ``self.contract``. Override
-``select_signal_contract()`` to return another qualified chain member, or
-``self.contract_spec`` for a custom contract Portfolio to resolve. The
-framework still constructs signal identity, value, metadata and timestamps.
-The signal execution allocator requires a qualified Contract. Selecting a different
-Signal Contract does not change the selector's ACTIVE audit identity.
+Ordinary Atoms default to ``ActiveNext.ACTIVE``. A streamer and its
+aggregator use the same role. Both keep the subscribed contract until the
+next workload starts, even if the registry advances to a new expiry.
+Read ``atom.contract_details`` for that contract or
+``atom.contract_registry.get_details(member)`` for another qualified member.
+
+An execution model defaults to ``ActiveNext.NEXT``.
+Each OPEN or increase resolves its own instrument when the model submits
+the order. Pass ``which_contract=ActiveNext.ACTIVE`` to either built-in
+model to open on ACTIVE. A role change leaves existing orders and holdings
+alone. See :ref:`signal-example` for early entry with ACTIVE data.
+
+The :ref:`futures-settings` apply to every instrument, including stocks.
+With automatic rolling, SignalModel emits ``self.contract_spec`` and
+execution accepts only a registered declaration. With user-managed
+expiries, SignalModel emits the selected qualified ``self.contract``.
+Override :meth:`~haymaker.components.SignalModel.select_signal_contract`
+to choose another qualified member. The hook changes the observation's
+instrument independently of the streamer's data and ACTIVE audit reference.
 
 Trading messages
 ================
@@ -98,22 +111,19 @@ Signal's identity, Contract, timestamps, or metadata.
 processors. It preserves the original Signal, chooses short/flat/long
 direction, and includes mandatory OPEN/CLOSE/REVERSE intent.
 
-:class:`~haymaker.components.PositionTarget` is an absolute signed setpoint for
-a concrete Contract with a non-zero ``conId``. It never contains a captured
-current quantity or a proposed order delta. The numeric target is authoritative.
-Contract Portfolio targets omit ``signal_key`` and intent. Each is an absolute
-setpoint for its exact concrete Contract; multiple expiries can have independent
-targets. Signal execution targets instead carry ``signal_key`` and the mandatory
-request intent supplied by ``PortfolioWrapper``.
+:class:`~haymaker.components.PositionTarget` requests an absolute signed
+quantity. Send zero to request flat. Omit the target to leave the last
+decision in force. Execution validates the address against the qualified
+registry, even when the declaration already has a ``conId``. Orders and
+positions always use concrete contracts.
 
-``BracketExecutionModel`` selects the Contract for each order. OPEN uses
-the incoming target Contract. CLOSE uses the signal's held or pending-entry
-Contract in Book even if the incoming target names another
-expiry. REVERSE completely closes that position before opening the incoming
-Contract under a new position ID. Book stores held and pending-target Contracts
-and their bracket inputs separately; changing ACTIVE/NEXT or accepting a newer
-target never changes the identity of an existing holding. Recovery resumes the
-pending operation without requiring an old Trade callback to be replayed.
+Contract execution omits ``signal_key`` and intent. Signal execution keeps
+the ``signal_key`` and the request intent supplied by ``PortfolioWrapper``.
+An OPEN selects the opening contract. CLOSE and protective exits use the
+signal's held contract. REVERSE closes it first, then resolves the new
+opening under a fresh ``position_id``. Book keeps the holding's protection
+inputs separate from the pending decision. A new address alone cannot
+relocate a signal position.
 
 Market-data components
 ======================
@@ -338,7 +348,7 @@ Signal models
 producer. A custom model implements ``calculate_signal(data)`` and returns a
 :class:`~haymaker.components.SignalCalculation` containing only its calculated
 value, optional metadata, and optional observation time. The framework supplies
-the configured signal, resolved Contract, SignalType, and ``created_at`` when it
+the configured signal key, instrument, SignalType and ``created_at`` when it
 constructs the immutable Signal. Override ``validate_signal_value()`` to impose
 model-specific restrictions beyond the standard finite-value checks.
 
@@ -429,13 +439,14 @@ In contract execution, share a Portfolio across the input paths.
        -> ExecutionRouter
        -> SerialTargetExecutionModel
 
-Implement ``process(signal)`` to update Portfolio state and return zero or more
-absolute targets for concrete Contracts. It must omit signal execution
-``signal_key`` and intent. Portfolio owns allocation among expiries: a target
-for NEXT never implicitly reduces a holding in ACTIVE. Emit a separate ACTIVE
-target to reduce it. The optional ``signal_keys`` collection rejects unknown
-signal keys. Base Portfolio does not batch, debounce, time out, or
-interpret ``as_of``; concrete policies own those decisions.
+Implement :meth:`~haymaker.components.Portfolio.process` to update your
+allocation and yield zero or more absolute targets. In automatic operation
+combine all contributions to an instrument in one target for its registered
+specification. With user-managed expiries send a separate target for each
+qualified contract you want to change. See :ref:`contract-example`.
+
+The optional ``signal_keys`` collection rejects unknown signal keys. Your
+Portfolio decides when to recompute and how to handle late observations.
 
 Portfolio accounting and optional state
 ---------------------------------------
@@ -470,8 +481,8 @@ the fills. It also travels upstream through Atom's normal ``onFeedback`` path;
 ExecutionRouter forwards model feedback to the connected Portfolio.
 
 Override ``Portfolio.onFeedback(target, *args)`` to implement sequencing such
-as closing A before requesting B. Check the concrete Contract, quantity and
-target creation time against your own pending allocation. Contract execution notifications contain
+as closing A before requesting B. Check the target address, quantity and
+creation time against your own pending allocation. Contract execution notifications contain
 only persisted target fields. Signal execution also includes decision metadata. They may repeat
 after restart, so feedback policy must be idempotent. Book queries remain the
 recovery authority if a notification was missed. This is an extension point,
@@ -491,20 +502,29 @@ Execution models have stable configured names used for recovery. They persist
 the newest target, inspect Book quantity and working orders, and derive the
 next order rather than replaying stale intent.
 
-:class:`~haymaker.components.SerialTargetExecutionModel` manages each concrete
-Contract independently, supports arbitrary same-side resizing, and permits at
-most one active TARGET_ADJUSTMENT per conId. New targets supersede old targets
-for that Contract, not for its whole futures series. Portfolio chooses which
-Contracts to trade; execution does not substitute another held expiry.
+:class:`~haymaker.components.SerialTargetExecutionModel` permits one
+outstanding TARGET_ADJUSTMENT per target address. A newer decision
+supersedes the previous one while the current order or roll settles.
+The model then recomputes the difference using actual holdings.
+
+* With automatic rolling, one adjustment or roll reserves the entire
+  specification. Increases use the model's selected role. Reductions
+  trade the earliest held expiry first. A flat target closes every
+  holding. A reversal closes the old side before opening the new side.
+  After each order the model checks the latest decision again.
+* With user-managed expiries, each qualified contract has its own target
+  and adjustment. Request a reduction on the expiry you want to reduce.
+
+For example, start with +4 September. Inside the margin a target of +6
+buys 2 December. A new target of +3 sells 3 September. When September
+becomes past, the roll moves just the remaining unit into December.
+The accepted target stays +3 with its original creation time. The same
+rules apply with the signs reversed for a short position.
 
 :class:`~haymaker.components.BracketExecutionModel` manages one configured
-``signal_key``. Initial targets require consistent intent, same-side non-zero
-resizing is rejected, and each opening position gets a fresh ``position_id``.
-A suppressed OPEN releases that ID and permits a retry. A confirmed
-cancellation without fills releases the ID and withdraws the matching OPEN
-target. A rejection of an OPEN, CLOSE or contract adjustment also withdraws
-the decision that submitted it. A newer target remains in force. A later
-decision can try again within the model's rejection limit.
+``signal_key``. It checks intent, rejects nonzero same-side resizing and
+gives each opening a fresh ``position_id``. A suppressed OPEN releases its
+unused ID. For rejected and cancelled orders see :ref:`cancelled-decisions`.
 A partial fill retains the original ID and inputs.
 A working partial entry waits for completion or verified cancellation of
 the remainder before the model installs protection.
@@ -561,8 +581,8 @@ Book checks cached executions before releasing a cancelled entry's position
 ID and protection inputs. A completed Trade can omit those executions.
 If IB confirms cancellation of the remainder, Controller compares the fills
 and held quantity with fresh broker positions. Book saves the signed quantity
-and weighted entry price, reducing the original target to the quantity held.
-Book preserves the decision timestamp to the microsecond across restarts.
+and weighted entry price for protection. The cancellation ends the original
+decision. A newer decision retains its creation time across restarts.
 The model accepts newer targets while Book saves the entry. It waits for
 confirmation and installs protection before acting on a close, reversal or
 waiting roll. A closed position receives no new brackets.
@@ -615,95 +635,31 @@ first, its normal direction block applies. The signal stays flat until a new
 target arrives. An incomplete emergency close blocks startup. Check the
 remaining position and broker orders before resuming.
 
-Signal roll participation
--------------------------
-
-``BracketExecutionModel`` registers its signal for Controller-owned rolling by
-default. A strategy that intentionally manages its own signal execution roll can opt
-out at construction time:
-
-.. code-block:: python
-
-   execution = BracketExecutionModel(
-       "intraday_es",
-       stop=FixedStop(10),
-       auto_roll_futures=False,
-   )
-
-Contradictory roll settings for the same ``signal_key`` are rejected during
-strategy construction.
-
 Futures rolling
 ---------------
 
-Controller owns the one daily UTC schedule, stale-holding discovery, and startup
-recovery coordination. It delegates broker work to exactly one process-wide
-:class:`~haymaker.components.FutureRollExecutor` matching the execution models'
-registered mode. A custom executor must support that same mode.
+With :ref:`automatic rolling <futures-settings>`, Controller schedules
+discovery at ``controller.future_roll_time`` in UTC. The selector supplies
+both the roll date and ACTIVE destination. Only non-flat holdings in
+``selector.past_contracts`` are due. An early NEXT holding stays in place.
+The roller uses actual positions even after a decision has been withdrawn.
+It leaves accepted targets and their timestamps unchanged. See
+:ref:`wrapper-example` to change eligible months or reference dates.
 
-ContractRegistry supplies the futures-series identity from the registered
-contract_spec and qualified contract-detail chain. The default
-:class:`~haymaker.components.PastToActiveRollPolicy` moves only
-``selector.past_contracts`` into ACTIVE; NEXT and all later eligible expiries
-are retained. FutureRoller persists ``RollState`` before any broker order and never infers
-series membership from symbol, exchange, or multiplier alone.
+A scheduled check waits for reconciliation. A cached quantity mismatch
+requires a fresh comparison. A disconnect suspends the workload. Startup
+resumes unfinished rolls using the saved endpoints. Reset never starts
+a new roll. With user-managed expiries Haymaker schedules no discovery.
 
-Scheduled and custom checks wait for the current workload to reconcile.
-A cached quantity mismatch defers discovery until reconciliation succeeds.
-Repeated checks share the pending comparison. Outstanding adjustments and
-their callbacks stay active. A disconnect suspends the workload.
-
-Before sending a signal roll spread, the executor waits for Book to confirm
-``SUBMITTING_ROLL``. Book saves the broker order ID and its roll registration
-together. If startup finds the intent alone, automatic recovery stops.
-Check the account and API client, both expiries, the submission time,
-broker order history and executions against the saved generation and
-participants. Resolve the registration offline before resuming. Matching
-net positions or an empty open-order list cannot rule out a submission.
-
-Custom triggers and destinations
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Supply ``roll_policy=`` to either execution model to customize the trigger and
-destination without replacing durable execution. A bracket policy applies to
-its signal; a contract execution policy applies to that model's concrete holdings.
-``auto_roll_futures=False`` remains the signal execution opt-out. Policies receive a
-full selector evaluated at the current check time, without changing the graph's
-ACTIVE/NEXT selection. For example, roll twenty business days before the
-holding's roll day into its successor:
-
-.. code-block:: python
-
-   import pandas as pd
-   from haymaker.components import FutureRollPolicy, RollDecision
-
-   class EarlyRoll(FutureRollPolicy):
-       def plan(self, holding, selector, *, now):
-           chain = selector.all_contracts
-           index = next(i for i, item in enumerate(chain)
-                        if item.contract.conId == holding.contract.conId)
-           held = chain[index]
-           trigger = held.roll_day - pd.offsets.BusinessDay(20)
-           if now.replace(tzinfo=None) < trigger:
-               return None
-           # A missing successor raises rather than selecting an arbitrary expiry.
-           return RollDecision(
-               destination=chain[index + 1].contract,
-               occurrence=f"early-{held.roll_day:%Y-%m-%d}",
-           )
-
-Use your trading calendar instead of pandas' weekday calendar where holidays
-matter. A fixed schedule should use a stable ``occurrence`` label for that
-scheduled event. Completed occurrence markers survive restart and prevent
-rolling its replacement again on every check. With no label, the trigger must
-become false after rolling. Each decision moves a whole holding to another
-qualified member of the same registered series; it is not a general spread
-allocation API. When several expiries are due, later expiries are handled first.
-
-Controller already checks daily. A user-owned scheduler on the event loop may
-call ``controller.future_roller.roll()`` more often; do not create a new timer
-on every reconnect. Accepted endpoints are persisted: recovery resumes them
-without reevaluating the policy.
+The process uses one :class:`~haymaker.components.FutureRollExecutor`
+matching the registered execution mode. It records ``RollState`` before
+broker work. Before sending a spread it waits for Book to confirm
+``SUBMITTING_ROLL``. Book saves the broker order ID and its roll
+registration together. If startup finds the intent alone, automatic
+recovery stops. Check the account and API client, both expiries, submission
+time, order history and executions against the saved generation and
+participants. Resolve the registration offline. Matching net positions
+or an empty open-order list cannot rule out a submission.
 
 Durable execution
 ~~~~~~~~~~~~~~~~~
@@ -719,28 +675,21 @@ If recovery finds only leg executions, Book accounts for each observed
 movement on its own expiry. The roll can advance only when both legs
 account for the full spread quantity. The aggregate moves exposure immediately.
 Both execution modes wait for the order to finish and for the full spread
-quantity and price before transferring targets or installing replacement
+quantity and price before completing the roll or installing replacement
 exits. Leg details and fees can arrive later.
 
-:class:`~haymaker.components.ContractFutureRollExecutor` waits for active
-TARGET_ADJUSTMENT work on both roll endpoints, reads the filled quantity,
-and submits a calendar-spread BAG. A durable target-transfer snapshot makes the
-old target zero and adds its target to the destination. Reapplying that snapshot
-after recovery preserves newer explicit targets, including decisions made
-within the same millisecond. Both expiries stay reserved if the roll blocks.
-Holdings in other expiries remain independent. Custom executors can override
-``target_transfers()`` without replacing the broker execution sequence.
-
-After a rejected contract adjustment, check the holding and its target
-separately. Contract roll discovery visits saved targets. A non-flat holding
-without one can be skipped. A missing destination target contributes zero
-to the transfer even when that expiry has a holding. Compare both expiries
-before relying on the next roll or adjustment.
+:class:`~haymaker.components.ContractFutureRollExecutor` waits for any
+adjustment on the specification, reads the remaining holding and submits
+one calendar-spread BAG. It compares both expiries with fresh broker
+positions before releasing the reservation. A blocked roll keeps the
+specification reserved. After completion the execution model pursues
+the latest target, if any. A holding without a decision can roll without
+triggering another adjustment.
 
 An optional Portfolio callback can subscribe to
 ``controller.future_roller.completedEvent``. It receives the completed
-``RollState`` after Book has accounted for the movement and applied target
-transfers. Use its concrete endpoints to update your signal allocation model
+``RollState`` after Book has accounted for the movement. Use its concrete
+endpoints to update your signal allocation model
 and save your normalized Portfolio state if required. This notification is not
 a durable message queue: on process recovery, reconcile allocations with Book's
 latest targets and holdings instead of requiring an old callback to replay.
@@ -753,8 +702,8 @@ limit), but does not wait for standing protective stop/take-profit orders.
 The executor sums the signed quantities of signals due for the same pair of
 expiries. It buys one spread order for a positive sum and sells for a negative
 sum. For example, +3 and −2 require a BUY of 1. The two signals keep their
-full sizes and separate exits. Opted-out holdings count toward the broker
-comparison on both expiries and stay in place.
+full sizes and separate exits. The broker comparison includes every
+holding on both expiries.
 
 A nonempty group with zero net obtains one spread quote before cancellation. If all signals
 closed while waiting, the group needs no quote or BAG. A traded
@@ -779,12 +728,6 @@ checkpoint and sends each signal's exits consecutively with normal transmission.
 It sends the stop first if present. A lone take-profit gets its own fresh
 OCA group. An established holding without exits rolls without submitting
 either leg. Controller then applies the configured missing-bracket policy.
-
-A satisfied signal target follows its holding to the destination. A flat
-decision, reversal or separately selected expiry stays unchanged. If a past
-roll left a target on an expired Contract, compare its decision time,
-quantity and Contract with the holding and broker executions before offline
-repair. Startup still requires a qualified target Contract.
 
 After the entire signal roll completes, Controller notifies the models and
 requests reconciliation before further discovery. The destination receives
@@ -827,8 +770,7 @@ the group's starting quantity, subsequent position fills and signed movement
 on each expiry. A blocked roll still counts toward exposure.
 
 On recovery the executor checks each registered replacement before submitting
-another order. Completion releases temporary inputs and retains the schedule
-markers.
+another order. Completion releases temporary inputs.
 
 Custom executor
 ~~~~~~~~~~~~~~~
@@ -885,7 +827,7 @@ For an interrupted roll, check the following before authorizing any repair.
   Check cancellation status and executions for both siblings. An empty
   open-order list cannot establish cancellation.
 * Verify the BAG identity and all fills, including explicit legs. Compare
-  the two physical quantities with Book, including opted-out positions.
+  the two physical quantities with Book, including other positions.
   Record any unprotected holding and check working quantities against its
   actual size. Never assume that OCA reduced a sibling after a partial fill.
 * For a batch interrupted after its checkpoint, check every submitted
@@ -897,13 +839,8 @@ The synthetic broker tests exercise callback ordering, interrupted writes
 and recovery. They cannot establish how a live exchange will handle a late
 OCA member or how quickly IB will acknowledge a cancellation.
 
-Settle earlier rolls and drain Book writes before upgrading. Startup
-rejects unfinished records with participant-level movements, including
-blocked rolls. Missing per-signal bracket evidence requires offline review.
-Released schedule markers remain compatible. Before rollback, settle new
-rolls and shared orders including outstanding fees, drain writes
-and verify broker positions on both expiries. Recover interrupted work with
-the version that created it. Preserve all roll and order evidence.
+See :ref:`recovery:Cutover and rollback` before changing versions or
+switching the rolling setting.
 
 Routing and restart
 -------------------
@@ -920,7 +857,7 @@ Held quantity and idle targets do not pin an old model. Startup computes all
 idle contract-target reassignments from current rules before applying any of
 them, then starts the models. Custom predicates used for recoverable execution
 must therefore be deterministic from persisted ContractTarget fields:
-Contract, target quantity, and target creation time. Metadata is
+target address, quantity and creation time. Metadata is
 unavailable during reconstruction. Reusing a configured model name across deployments asserts
 that the implementation and configuration remain recovery-compatible. Final
 process shutdown logs unfinished ``TARGET_ADJUSTMENT`` orders so operators can

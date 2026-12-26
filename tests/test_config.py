@@ -51,7 +51,9 @@ def test_live_defaults_are_composed_by_target_objects() -> None:
     config = load_live_config(live_command(), environ={})
     connection = ConnectionSettings.from_mapping(config.connection)
     controller = config.controller
-    futures = ContractRegistry(**dict(config.futures))
+    futures_options = dict(config.futures)
+    assert futures_options.pop("auto_roll_futures") is True
+    futures = ContractRegistry(**futures_options)
     timeout = TimeoutPolicy.from_mapping(config.timeout)
     orders = OrderDefaults.from_mapping(config.orders)
 
@@ -588,3 +590,10 @@ def test_plain_probe_contract_mapping_is_converted(tmp_path: Path) -> None:
 def test_live_book_requires_queued_writes():
     with pytest.raises(ConfigError, match="book.save_async"):
         load_live_config(live_command(None, ("book.save_async", False)), environ={})
+
+
+def test_live_auto_roll_requires_a_boolean():
+    with pytest.raises(ConfigError, match="futures.auto_roll_futures"):
+        load_live_config(
+            live_command(None, ("futures.auto_roll_futures", 1)), environ={}
+        )

@@ -248,7 +248,11 @@ evidence on both paths.
   current and restored Book quantities on both expiries. It covers shared
   orders, zero-net quotes, partial fills, repeated targets between leg
   callbacks, late fees, old and destination exit races, rejected replacements
-  and restart between transfers.
+  and restart between transfers. Verify reductions across expiries, contract
+  holdings after order retirement, supersession during a partial BAG and
+  reset with a waiting roll. Check physical mismatches even with a matching
+  series total. With user-managed expiries, restart pending orders in both
+  execution families and confirm that discovery stays off.
 - `test_future_roller.py` checks that late legs preserve BAG movements and
   covers recovery from legs alone. In both modes, run an explicit comparison
   between the last execution and its status in `test_roll_end_to_end.py`.
@@ -258,6 +262,9 @@ evidence on both paths.
   A saved submission intent without a verified order requires review.
 - The signal and contract end-to-end tests, bracket recovery and
   conversion tests check holdings and protection across restarts.
+  For cancelled remainders verify one actionable alert, no retry of the
+  same decision and convergence on a newer decision. Distinguish a
+  rejection, a local request and a sibling cancellation.
 
 These checks use synthetic data. Follow the [cutover and rollback
 procedure](source/recovery.rst#cutover-and-rollback) before deployment.

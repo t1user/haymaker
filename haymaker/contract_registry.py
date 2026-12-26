@@ -1,6 +1,6 @@
 from collections import UserDict
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from logging import getLogger
 from typing import TypeAlias
@@ -9,6 +9,7 @@ import ib_insync as ibi
 
 from .contract_selector import (
     AbstractBaseContractSelector,
+    FutureSelector,
     selector_factory,
     utc_now_naive,
 )
@@ -99,6 +100,12 @@ class ContractRegistry:
     def get_contract(
         self, contract_spec: ContractSpec, which: ActiveNext = ActiveNext.ACTIVE
     ) -> ibi.Contract | None:
+        """Resolve one role, or return the declaration before qualification.
+
+        Args:
+            contract_spec: Registered declaration or qualified member.
+            which: Selector role to query, defaulting to ACTIVE.
+        """
         selector = self.get_selector(contract_spec)
         if selector:
             return general_to_specific_contract_class(
@@ -112,11 +119,12 @@ class ContractRegistry:
     ) -> AbstractBaseContractSelector | None:
         """Look up the initialized selector from a declaration or qualified member."""
         try:
-            return self._selectors.get(self.contract_spec_key(contract_spec))
+            return self.selector_for_series(self.contract_spec_key(contract_spec))
         except KeyError:
             return None
 
     def get_details(self, contract: ibi.Contract | None) -> Details | None:
+        """Return details for this exact qualified member, if available."""
         if contract is None:
             return None
         else:
@@ -186,7 +194,13 @@ class ContractRegistry:
         """Return the initialized selector for one registry series key."""
 
         try:
-            return self._selectors[series_key]
+            selector = self._selectors[series_key]
+            if isinstance(selector, FutureSelector):
+                today = self._today
+                if selector.today.date() != today.date():
+                    selector = replace(selector, today=today)
+                    self._selectors[series_key] = selector
+            return selector
         except KeyError as exc:
             raise KeyError(f"Unknown futures series key: {series_key!r}") from exc
 
@@ -213,16 +227,13 @@ class ContractRegistry:
         return active, next_contract
 
     def active_contracts_for_logs(self) -> list[str]:
-        return [
-            selector.active_contract.localSymbol
-            for selector in self._selectors.values()
-        ]
+        return [selector.active_contract.localSymbol for selector in self.selectors]
 
     @property
     def current_contracts(self) -> set[ibi.Contract]:
         return {
             contract
-            for selector in self._selectors.values()
+            for selector in self.selectors
             for contract in (selector.active_contract, selector.next_contract)
         }
 
@@ -238,4 +249,4 @@ class ContractRegistry:
 
     @property
     def selectors(self) -> list[AbstractBaseContractSelector]:
-        return list(self._selectors.values())
+        return [self.selector_for_series(key) for key in self._selectors]

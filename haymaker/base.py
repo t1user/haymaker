@@ -73,6 +73,10 @@ class ContractManagingDescriptor:
                 "Atom.which_contract supports only ACTIVE or NEXT, "
                 f"not {which_contract}"
             )
+        # A running subscription keeps delivering its original expiry even
+        # when the registry advances to the next UTC day's selection.
+        if obj._uses_subscription_contract and obj._contract_memo is not None:
+            return obj._contract_memo
         try:
             return obj.contract_registry.get_contract(contract_spec, which_contract)
         except KeyError:
@@ -123,14 +127,13 @@ class Atom:
             base :meth:`onFeedback` emits the supplied payload unchanged.
         contract (ib_insync.contract.Contract | None): Optional contract associated with
             this component. Assignment registers the unqualified contract_spec;
-            access asks :attr:`contract_registry` for its current resolution.
-            Before startup this may still be the contract_spec; after qualification
-            it is the selected concrete Contract. Components unrelated to a
-            single instrument should leave it unset.
+            access resolves the selected role. Before qualification this
+            can still be the declaration. Streamers and their futures
+            aggregators keep the subscribed Contract until the next startup.
+            Components unrelated to a single instrument should leave it unset.
         which_contract (haymaker.enums.ActiveNext): Futures role returned by :attr:`contract`.
-            Supported roles are ``ActiveNext.ACTIVE``, the
-            default, and ``ActiveNext.NEXT`` for components
-            that intentionally operate on the early-entry contract. PREVIOUS is
+            Ordinary Atoms default to ``ActiveNext.ACTIVE``. Execution models
+            default to ``ActiveNext.NEXT`` for new exposure. PREVIOUS is
             reserved for direct selector and registry queries.
 
     Call ``super().__init__()`` to create the events. Set ``eq=False`` on
@@ -167,6 +170,7 @@ class Atom:
     # these should be overriden by instances if neccessary to change
     which_contract: ActiveNext = ActiveNext.ACTIVE
     _contract_spec: ibi.Contract | None = None
+    _uses_subscription_contract: ClassVar[bool] = False
 
     @classmethod
     def set_runtime_context(cls, runtime: RuntimeContext) -> None:
@@ -235,8 +239,8 @@ class Atom:
         """Return the assigned Contract declaration, independently of ACTIVE/NEXT.
 
         A copy prevents callers or broker qualification from mutating the
-        registered identity. Pass this declaration to a custom contract execution
-        Portfolio when it should select a concrete Contract itself.
+        registered identity. Use this declaration for a PositionTarget when
+        automatic rolling is enabled.
 
         Raises:
             KeyError: If this Atom has no assigned Contract.
@@ -291,9 +295,11 @@ class Atom:
         self.startEvent.emit(data, self)
 
     def _process_contract_change(self) -> None:
-        if (self._contract_memo is not None) and (self._contract_memo != self.contract):
-            self._contractChangedEvent.emit(self._contract_memo, self.contract)
+        previous = self._contract_memo
+        self._contract_memo = None
         self._contract_memo = self.contract
+        if previous is not None and previous != self._contract_memo:
+            self._contractChangedEvent.emit(previous, self._contract_memo)
 
     def onData(self, data: Any, *args: Any) -> Awaitable[None] | None:
         """Process one input.

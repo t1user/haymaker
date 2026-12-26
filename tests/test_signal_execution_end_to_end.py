@@ -38,6 +38,11 @@ from haymaker.controller.controller import SyncOutcome
 
 
 @pytest.fixture
+def auto_roll_futures():
+    return False
+
+
+@pytest.fixture
 def position(atom_runtime_factory):
     """Compose the production signal execution path around an independent broker."""
     broker = PositionBroker()
@@ -125,7 +130,11 @@ async def test_failed_reset_preserves_non_flat_broker_and_durable_book(
     assert runtime.book.positions._for_signal("alpha") == before
     assert len(broker.submitted) == (4 if liquidation == "cancelled" else 3)
     recovered = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        auto_roll_futures=False,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
     )
     assert recovered.positions._for_signal("alpha") == before
     assert (
@@ -190,11 +199,13 @@ async def test_differing_contract_exit_and_reversal(
     )
     assert runtime.book.orders.by_id(entry.order.orderId).params == {
         "target_created_at": original.target_created_at,
+        "target_quantity": original.target_quantity,
         "atr": 5,
         "metadata": {"atr": 5},
     }
     assert runtime.book.orders.by_id(close.order.orderId).params == {
         "target_created_at": accepted.target_created_at,
+        "target_quantity": accepted.target_quantity,
         "atr": 5,
         "metadata": {"atr": 9},
     }
@@ -265,7 +276,11 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
         state_saver.store[state_saver.collection]
     )
     recovered = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        auto_roll_futures=False,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
     )
     replacement = broker.restarted()
     fresh = atom_runtime_factory(ib=replacement, book_=recovered)
@@ -277,6 +292,7 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
     assert recovered.targets.for_signal("alpha") == decision
     assert recovered.orders.by_id(close_id).params == {
         "target_created_at": decision.target_created_at,
+        "target_quantity": decision.target_quantity,
         "atr": 5,
         "metadata": {"atr": 9, "decision": "C"},
     }
@@ -301,6 +317,7 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
     assert recovered.targets.for_signal("alpha") == decision
     assert recovered.orders.by_id(new_entry.order.orderId).params == {
         "target_created_at": decision.target_created_at,
+        "target_quantity": decision.target_quantity,
         "atr": 7 if supersede else 9,
         "metadata": dict(decision.metadata),
     }
@@ -342,11 +359,16 @@ async def test_decision_round_trip_and_protection(position, order_saver, state_s
     entry = broker.submitted[0]
     await broker.fill(entry)
     restored = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        auto_roll_futures=False,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
     )
     assert restored.targets.for_signal("alpha").metadata == expected
     assert restored.orders.by_id(entry.order.orderId).params == {
         "target_created_at": accepted.target_created_at,
+        "target_quantity": accepted.target_quantity,
         "atr": 5,
         "metadata": expected,
     }
@@ -413,6 +435,7 @@ async def test_invalid_or_stale_decision_leaves_accepted_target(position):
     assert model.accept(close)
     assert runtime.book.orders.by_id(broker.submitted[-1].order.orderId).params == {
         "target_created_at": close.created_at,
+        "target_quantity": close.target_quantity,
         "atr": 5,
         "metadata": {},
     }
@@ -642,7 +665,9 @@ async def test_incompatible_exit_blocks_regular_close(position, field, value):
 
 
 @pytest.mark.parametrize("reject", [True, False])
-async def test_unfilled_entry_does_not_retry_the_same_decision(position, reject):
+async def test_unfilled_entry_does_not_retry_the_same_decision(
+    position, reject, caplog
+):
     runtime, broker, signal, model, _ = position
     broker.delay_submissions = True
     signal.onData(observation(1))
@@ -656,6 +681,8 @@ async def test_unfilled_entry_does_not_retry_the_same_decision(position, reject)
     model.recover()
     assert broker.submitted == [first]
     assert runtime.book.orders.rejection_count("brackets") == int(reject)
+    assert ("Unexpected cancellation of OPEN" in caplog.text) == (not reject)
+    assert runtime.book.targets.for_signal("alpha") is None
     assert runtime.book.positions.for_signal("alpha").position_id is None
     signal.onData(observation(-1))
     assert len(broker.submitted) == 2 and broker.submitted[-1].order.action == "SELL"
@@ -750,7 +777,11 @@ async def test_cancelled_opposite_entry_cannot_reopen_blocked_direction(
     assert not broker.openTrades()
     state_saver.round_trip_bson()
     restored = Book(
-        order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
+        auto_roll_futures=False,
+        order_saver=order_saver,
+        state_saver=state_saver,
+        save_async=False,
+        restore=True,
     )
     assert restored.targets.for_signal("alpha").respect_blocked_direction
     model.recover()

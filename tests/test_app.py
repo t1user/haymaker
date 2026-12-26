@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import ib_insync as ibi
+import mongomock
 import pytest
 
 import haymaker.app as app_module
@@ -66,7 +67,7 @@ def test_runtime_context_has_compact_repr_and_log_string(atom_runtime) -> None:
     assert "controller=" not in repr(context)
     assert "contract_registry=" not in repr(context)
     assert context.request_restart is None
-    assert context.future_roll_policies == {}
+    assert context.book.auto_roll_futures
     assert str(context) == "RuntimeContext<contracts=0>"
 
 
@@ -96,6 +97,31 @@ def test_live_runtime_builds_and_installs_ready_context(atom_runtime) -> None:
     assert not hasattr(runtime.context, "startup_jobs")
     assert not hasattr(runtime.context, "store_factory")
     assert not hasattr(runtime.context, "dataframe_save_frequency")
+
+
+def test_live_runtime_applies_one_rolling_setting(atom_runtime, monkeypatch):
+    config = load_live_config(
+        LiveCommand(
+            module_path=Path("strategy.py"),
+            config_file=None,
+            overrides=(
+                ("blotter.enabled", False),
+                ("futures.auto_roll_futures", False),
+                ("futures.futures_roll_bdays", 7),
+            ),
+        ),
+        environ={},
+    )
+    mongo = MongoService()
+    monkeypatch.setattr(mongo, "mongo_client", mongomock.MongoClient)
+    runtime = LiveRuntime(config, ib=atom_runtime.ib, mongo_service=mongo)
+    assert runtime.context.book.auto_roll_futures is False
+    assert runtime.context.contract_registry.futures_roll_bdays == 7
+    controller = runtime.context.controller
+    controller.schedule_future_roll()
+    assert controller._future_roll_timer is None
+    with pytest.raises(ValueError, match="futures.auto_roll_futures"):
+        LiveRuntime(config, ib=atom_runtime.ib, book=atom_runtime.book)
 
 
 def test_live_runtime_installs_injected_frame_store_provider(atom_runtime) -> None:
@@ -236,9 +262,6 @@ async def test_live_runtime_propagates_startup_failure(book) -> None:
     class FailingController:
         execution_mode = None
 
-        def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
-            pass
-
         async def run(self) -> bool:
             raise RuntimeError("controller failed")
 
@@ -248,7 +271,6 @@ async def test_live_runtime_propagates_startup_failure(book) -> None:
         RuntimeContext,
         SimpleNamespace(
             controller=FailingController(),
-            future_roll_policies={},
             workload_generation=0,
             book=book,
         ),
@@ -269,9 +291,6 @@ async def test_live_runtime_runs_startup_jobs_after_controller(
 
     class FakeController:
         execution_mode = mode
-
-        def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
-            events.append(("policies", dict(policies)))
 
         async def run(self) -> SyncOutcome:
             assert book.execution_mode is mode
@@ -294,7 +313,6 @@ async def test_live_runtime_runs_startup_jobs_after_controller(
         RuntimeContext,
         SimpleNamespace(
             controller=FakeController(),
-            future_roll_policies={"manual": False},
             workload_generation=0,
             book=book,
         ),
@@ -308,7 +326,6 @@ async def test_live_runtime_runs_startup_jobs_after_controller(
     await runtime.start()
 
     assert events == [
-        ("policies", {"manual": False}),
         "contract-details",
         "controller",
         "startup-jobs",
@@ -330,9 +347,6 @@ async def test_live_runtime_skips_startup_jobs_after_unsuccessful_controller(
     class FakeController:
         execution_mode = None
 
-        def set_future_roll_policies(self, policies: dict[str, bool]) -> None:
-            pass
-
         async def run(self) -> SyncOutcome:
             events.append("controller")
             return outcome
@@ -350,7 +364,6 @@ async def test_live_runtime_skips_startup_jobs_after_unsuccessful_controller(
         RuntimeContext,
         SimpleNamespace(
             controller=FakeController(),
-            future_roll_policies={},
             workload_generation=0,
             book=book,
         ),

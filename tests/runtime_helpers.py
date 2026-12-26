@@ -81,6 +81,7 @@ from haymaker.book import Book
 from haymaker.book.positions import SignalExecutionState, Position, encode_positions
 from haymaker.config import TimeoutPolicy
 from haymaker.contract_registry import ContractRegistry
+from haymaker.contract_selector import DefaultSelector
 from haymaker.controller import Controller
 from haymaker.datastore import (
     FrameStoreProvider,
@@ -117,7 +118,6 @@ class AtomRuntimeHarness:
     order_defaults: OrderDefaults = field(default_factory=OrderDefaults)
     timeout_policy: TimeoutPolicy = field(default_factory=TimeoutPolicy)
     restart_requests: list[str] = field(default_factory=list)
-    future_roll_policies: dict[str, bool] = field(default_factory=dict)
     run_started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     workload_generation: int = 0
 
@@ -153,6 +153,7 @@ class FixtureRegistry(ContractRegistry):
         super().__init__()
         self.spec = ibi.Future("TEST")
         self.register_contract_spec(self.spec)
+        self._selectors[self.hash_contract(self.spec)] = DefaultSelector([self.spec])
 
     def contract_spec_key(self, contract):
         return self.hash_contract(self.spec)

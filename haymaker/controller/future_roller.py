@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import logging
 import asyncio
-import json
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import eventkit as ev  # type: ignore
@@ -26,13 +24,7 @@ from haymaker.components.execution.future_roll import (
     FutureRollExecutor,
     RollHolding,
 )
-from haymaker.components.execution.roll_policies import (
-    FutureRollPolicy,
-    PastToActiveRollPolicy,
-    RollDecision,
-)
 from haymaker.contract_selector import FutureSelector
-from haymaker.validators import aware_datetime, non_empty_string
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -54,30 +46,7 @@ class FutureRoller:
         self.book = controller.book
         self.executor: FutureRollExecutor | None = None
         self.completedEvent = ev.Event("futureRollCompleted")
-        self._policies: dict[tuple[str, str], FutureRollPolicy] = {}
-        self._default_policy = PastToActiveRollPolicy()
         self._checking = False
-
-    def register_policy(
-        self,
-        policy: FutureRollPolicy,
-        *,
-        signal_key: str | None = None,
-        model_name: str | None = None,
-    ) -> None:
-        """Configure one signal or contract execution model policy.
-
-        Register during graph construction. Automatic-roll signal opt-outs
-        still take precedence. Policy selection never changes accepted work.
-        """
-        if not isinstance(policy, FutureRollPolicy):
-            raise TypeError("policy must be a FutureRollPolicy")
-        if (signal_key is None) == (model_name is None):
-            raise ValueError("Supply exactly one of signal_key or model_name")
-        kind, value = (
-            ("signal", signal_key) if signal_key is not None else ("model", model_name)
-        )
-        self._policies[kind, non_empty_string(value, kind)] = policy
 
     def register_executor(
         self,
@@ -142,30 +111,25 @@ class FutureRoller:
             executor.recover(state)
         return True
 
-    def roll(self, *args: object, now: datetime | None = None) -> None:
-        """Check due rolls on the event loop, using the default or custom policy.
-
-        Controller already schedules one daily process-lifetime check. Custom
-        schedulers may call this method more often; do not add reconnect timers.
-        ``now`` is an optional aware check time for deterministic policies/tests.
-        In-flight work always resumes its persisted endpoints and stage.
-        """
+    def roll(self, *args: object) -> None:
+        """Discover past holdings after reconciliation on the current workload."""
         if (
             self._checking
+            or not self.book.auto_roll_futures
+            or self.controller.reset
+            or self.controller.zero
+            or self.controller.nuke
             or not self.controller.broker_ready
             or self.controller.roll_discovery_pending
         ):
             return
-        check_time = aware_datetime(now or datetime.now(timezone.utc), "now")
         self._checking = True
         try:
-            self._check(check_time.astimezone(timezone.utc))
+            self._check()
         finally:
             self._checking = False
 
-    def _check(self, now: datetime) -> None:
-        """Validate policy plans before initiating any newly discovered work."""
-
+    def _check(self) -> None:
         executor = self.executor
         if executor is None:
             if self.book.rolls.all(active_only=True):
@@ -177,23 +141,33 @@ class FutureRoller:
         if not holdings:
             log.debug("No futures positions require rolling.")
             return
-        grouped = self._due_holdings(holdings, now)
-        for series_key, by_contract in grouped.items():
+        registry = self.controller.contract_registry
+        for series_key, by_contract in self._holdings_by_series(holdings).items():
             current = self.book.rolls.for_series(series_key)
             if current is not None and current.stage is not FutureRollStage.COMPLETE:
                 continue
-            endpoints = max(
-                by_contract,
-                key=lambda pair: (
-                    pair[0].lastTradeDateOrContractMonth,
-                    pair[0].conId,
+            selector = registry.selector_for_series(series_key)
+            if not isinstance(selector, FutureSelector):
+                raise TypeError("Futures rolling requires a FutureSelector")
+            # Move one past expiry per operation. NEXT can already be held.
+            old_holdings = next(
+                (
+                    by_contract[w.contract.conId]
+                    for w in reversed(selector.past_contracts)
+                    if w.contract.conId in by_contract
                 ),
+                None,
             )
-            old_contract, new_contract = endpoints
-            if any(self.book.safety.for_contract(endpoint) for endpoint in endpoints):
+            if not old_holdings:
                 continue
-            planned = by_contract[endpoints]
-            old_holdings = [holding for holding, _ in planned]
+            old_contract = old_holdings[0].contract
+            new_contract = selector.active_contract
+            endpoints = old_contract, new_contract
+            if executor.mode is ExecutionMode.CONTRACT:
+                if self.book.manual_close_pending(old_contract):
+                    continue
+            elif any(self.book.safety.for_contract(endpoint) for endpoint in endpoints):
+                continue
             if not all(self._broker_quantity_matches(c) for c in endpoints):
                 log.info(
                     "Roll deferred pending position reconciliation for %s",
@@ -201,7 +175,7 @@ class FutureRoller:
                 )
                 self.controller.request_position_sync()
                 return
-            details = self.controller.contract_registry.get_details(new_contract)
+            details = registry.get_details(new_contract)
             if details is not None and not details.is_open():
                 log.warning(
                     "Replacement Future is closed; roll deferred for %s",
@@ -224,15 +198,6 @@ class FutureRoller:
                     str(exc),
                 )
                 continue
-            state = replace(
-                state,
-                occurrence_keys=tuple(
-                    key
-                    for holding, decision in planned
-                    for key in self._occurrence_keys(holding, decision)
-                ),
-                completed_occurrences=current.completed_occurrences if current else (),
-            )
             self.book.update_roll(state)
             log.warning(
                 "Rolling futures series %s from %s to %s",
@@ -242,24 +207,15 @@ class FutureRoller:
             )
             executor.advance(state)
 
-    def _due_holdings(
-        self, holdings: Sequence[RollHolding], now: datetime
-    ) -> dict[
-        str, dict[tuple[ibi.Future, ibi.Future], list[tuple[RollHolding, RollDecision]]]
-    ]:
-        """Group validated endpoints; never guess series membership from symbols."""
-        grouped: dict[
-            str,
-            dict[tuple[ibi.Future, ibi.Future], list[tuple[RollHolding, RollDecision]]],
-        ] = defaultdict(lambda: defaultdict(list))
+    def _holdings_by_series(
+        self, holdings: Sequence[RollHolding]
+    ) -> dict[str, dict[int, list[RollHolding]]]:
+        grouped: dict[str, dict[int, list[RollHolding]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
         for holding in holdings:
             try:
-                series_key = self.controller.contract_registry.series_key(
-                    holding.contract
-                )
-                selector = self.controller.contract_registry.selector_for_series(
-                    series_key
-                )
+                key = self.controller.contract_registry.series_key(holding.contract)
             except (KeyError, TypeError, ValueError) as exc:
                 log.critical(
                     "Cannot identify futures series for conId=%s: %s",
@@ -267,53 +223,8 @@ class FutureRoller:
                     exc,
                 )
                 continue
-            current = self.book.rolls.for_series(series_key)
-            if current is not None and current.stage is not FutureRollStage.COMPLETE:
-                continue
-            if not isinstance(selector, FutureSelector):
-                raise TypeError("Futures rolling requires a FutureSelector")
-            selector = replace(selector, today=now.replace(tzinfo=None))
-            identity = (
-                ("signal", holding.signal_key)
-                if holding.signal_key is not None
-                else ("model", holding.execution_model_name)
-            )
-            policy = self._policies.get(identity, self._default_policy)
-            decision = policy.plan(holding, selector, now=now)
-            if decision is None:
-                continue
-            if not isinstance(decision, RollDecision):
-                raise TypeError(
-                    "FutureRollPolicy.plan must return RollDecision or None"
-                )
-            keys = self._occurrence_keys(holding, decision)
-            if keys and current and keys[0] in current.completed_occurrences:
-                continue
-            if (
-                self.controller.contract_registry.series_key(decision.destination)
-                != series_key
-            ):
-                raise ValueError("Roll destination must belong to the holding's series")
-            if decision.destination.conId == holding.contract.conId:
-                raise ValueError("Roll destination must differ from the held Contract")
-            grouped[series_key][holding.contract, decision.destination].append(
-                (holding, decision)
-            )
+            grouped[key][holding.contract.conId].append(holding)
         return grouped
-
-    @staticmethod
-    def _occurrence_keys(
-        holding: RollHolding, decision: RollDecision
-    ) -> tuple[str, ...]:
-        """Mark replacement exposure too, preventing fixed-schedule cascades."""
-        if decision.occurrence is None:
-            return ()
-        if holding.signal_key is not None:
-            return (json.dumps(("signal", holding.signal_key, decision.occurrence)),)
-        return tuple(
-            json.dumps(("contract", con_id, decision.occurrence))
-            for con_id in (holding.contract.conId, decision.destination.conId)
-        )
 
     def _broker_quantity_matches(self, contract: ibi.Future) -> bool:
         return self.book.positions.filled_quantity(
@@ -346,11 +257,6 @@ class FutureRoller:
             new_contract=new_contract,
             participants=participants,
             stage=FutureRollStage.BLOCKED,
-            completed_occurrences=(
-                previous.completed_occurrences
-                if (previous := self.book.rolls.for_series(series_key)) is not None
-                else ()
-            ),
             failure_reason=reason,
             updated_at=datetime.now(timezone.utc),
         )
@@ -383,5 +289,5 @@ class FutureRoller:
     def __repr__(self) -> str:
         return (
             f"FutureRoller(executor={self.executor!r}, "
-            f"future_roll_policies={self.controller.future_roll_policies!r})"
+            f"auto_roll_futures={self.book.auto_roll_futures})"
         )
