@@ -8,7 +8,7 @@ import ib_insync as ibi
 from ... import misc
 from ...book import OrderInfo, RollParticipant, RollState, SignalPosition
 from ...book.rolls import ProtectionTerms, RollBrackets
-from ._exit_prices import _filter_exit_prices, _translate_exit_prices
+from ._exit_prices import _filter_exit_prices, _round_exit_prices
 
 
 def _zero_rejection(info: OrderInfo) -> bool:
@@ -41,10 +41,9 @@ def _replacement_order(
 ) -> ibi.Order:
     """Prepare a fresh exit from the instructions frozen before cancellation."""
     options = dict(_transfer_terms(info).options, ocaGroup=oca_group)
-    if tick is None:
-        _filter_exit_prices(options)
-        return ibi.Order(**options)
-    _translate_exit_prices(options, roll_price, tick)
+    _filter_exit_prices(options)
+    if tick is not None:
+        _round_exit_prices(options, tick, spread=roll_price)
     return ibi.Order(**options)
 
 

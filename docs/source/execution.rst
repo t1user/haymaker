@@ -568,8 +568,9 @@ signed quantity still held. Book retains the original entry basis and any
 superseding decision. A working GTC order can outlast the execution history
 available after reconnecting. For each working exit Haymaker subtracts its
 accounted fills from the order size. Check each sibling separately. A partial
-fill alone does not confirm that IB reduced the other order. Initial and
-restored exits round absolute prices to the Contract tick. Book keeps the
+fill alone does not confirm that IB reduced the other order. Haymaker
+rounds built-in exit levels to the nearest Contract tick. An exact tie
+uses the lower price, including for negative prices. Book keeps the
 unrounded weighted entry price.
 
 An unfinished roll handles its own exits. A full protective exit sets the
@@ -613,13 +614,18 @@ price and cumulative signed roll spread. If the original expiry has left
 the registry, the held Contract supplies the rounding tick. A converted
 position can have a valid stop but lack proof of its entry or roll spread.
 Haymaker leaves a surviving stop alone. If it cannot safely restore a
-required stop, reconciliation fails. A failed optional take-profit is
-reported and the stop stays in place.
+required stop, reconciliation fails.
 
-After a failure, check the broker position, working exits, quantities, OCA
-group and rejection message against the signal and position ID in Book.
-Resolve any discrepancy before resuming. A rejected replacement stays in
-Book for review so a restart cannot keep resubmitting it.
+If IB rejects a replacement take-profit, the working stop stays in place.
+Book retains the rejection for review and suppresses retries for that
+``position_id``, including after a restart or roll. Once the rejection is
+terminal with no fills or unresolved evidence, a regular CLOSE can join the
+stop's OCA group. A roll can transfer the holding and stop. A later OPEN
+on the same signal gets a new position ID and its own configured exits.
+
+Check the broker position, working exits, quantities, OCA group and rejection
+message against the signal and position ID in Book. Resolve any discrepancy
+before resuming. A failed cancellation cannot establish a rejection.
 
 With ``missing_brackets=remove``, required protection is checked against the
 position's contract, side, identity and remaining stop quantity. Optional
@@ -888,9 +894,16 @@ allows extended hours, use the following model.
 
 Omitting the option inherits the global value or the leg's default of
 ``True``. Legs control order type, side, quantity and calculated prices,
-distances and triggers. The model sets the OCA group. Restored and copied
-exits round translated absolute prices to the destination tick. Book retains
-the full spread.
+distances and triggers. The model sets the OCA group and type. Restored and
+copied exits round translated absolute prices to the destination tick. Book
+retains the full spread.
+
+For a :ref:`custom take-profit <custom-take-profit>`, supply tick-valid
+prices for fields Haymaker cannot interpret. Initial placement and restoration
+without a price adjustment preserve those fields. If the executor cannot
+translate a working exit to another expiry, it blocks the roll for review
+before cancelling any exits. Check the original holding and its working
+protection before intervening.
 
 At acceptance, the model copies the decision into ``SignalTarget.metadata``.
 Book stores it as ``target_metadata``. Each OPEN and CLOSE records that decision

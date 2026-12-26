@@ -18,7 +18,7 @@ from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
 from ...validators import finite_number, non_empty_string
 from ..messages import TargetIntent, PositionTarget, StandardOrderRole
-from ._exit_prices import _translate_exit_prices
+from ._exit_prices import _round_exit_prices
 from .future_roll import FutureRollExecutor
 from .models import ExecutionModel, _order_options
 
@@ -136,7 +136,8 @@ class AbstractBracketLeg(ABC):
         Returns:
             IB order fields including the exit action, order type, full
             remaining quantity and applicable prices. The model supplies
-            OCA membership and submits the order. See :ref:`signal-example`.
+            OCA membership and submits the order. See :ref:`signal-example`
+            and :ref:`custom-take-profit`.
         """
         ...
 
@@ -1058,14 +1059,9 @@ class BracketExecutionModel(ExecutionModel):
                 StandardOrderRole.TAKE_PROFIT,
             }:
                 continue
-            if (
-                info.is_restoration
-                and info.review_reason
-                and info.role == StandardOrderRole.TAKE_PROFIT
-            ):
+            if info.rejected_take_profit_restoration:
                 self._failed_take_profit = state.position_id
-                if info.terminal and not info.discrepancy and not info.execution_gap():
-                    continue
+                continue
             if info.discrepancy or info.review_reason or info.execution_gap():
                 raise RuntimeError(
                     info.review_reason or "Unresolved protective order evidence"
@@ -1079,8 +1075,10 @@ class BracketExecutionModel(ExecutionModel):
         profit = by_role.get(StandardOrderRole.TAKE_PROFIT)
         if stop and stop.trade.order.orderType not in STOP_TYPES:
             raise RuntimeError("Incompatible stop order type")
-        if profit and profit.trade.order.orderType != "LMT":
-            raise RuntimeError("Incompatible take-profit order type")
+        if profit:
+            submitted = profit.params.get("exit_options") or {}
+            if profit.trade.order.orderType != submitted.get("orderType", "LMT"):
+                raise RuntimeError("Incompatible take-profit order type")
         return stop, profit
 
     def _restore_leg(
@@ -1171,7 +1169,7 @@ class BracketExecutionModel(ExecutionModel):
                 raise RuntimeError("Held Contract minimum tick is unavailable")
             adjustment = saved.price_adjustment if restore else 0
             assert adjustment is not None
-            _translate_exit_prices(fields, adjustment, tick)
+            _round_exit_prices(fields, tick, spread=adjustment)
         if restore:
             if fields["orderType"] == "TRAIL":
                 fields.pop("trailStopPrice", None)

@@ -584,9 +584,10 @@ class OrderInfo(OrderAttribution):
     @property
     def unsettled(self) -> bool:
         """Whether broker activity or execution evidence still blocks new work."""
+        if self.review_reason:
+            return not self.rejected_take_profit_restoration
         return bool(
-            self.review_reason
-            or self.discrepancy
+            self.discrepancy
             or not self.terminal
             or self.pending_partial_entry
             or (self.pending_commissions and self.cancelled)
@@ -613,6 +614,24 @@ class OrderInfo(OrderAttribution):
             self.role in {"STOP_LOSS", "TAKE_PROFIT"}
             and self.params.get("restored_bracket") is True
             and "roll_state_key" not in self.params
+        )
+
+    @property
+    def rejected_take_profit_restoration(self) -> bool:
+        """Keep a confirmed zero-fill rejection for review without blocking exits.
+
+        Recheck execution evidence on every use. An unmatched commission can
+        indicate a missing fill even when IB reports zero executed quantity.
+        """
+        return (
+            self.role == "TAKE_PROFIT"
+            and self.is_restoration
+            and self.position_id is not None
+            and self.rejected
+            and self.trade.isDone()
+            and self.discrepancy is None
+            and not self.fills
+            and self.commission_status().wait is None
         )
 
     @property

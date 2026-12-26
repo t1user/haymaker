@@ -1018,6 +1018,26 @@ async def test_restore_rechecks_ownership_and_evidence(
     assert fresh.book.positions.for_signal("alpha").filled_quantity == 3
 
 
+async def test_fractional_tick_on_initial_and_restored_stop(entry_path, restart_entry):
+    runtime, broker, model, _ = entry_path
+    (entry,) = broker.submitted
+    tick = 0.015625
+    runtime.contract_registry.details[entry.contract].minTick = tick
+    model.stop = AdjustableTrailingStop(2, 1, 2)
+    await broker.fill(entry, price=100.015625)
+    stop = broker.submitted[1]
+    broker.confirm_cancel(stop)
+    fresh, session, controller, _ = restart_entry(runtime, broker, stop=model.stop)
+    controller.missing_brackets = "restore"
+    assert await controller.sync() is SyncOutcome.OK
+    assert fresh.book.protection.for_signal("alpha").entry_price == 100.015625
+    (replacement,) = session.submitted[3:]
+    for order in (stop.order, replacement.order):
+        assert order.triggerPrice == 110.015625
+        assert order.adjustedStopPrice == 90.015625
+        assert order.triggerPrice % tick == order.adjustedStopPrice % tick == 0
+
+
 @pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
 async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, role):
     runtime, broker, _, _ = entry_path
@@ -1036,14 +1056,65 @@ async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, r
         assert fresh.book.orders.by_id(4).review_reason
     finally:
         await fresh.book.close()
-    _, cold, restarted, _ = restart_entry(fresh, session)
+    restored, cold, restarted, model = restart_entry(fresh, session)
     restarted.missing_brackets = "restore"
     assert await restarted.sync() is (
         SyncOutcome.FAILED if role == "STOP_LOSS" else SyncOutcome.OK
     )
     assert len(cold.submitted) == 4
-    if role == "TAKE_PROFIT":
-        assert cold.openTrades()[0].order.orderType == "STP"
+    rejected = restored.book.orders.by_id(4)
+    assert rejected.review_reason and rejected.rejection_code == 201
+    if role == "STOP_LOSS":
+        assert restarted._trading_disabled
+        return
+
+    (stop,) = cold.openTrades()
+    assert stop.order.orderType == "STP" and stop.order.ocaGroup
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=stop.contract,
+            target_quantity=0,
+            intent=TargetIntent.CLOSE,
+        )
+    )
+    (close,) = cold.submitted[4:]
+    assert (close.contract, close.order.action, close.order.totalQuantity) == (
+        stop.contract,
+        "SELL",
+        3,
+    )
+    assert (close.order.ocaGroup, close.order.ocaType) == (
+        stop.order.ocaGroup,
+        stop.order.ocaType,
+    )
+    await cold.fill(close)
+    assert stop.orderStatus.status == ibi.OrderStatus.Cancelled
+    assert not cold.openTrades() and not cold.positions()
+    assert not restored.book.positions.by_contract()
+
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=stop.contract,
+            target_quantity=3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await cold.fill(cold.submitted[-1])
+    new_stop, profit = cold.openTrades()
+    assert profit.order.orderType == "LMT"
+    assert profit.order.ocaGroup == new_stop.order.ocaGroup != stop.order.ocaGroup
+    assert (
+        restored.book.positions.for_signal("alpha").position_id != rejected.position_id
+    )
+    cold.confirm_cancel(profit)
+    assert await restarted.sync() is SyncOutcome.OK
+    (replacement,) = cold.submitted[8:]
+    assert replacement.order.orderType == "LMT"
+    assert replacement.order.ocaGroup == new_stop.order.ocaGroup
+    assert restored.book.orders.by_id(4).review_reason == rejected.review_reason
 
 
 @pytest.mark.parametrize("fill_stop", [False, True])

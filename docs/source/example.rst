@@ -56,6 +56,44 @@ keeps that entry in September. The streamer keeps its own market hours.
 The model queues its calculation history before emitting a Signal.
 See :ref:`advanced-storage-configuration` for custom stores and audit references.
 
+.. _custom-take-profit:
+
+A custom take-profit
+--------------------
+
+Override :meth:`~haymaker.components.AbstractBracketLeg._order` to return
+IB order fields. This market-if-touched leg sets the trigger in
+``auxPrice``. For a long entry at 100 and an ATR of 5, a multiple of 4
+gives a sell trigger of 120.
+
+.. code-block:: python
+
+   from typing import Any
+
+   from haymaker.components import AbstractBracketLeg, BracketExecutionModel, FixedStop
+   from haymaker.misc import round_tick
+
+
+   class TouchedProfit(AbstractBracketLeg):
+       def _order(self, params: dict[str, Any]) -> dict[str, Any]:
+           trigger = params["price"] - params["direction"] * params["sl_points"]
+           return {
+               "action": params["reverseAction"],
+               "totalQuantity": params["amount"],
+               "orderType": "MIT",
+               "auxPrice": round_tick(trigger, params["min_tick"]),
+           }
+
+
+   model = BracketExecutionModel(
+       "alpha", stop=FixedStop(2), take_profit=TouchedProfit(4)
+   )
+
+The model supplies OCA membership and submits both exits. Haymaker cannot
+translate an MIT trigger during a futures roll. Use this example with
+user-managed expiries or close the position before the roll date.
+See :ref:`execution:Bracket execution`.
+
 .. _contract-example:
 
 Contract execution with a shared Portfolio

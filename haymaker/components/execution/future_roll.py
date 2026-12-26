@@ -29,6 +29,7 @@ from ...book import (
 )
 from ...validators import finite_number, non_empty_string
 from ..messages import StandardOrderRole
+from ._exit_prices import _exit_fields
 from ._roll_brackets import (
     _check_group,
     _transfer_terms,
@@ -1116,6 +1117,17 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _continue_cancellation(self, state: RollState) -> None:
         if not self._unchanged(state):
             return
+        # Check the whole group before the first cancellation, including when
+        # resuming a saved checkpoint. Flat participants need no replacements.
+        for key, group in state.brackets.items():
+            if not group.participant.filled_quantity:
+                continue
+            try:
+                for term in group.terms.values():
+                    _exit_fields(term.options, transfer=True)
+            except ValueError as exc:
+                self._block(state, f"Cannot transfer exits for {key}: {exc}")
+                return
         generation = self.controller.broker_generation
         for group in state.brackets.values():
             for order_id in group.pending:

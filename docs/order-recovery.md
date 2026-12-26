@@ -271,9 +271,9 @@ failure policy's priority over this request.
    on an OPEN needs that stop before it can cancel and transfer exits.
    A confirmed initial stop rejection disables trading. Keep the order and
    `execution_safety:current` across restart even under `ignore`.
-3. Call `future_roller.recover()`. Startup runs this pass before a regular
-   reset, so it can still resume roll work. If this mutates Book, obtain another
-   snapshot before continuing. Follow [roll sequencing](futures-rolling.md).
+3. Call `future_roller.recover()`. If this mutates Book, obtain another
+   snapshot before continuing. Follow [roll sequencing](futures-rolling.md)
+   and the [reset rules](#reset) during startup.
 4. Call `sync_brackets` for the configured missing-bracket policy. Recheck
    unsettled outcomes and changed holdings. Never treat missing evidence as
    permission to install another stop. See [model responsibilities](runtime-and-components.md#signal-positions-and-protection).
@@ -290,8 +290,11 @@ comparison during that adjustment.
   `Controller.execute_reset` and `execute_emergency_reset` delegate to `Reset`
   and `EmergencyReset`. Give cancellations a bounded grace period,
   then liquidate even if some cancellations are unconfirmed because
-  getting flat takes priority. Do not start a BAG from discovery or a
-  waiting roll while reset is in progress.
+  getting flat takes priority. Startup sync still rebinds orders and
+  accounts for executions. Both executors check `_can_advance()` before
+  a waiting roll can checkpoint a BAG, including on an adjustment callback.
+  Keep the reset check in the write confirmation too. A saved submission
+  intent without a verified order still requires review.
   Require each liquidation to finish with executions covering its submitted
   size. Keep its OrderInfo through the wait because a paid order can leave
   Book. Clear state only after all pre-reset orders are terminal and a fresh

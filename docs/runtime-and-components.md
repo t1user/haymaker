@@ -278,8 +278,10 @@ write nor a local submission confirms broker acceptance.
 - Build initial and restored brackets from held inputs. For `outsideRth`
   and `tif`, constructor values override global defaults and leg fallbacks,
   including explicit false. Preserve other generated fields and set the
-  shared OCA identity. Round absolute prices to the Contract tick for
-  initial, restored and rolled exits. Keep the unrounded basis in Book.
+  shared OCA identity. Use `round_tick` for known absolute levels. Keep the
+  unrounded entry basis in Book. Preserve custom fields on a fresh leg.
+  Check a surviving take-profit against the submitted `exit_options`.
+  Without saved options only a limit take-profit can pass this check.
 - After initial installation, `controller.missing_brackets` defaults to
   `ignore`. Only `restore` replaces lost configured legs. Leave compatible
   survivors in their OCA group. Confirm the stop and holding before adding
@@ -287,7 +289,15 @@ write nor a local submission confirms broker acceptance.
   absolute prices once by the cumulative roll spread. A fresh trail loses
   its broker-maintained level. Restart adjustments in their initial form.
   A failed required stop fails reconciliation. Keep a working stop if the
-  optional leg fails. Retain rejected replacements for offline review.
+  optional leg fails.
+- `OrderInfo.rejected_take_profit_restoration` identifies a terminal,
+  zero-fill rejection of an optional policy replacement. Recheck the
+  rejection code, role, position ID, discrepancy and execution evidence,
+  including unmatched commissions. `_incomplete_reason()` keeps the review
+  record resident. Restoration uses it to suppress retries on that position
+  across restarts and rolls. `unsettled_exits()` excludes it while the
+  evidence remains clear, so a close or roll uses only the surviving exits.
+  An uncertain cancellation or rejected required stop still blocks work.
 - An emergency close under `remove` reserves the holding until flat. Its
   final fill clears the target and protection without blocking a direction.
   A winning protective exit retains its direction block. An incomplete

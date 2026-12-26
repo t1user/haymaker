@@ -1,5 +1,7 @@
 """Applicable order prices for initial, restored and rolled exits."""
 
+from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 import ib_insync as ibi
@@ -20,8 +22,12 @@ _EXIT_PRICES = {
 }
 
 
-def _exit_fields(kind: str, adjustment: str) -> dict[str, bool]:
+def _exit_fields(options: Mapping[str, Any], *, transfer: bool) -> dict[str, bool]:
     """Map applicable fields to whether they are absolute price levels."""
+    kind = options["orderType"]
+    adjustment = options.get("adjustedOrderType")
+    if adjustment == "None":
+        adjustment = None
     fields = {}
     if kind in {"LMT", "STP LMT"}:
         fields["lmtPrice"] = True
@@ -29,6 +35,15 @@ def _exit_fields(kind: str, adjustment: str) -> dict[str, bool]:
         fields["auxPrice"] = True
     if kind in {"TRAIL", "FIX PEGGED"}:
         fields.update(trailStopPrice=True, auxPrice=False, trailingPercent=False)
+    if transfer:
+        if not fields:
+            raise ValueError(
+                f"Unsupported exit order type for price translation: {kind!r}"
+            )
+        if adjustment and adjustment not in {"STP", "STP LMT", "TRAIL"}:
+            raise ValueError(
+                f"Unsupported exit adjustment for price translation: {adjustment!r}"
+            )
     if kind == "STP LMT" or adjustment == "STP LMT":
         fields["lmtPriceOffset"] = False
     if adjustment:
@@ -40,20 +55,25 @@ def _exit_fields(kind: str, adjustment: str) -> dict[str, bool]:
     return fields
 
 
-def _filter_exit_prices(options: dict[str, Any]) -> dict[str, bool]:
+def _filter_exit_prices(options: dict[str, Any]) -> None:
+    """Validate copied instructions and discard inapplicable broker price fields."""
     if options.get("adjustedOrderType") in (None, "None"):
         options.pop("adjustedOrderType", None)
-    fields = _exit_fields(options["orderType"], options.get("adjustedOrderType", ""))
+    fields = _exit_fields(options, transfer=True)
     for name in _EXIT_PRICES - fields.keys():
         options.pop(name, None)
-    return fields
 
 
-def _translate_exit_prices(options: dict[str, Any], spread: float, tick: float) -> None:
-    """Translate only applicable absolute prices, including zero and negative levels."""
-    for name, absolute in _filter_exit_prices(options).items():
+def _round_exit_prices(
+    options: dict[str, Any], tick: float, *, spread: float = 0
+) -> None:
+    """Round absolute levels without removing fields supplied by a custom leg."""
+    for name, absolute in _exit_fields(options, transfer=bool(spread)).items():
         if (
             absolute
             and options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE
         ):
-            options[name] = misc.round_tick(options[name] + spread, tick)
+            level = options[name]
+            if spread:
+                level = Decimal(str(level)) + Decimal(str(spread))
+            options[name] = misc.round_tick(level, tick)

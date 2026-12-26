@@ -1203,6 +1203,12 @@ def test_roll_translates_only_absolute_exit_prices(
         assert getattr(new, name) == value
 
 
+def test_roll_rounds_the_translated_level_at_a_decimal_half_tick():
+    order = ibi.StopOrder("SELL", 1, stopPrice=0.1)
+    terms = ProtectionTerms(1, 0, ProtectionTerms.order_options(order), {})
+    assert _replacement_order(terms, 0.05, "new", 0.1).auxPrice == 0.1
+
+
 def test_adjusted_trail_uses_reported_distance_before_cancellation():
     # Fields observed on a FIX PEGGED order on 2026-06-15.
     order = ibi.Order(

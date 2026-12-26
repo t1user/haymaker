@@ -149,6 +149,31 @@ def test_order_info_persists_complete_trade_identifiers_and_fill(side, quantity)
     assert OrderInfo.decode(encoded).signed_total_quantity == quantity
 
 
+def test_restored_profit_rejection_requires_clear_execution_evidence():
+    """Only a confirmed, empty rejection can leave the operational exits."""
+    profit = trade(side="SELL")
+    profit.orderStatus.status = ibi.OrderStatus.Cancelled
+    info = order_info(
+        profit,
+        role="TAKE_PROFIT",
+        params={"restored_bracket": True},
+        rejection_code=201,
+        review_reason="Retain for review",
+    )
+    assert not info.unsettled
+    assert replace(info, rejection_code=None).unsettled
+    assert replace(info, role="STOP_LOSS").unsettled
+    assert replace(info, discrepancy={"orderId": info.orderId}).unsettled
+    assert replace(info, required_quantity=1).unsettled
+
+    item = fill(profit)
+    record = FillRecord.from_fill(profit, item)
+    assert replace(info, pending_commissions={item.execution.execId: record}).unsettled
+    assert replace(info, fills=(record,)).unsettled
+    profit.fills.append(item)
+    assert info.unsettled
+
+
 @pytest.mark.parametrize("problem", ["duplicate", "mismatched", "missing"])
 def test_decode_rejects_unproven_execution_identity(problem):
     entry = trade()

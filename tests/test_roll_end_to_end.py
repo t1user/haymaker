@@ -15,6 +15,7 @@ from signal_execution_harness import PositionBroker, settle_events
 from haymaker.async_wrappers import QueueProcessingError
 from haymaker.book import Book, FutureRollStage
 from haymaker.components import (
+    AbstractBracketLeg,
     BracketExecutionModel,
     ExecutionRouter,
     ExecutionRule,
@@ -1065,6 +1066,112 @@ async def test_waiting_roll_cannot_move_entry_without_initial_stop(
     assert await controller.sync() is SyncOutcome.FAILED
     assert [t.order.orderId for t in broker.submitted] == [entry.order.orderId]
     assert runtime.book.positions.filled_quantity(old) == 2
+
+
+async def test_roll_after_rejected_take_profit_restoration(
+    rolling, restart_runtime, state_saver
+):
+    def compose():
+        return BracketExecutionModel(
+            "alpha", stop=FixedStop(2), take_profit=TakeProfitAsStopMultiple(2, 2)
+        )
+
+    runtime, broker, controller, (old, active, _) = rolling
+    model = compose()
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    controller.sync_resync_delay = 0
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=ES,
+            target_quantity=3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    position_id = runtime.book.positions.for_signal("alpha").position_id
+    broker.confirm_cancel(broker.submitted[2])
+    controller.missing_brackets = "restore"
+    assert await controller.sync() is SyncOutcome.OK
+    (replacement,) = broker.submitted[3:]
+    assert replacement.order.orderType == "LMT"
+    broker.reject(replacement, 201)
+    assert await controller.sync() is SyncOutcome.OK
+
+    rolling = restart_runtime(rolling)
+    runtime, broker, controller, _ = rolling
+    controller.missing_brackets = "restore"
+    compose()
+    assert await controller.run() is SyncOutcome.OK
+    (stop,) = broker.openTrades()
+    assert stop.contract == old and stop.order.orderType == "STP"
+    assert len(broker.submitted) == 4
+    _roll(controller)
+    await settle_events()
+    (combo,) = _spreads(broker)
+    assert combo.order.action == "BUY" and combo.order.totalQuantity == 3
+    await broker.fill(combo, price=1.25)
+    assert await controller.sync() is SyncOutcome.OK
+    _check_endpoints(rolling, state_saver, 0, 3)
+    assert not runtime.book.rolls.for_signal("alpha")
+    assert runtime.book.positions.for_signal("alpha").position_id == position_id
+    assert stop.orderStatus.status == ibi.OrderStatus.Cancelled
+    (transferred,) = broker.openTrades()
+    assert transferred.contract == active
+    order = transferred.order
+    assert (order.orderType, order.action, order.totalQuantity, order.auxPrice) == (
+        "STP",
+        "SELL",
+        3,
+        91.25,
+    )
+    assert runtime.book.orders.by_id(4).review_reason
+    assert len(broker.submitted) == 6 and not controller._trading_disabled
+
+
+async def test_custom_take_profit_keeps_trigger_and_blocks_unsupported_roll(rolling):
+    class TouchedProfit(AbstractBracketLeg):
+        def _order(self, params):
+            return {
+                "action": params["reverseAction"],
+                "totalQuantity": params["amount"],
+                "orderType": "MIT",
+                "auxPrice": 120.0,
+            }
+
+    runtime, broker, controller, (old, _, _) = rolling
+    model = BracketExecutionModel(
+        "alpha", stop=FixedStop(2), take_profit=TouchedProfit(4)
+    )
+    model.onData(
+        PositionTarget(
+            signal_key="alpha",
+            contract=ES,
+            target_quantity=3,
+            intent=TargetIntent.OPEN,
+            metadata={"atr": 5},
+        )
+    )
+    await broker.fill(broker.submitted[0])
+    stop, profit = broker.openTrades()
+    assert (profit.order.orderType, profit.order.auxPrice) == ("MIT", 120.0)
+    assert profit.order.ocaGroup == stop.order.ocaGroup
+    assert profit.order.ocaType == stop.order.ocaType
+    broker.confirm_cancel(profit)
+    controller.missing_brackets = "restore"
+    controller.sync_resync_delay = 0
+    assert await controller.sync() is SyncOutcome.OK
+    (restored,) = broker.submitted[3:]
+    assert (restored.order.orderType, restored.order.auxPrice) == ("MIT", 120.0)
+    assert restored.order.ocaGroup == stop.order.ocaGroup
+    _roll(controller)
+    await settle_events()
+    roll = runtime.book.rolls.for_signal("alpha")
+    assert roll.stage is FutureRollStage.BLOCKED and "MIT" in roll.failure_reason
+    assert not broker.cancellations and len(broker.submitted) == 4
+    assert broker.openTrades() == [stop, restored]
+    assert runtime.book.positions.by_contract() == {old: 3}
 
 
 @pytest.mark.parametrize("spread, stop_price", [(1.32, 91.5), (-1.32, 89)])

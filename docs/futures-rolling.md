@@ -99,8 +99,14 @@ Keep unrelated holdings on both expiries.
 - Save old exit terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
   Release temporary state only on completion.
+- Check the captured order types and adjustments for the entire group before
+  the first cancellation, including on recovery. Skip translation checks for
+  flat participants whose exits only need cancellation. Block the roll if any
+  replacement needs an unsupported translation. Filter inapplicable broker
+  price fields only when copying instructions for a roll.
 - Add the signed spread once to absolute exit prices, including fixed
-  stop prices, triggers and any explicit trailing stop level. Keep distances
+  stop prices, triggers and any explicit trailing stop level. Add in decimal
+  arithmetic before rounding to the destination tick. Keep distances
   and offsets unchanged, including TRAIL `auxPrice`.
   Use only applicable prices. Zero and negative levels are valid. A TRAIL
   can expose a distance without its moving level. Preserve an explicit

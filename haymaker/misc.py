@@ -7,6 +7,7 @@ import random
 import string
 from collections import UserDict
 from dataclasses import fields
+from decimal import ROUND_HALF_DOWN, ROUND_HALF_UP, Decimal
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -140,12 +141,12 @@ class Counter:
 COUNTER = Counter()
 
 
-def round_tick(price: float, tick_size: float) -> float:
-    floor = price // tick_size
-    remainder = price % tick_size
-    if remainder > (tick_size / 2):
-        floor += 1
-    return round(floor * tick_size, 4)
+def round_tick(price: float | Decimal, tick_size: float) -> float:
+    """Round to the nearest tick, choosing the lower price on a tie."""
+    tick = Decimal(str(tick_size))
+    ticks = Decimal(str(price)) / tick
+    rounding = ROUND_HALF_DOWN if ticks >= 0 else ROUND_HALF_UP
+    return float(ticks.to_integral_value(rounding=rounding) * tick)
 
 
 def sign(x: float) -> Literal[-1, 0, 1]:

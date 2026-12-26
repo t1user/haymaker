@@ -308,9 +308,11 @@ A **reset** closes all open positions and cancels pending orders. Request it
 with ``--reset`` or ``controller.startup.reset``. Controller executes the reset
 through ``Controller.execute_reset()``. It waits briefly for cancellations,
 then attempts liquidation even if some cancellations remain unconfirmed.
-Startup runs reconciliation before the regular reset. An unfinished roll can
-resume during that comparison. Check pending roll orders and both expiries
-before relying on a reset to flatten positions.
+Startup reconciles orders and accounts for offline fills before liquidation.
+While reset is pending, neither discovery nor recovery submits a new roll
+order, even if an adjustment finished offline. Check both expiries for
+fills on a spread submitted before reset. An unverified submission still
+requires review.
 
 Controller clears Book only when all pre-reset orders are terminal, each
 required liquidation has finished with accounted executions covering its full

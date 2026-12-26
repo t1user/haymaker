@@ -11,6 +11,7 @@ from haymaker.misc import (
     contractAsTuple,
     format_timestamp,
     general_to_specific_contract_class,
+    round_tick,
     sign,
 )
 
@@ -43,6 +44,11 @@ def test_Counter_doesnt_duplicate_on_reinstantiation():
 )
 def test_sign_function(input: float | Literal[0] | Literal[5] | Literal[-10], expected):
     assert sign(input) == expected
+
+
+@pytest.mark.parametrize("price,expected", [(0.15, 0.1), (-0.15, -0.2), (-0.14, -0.1)])
+def test_round_tick_prefers_lower_price_at_half_tick(price, expected):
+    assert round_tick(price, 0.1) == expected
 
 
 @pytest.mark.parametrize(
