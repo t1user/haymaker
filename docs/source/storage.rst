@@ -228,7 +228,7 @@ change the broker's working size independently. Keep both quantities for
 review.
 
 Unfinished rolls retain their endpoints, participants, generation and
-submission evidence. Signal rolls also store the exit order IDs, accounted
+submission evidence. Signal rolls also store the bracket order IDs, accounted
 quantities and replacement options. See :ref:`execution:Interrupted rolls`.
 
 The ordered ``fills`` on each order identify the executions Book has

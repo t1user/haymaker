@@ -21,8 +21,8 @@ strategies, read the strategy project's instructions too. Use the
 - Before execution, routing or bracket work, read
   [model recovery](../../docs/runtime-and-components.md#execution-and-routing)
   and [accounting](../../docs/order-recovery.md). Use Controller for broker
-  work and Book for accounting. Do not overwrite held protection on acceptance.
-- For selection, roll orders, exits or roll recovery, follow
+  work and Book for accounting. Do not overwrite the held position's protection inputs on acceptance.
+- For selection, roll orders, brackets or roll recovery, follow
   [roll sequencing](../../docs/futures-rolling.md). Preserve reservations,
   confirmed writes, cancellation evidence and fresh endpoint comparisons.
   Discover rolls from holdings. Never change a decision to move an expiry.

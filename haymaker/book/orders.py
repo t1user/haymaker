@@ -505,7 +505,7 @@ class OrderInfo(OrderAttribution):
         if self.role == "UNKNOWN":
             return self.observed_quantity(trade) if quantity else 0.0
         total = abs(quantity)
-        if self.quantity_conflict(trade) and not self.protective_exit:
+        if self.quantity_conflict(trade) and not self.is_bracket:
             kind = "roll " if self.role == "ROLL" else ""
             raise OrderIdentityError(f"Changed {kind}order size or side")
         return self.observed_quantity(trade, submitted_size=total)
@@ -525,7 +525,8 @@ class OrderInfo(OrderAttribution):
         return True
 
     @property
-    def protective_exit(self) -> bool:
+    def is_bracket(self) -> bool:
+        """Identify a stop-loss or take-profit order by its Haymaker role."""
         return self.role in {"STOP_LOSS", "TAKE_PROFIT"}
 
     def broker_size(self, trade: ibi.Trade) -> float:
@@ -541,7 +542,7 @@ class OrderInfo(OrderAttribution):
         total = abs(quantity)
         action = "BUY" if quantity > 0 else "SELL"
         oca_reduction = (
-            (self.protective_exit or self.role == "CLOSE")
+            (self.is_bracket or self.role == "CLOSE")
             and order.ocaGroup
             and order.ocaGroup == self.trade.order.ocaGroup
             and order.ocaType in {2, 3}
@@ -618,7 +619,7 @@ class OrderInfo(OrderAttribution):
 
     @property
     def rejected_take_profit_restoration(self) -> bool:
-        """Keep a confirmed zero-fill rejection for review without blocking exits.
+        """Keep a confirmed zero-fill rejection for review without blocking a close or roll.
 
         Recheck execution evidence on every use. An unmatched commission can
         indicate a missing fill even when IB reports zero executed quantity.
@@ -804,7 +805,7 @@ class OrderInfo(OrderAttribution):
     @property
     def working_size(self) -> float:
         """Return the magnitude of the order including any observed OCA resize."""
-        if self.protective_exit or self.trade.order.ocaGroup:
+        if self.is_bracket or self.trade.order.ocaGroup:
             return self.trade.order.totalQuantity
         return abs(self.signed_total_quantity)
 
@@ -1255,13 +1256,13 @@ class OrderStore:
 
         return self._by_perm_id.get(perm_id)
 
-    def disputed_protection(self) -> OrderInfo | None:
-        """Find a working protective exit whose broker instruction needs review."""
+    def disputed_bracket(self) -> OrderInfo | None:
+        """Find a working bracket whose broker instruction needs review."""
         return next(
             (
                 info
                 for info in self.active()
-                if info.protective_exit and info.quantity_conflict(info.trade)
+                if info.is_bracket and info.quantity_conflict(info.trade)
             ),
             None,
         )
@@ -1309,12 +1310,12 @@ class OrderStore:
             active_only=True,
         )
 
-    def unsettled_exits(self, signal_key: str) -> tuple[OrderInfo, ...]:
-        """Include unresolved protective orders even after they stop working."""
+    def unsettled_brackets(self, signal_key: str) -> tuple[OrderInfo, ...]:
+        """Include unresolved brackets even after they stop working."""
         return tuple(
             info
             for info in self.query(signal_key=signal_key)
-            if info.role in {"STOP_LOSS", "TAKE_PROFIT"} and info.unsettled
+            if info.is_bracket and info.unsettled
         )
 
     def outstanding_adjustments(

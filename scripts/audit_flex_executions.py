@@ -107,7 +107,7 @@ def _order(row: Row, account: str) -> Row:
         size=str(order["totalQuantity"]),
         submitted_at=_instant(row["submitted_at"]),
         active=row["active"],
-        surviving_exit_ids=absence.get("surviving_exit_ids", []),
+        surviving_bracket_ids=absence.get("surviving_exit_ids", []),
     )
 
 

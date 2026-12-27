@@ -119,8 +119,8 @@ can duplicate work.
   recovery and account all known fills before withdrawing the matching
   decision. Persist settlement with that withdrawal so duplicate callbacks
   and reconciliation cannot repeat the alert. Keep a partial OPEN reserved
-  through reconciliation and protection.
-- When a protective fill closes a position, record the OCA outcome on a
+  through reconciliation and entry bracket installation.
+- When a bracket fill closes a position, record the OCA outcome on a
   pending zero-target CLOSE for that signal, position ID and group in the
   same Book operation. The winner can retire before the cancellation arrives.
   A reversal still requires the [cancellation alert](source/recovery.rst#unexpected-cancellations-and-rejections).
@@ -192,14 +192,14 @@ and a newer observation during final marker confirmation.
   executions stop trading for offline review, even with a matching broker net.
   Keep review evidence in `execution_safety:current` and a reason on the order
   where safe. Never use review evidence for deduplication or automatic correction.
-- Save MANUAL ownership, size and exit IDs at admission. Suspend convergence.
+- Save MANUAL ownership, size and bracket IDs at admission. Suspend convergence.
   Book flags a new competing execution while the close is pending. An earlier
   partial stop fill already reduced the holding. A cancelled remainder or
   shortfall requires review. The final fill sets a flat target except when
   another expiry of an automatic holding remains. In that case withdraw
   the decision. For signals clear protection inputs and preserve the
   direction block. After suspension let reconciliation cancel remaining
-  exits. Keep the reservation until confirmed
+  brackets. Keep the reservation until confirmed
   cancellations and a fresh comparison. Resume flat until a new target.
   Require cancellation confirmation for unknown orders too.
 
@@ -258,7 +258,7 @@ fail even under `correct`.
   reduction, reversal or ambiguous ownership.
 - `controller.position_mismatch_policy` is `fail` by default, with `correct`
   opting into inferred signal execution corrections. Enforce failure before order
-  shortcuts, roll advancement and protection recovery. Failed reconciliation
+  shortcuts, roll advancement and entry bracket recovery. Failed reconciliation
   skips strategy startup. The trading-disabled latch ends running strategy work
   and persists across reconnects. Keep genuine fill/commission accounting active.
   See [position mismatches and offline repair](source/recovery.rst#position-mismatches-and-offline-repair).
@@ -267,7 +267,7 @@ Validate the entire comparison before correcting. For an increase, Book
 records the new signed bracket total before Controller sends the amendment.
 Include prior executions in the total. Require the working remainder to
 cover the corrected holding, including after reconnect. For a flat
-correction, require explicit cancellation of each working exit. If a fill
+correction, require explicit cancellation of each working bracket. If a fill
 changes the holding while Controller waits, discard the comparison.
 Only after confirmation align the signal target and holding. Flattening
 clears position recovery inputs and retains the direction block. Never
@@ -280,9 +280,9 @@ failure policy's priority over this request.
 1. Finalize cancelled partial entries only with verified quantities. Wait
    for the shared writer and repeat the comparison if necessary. Release
    verified manual closes only after cancellation and fresh comparison.
-2. Call `recover_protection()` for missed initial protection. It skips work
+2. Call `recover_brackets()` for missed entry brackets. It skips work
    during reset, zero, emergency reset or disabled trading. A roll waiting
-   on an OPEN needs that stop before it can cancel and transfer exits.
+   on an OPEN needs that stop before it can cancel and transfer brackets.
    A confirmed initial stop rejection disables trading. Keep the order and
    `execution_safety:current` across restart even under `ignore`.
 3. Call `future_roller.recover()`. If this mutates Book, obtain another
@@ -337,7 +337,7 @@ comparison during that adjustment.
 `scripts/migrate_components_state.py` is standalone, dry-run by default, and
 writes only with explicit `--apply --source-stopped` and distinct source/fresh
 target database names. Select the actual legacy snapshot collection. Require
-reconciled, flushed, settled state. Only protective orders may remain active.
+reconciled, flushed, settled state. Only brackets may remain active.
 Preserve complete evidence, IB identifiers, signal/position attribution, honest
 timestamps and deterministic provenance. Validate Book restoration in memory
 with unfinished orders only. Stream archives in bounded batches. Use temporary

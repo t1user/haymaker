@@ -65,7 +65,7 @@ def position(atom_runtime_factory):
 
 
 async def test_entry_partial_fill_protection_and_commission_without_blotter(position):
-    """Observe independently accounted fills and full-fill-only protection."""
+    """Observe independently accounted fills and brackets installed after full entry."""
     runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
     await settle_events()
@@ -144,17 +144,17 @@ async def test_failed_reset_preserves_non_flat_broker_and_durable_book(
     assert recovered.orders.by_id(entry.order.orderId).fills
 
 
-@pytest.mark.parametrize("exit_index", [1, 2])
-async def test_protective_exit_oca_and_direction_block(position, exit_index):
-    """Both protective exits cancel their sibling and block same-side reentry."""
+@pytest.mark.parametrize("bracket_index", [1, 2])
+async def test_bracket_fill_oca_and_direction_block(position, bracket_index):
+    """Both brackets cancel their sibling and block same-side reentry."""
     runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
     await broker.fill(broker.submitted[0])
-    exit_trade = broker.submitted[exit_index]
-    await broker.fill_with_delayed_status(exit_trade, 1)
-    assert runtime.book.positions.filled_quantity(exit_trade.contract) == 1
+    bracket_trade = broker.submitted[bracket_index]
+    await broker.fill_with_delayed_status(bracket_trade, 1)
+    assert runtime.book.positions.filled_quantity(bracket_trade.contract) == 1
     assert runtime.book.positions._for_signal("alpha").blocked_direction is None
-    await broker.fill_with_delayed_status(exit_trade, 1)
+    await broker.fill_with_delayed_status(bracket_trade, 1)
     assert not broker.openTrades()
     assert not broker.positions()
     assert runtime.book.positions._for_signal("alpha").blocked_direction == 1
@@ -646,7 +646,7 @@ async def test_close_copies_surviving_oca(position, cancel):
     "field,value",
     [("ocaGroup", ""), ("ocaType", 0), ("action", "BUY"), ("totalQuantity", 1)],
 )
-async def test_incompatible_exit_blocks_regular_close(position, field, value):
+async def test_incompatible_bracket_blocks_regular_close(position, field, value):
     runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
     await broker.fill(broker.submitted[0])

@@ -14,7 +14,7 @@ from .persistence import PersistenceWriter, utc_now
 
 @dataclass(frozen=True)
 class ManualClose:
-    """Keep the original owner through the final fill and exit cancellations."""
+    """Keep the original owner through the final fill and bracket cancellations."""
 
     conId: int
     order_id: int
@@ -22,8 +22,21 @@ class ManualClose:
     position_id: str | None
     original_quantity: float
     account: str
-    exit_ids: tuple[int, ...]
+    bracket_ids: tuple[int, ...]
     flat: bool = False
+
+    def encode(self) -> dict[str, Any]:
+        """Serialize a pending close using the stored field names."""
+        data = asdict(self)
+        data["exit_ids"] = data.pop("bracket_ids")
+        return data
+
+    @classmethod
+    def decode(cls, data: Mapping[str, Any]) -> ManualClose:
+        """Restore a pending close and its recorded bracket IDs."""
+        fields = dict(data)
+        fields["bracket_ids"] = tuple(fields.pop("exit_ids"))
+        return cls(**fields)
 
 
 class ExecutionSafety:
@@ -54,7 +67,7 @@ class ExecutionSafety:
     def _restore(self, document: Mapping[str, Any]) -> None:
         self._review = document["review"]
         for raw in document["pending"]:
-            item = ManualClose(**{**raw, "exit_ids": tuple(raw["exit_ids"])})
+            item = ManualClose.decode(raw)
             if not item.conId or item.conId in self._pending or item.order_id >= 0:
                 raise ValueError("Invalid pending manual close")
             self._pending[item.conId] = item
@@ -67,7 +80,7 @@ class ExecutionSafety:
                 "state_key": "execution_safety:current",
                 "scope": "current",
                 "review": self._review,
-                "pending": [asdict(item) for item in self._pending.values()],
+                "pending": [item.encode() for item in self._pending.values()],
             },
         )
 

@@ -1455,9 +1455,7 @@ async def test_target_verification_uses_absolute_quantity(controller_runtime, ca
     "role",
     [StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT],
 )
-async def test_target_verification_does_not_wait_for_protective_orders(
-    controller_runtime, role
-):
+async def test_target_verification_does_not_wait_for_brackets(controller_runtime, role):
     runtime, controller, _ = controller_runtime
     target = PositionTarget(
         contract=contract(),

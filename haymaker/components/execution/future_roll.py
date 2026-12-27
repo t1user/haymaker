@@ -16,8 +16,8 @@ import eventkit as ev  # type: ignore
 import ib_insync as ibi
 
 from ...book.orders import OrderIdentityError
-from ...book.positions import STOP_TYPES, compatible_exits, exit_covers_position
-from ...book.rolls import ProtectionTerms, RollBrackets
+from ...book.positions import STOP_TYPES, compatible_brackets, bracket_covers_position
+from ...book.rolls import BracketTerms, RollBrackets
 from ...async_wrappers import create_background_task
 from ...enums import ExecutionMode
 from ...book import (
@@ -29,7 +29,7 @@ from ...book import (
 )
 from ...validators import finite_number, non_empty_string
 from ..messages import StandardOrderRole
-from ._exit_prices import _exit_fields
+from ._bracket_prices import _bracket_price_fields
 from ._roll_brackets import (
     _check_group,
     _transfer_terms,
@@ -506,7 +506,7 @@ class ContractFutureRollExecutor(FutureRollExecutor):
 
 
 class SignalFutureRollExecutor(FutureRollExecutor):
-    """Roll signal execution positions and reinstall critical protection serially.
+    """Roll signal execution positions and transfer their brackets serially.
 
     Args:
         name: Stable recovery identity. The class name is used when omitted.
@@ -516,8 +516,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     use its weighted price. A nonempty zero-net group uses one observed price.
     Each signal retains its own quantity and ``position_id``.
     Confirm cancellation before moving each holding. Copy only its working
-    exits, with the stop first when both exist. Controller applies policy
-    for missing protection after the entire roll completes. A proven rejection
+    brackets, with the stop first when both exist. Controller applies policy
+    for missing brackets after the entire roll completes. A proven rejection
     leaves a missing leg. Pending submissions wait for broker evidence.
     """
 
@@ -596,7 +596,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         if state.stage is FutureRollStage.LOADING_REFERENCE_PRICE:
             self._request_reference_price(state)
             return
-        if state.stage is FutureRollStage.CANCELLING_PROTECTION:
+        if state.stage is FutureRollStage.CANCELLING_BRACKETS:
             self._continue_cancellation(state)
             return
         if state.stage not in {
@@ -688,24 +688,25 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             pending.append(
                 replace(participant, filled_quantity=position.filled_quantity)
             )
-        # A partial exit and its sibling's resize are separate observations.
+        # A partial bracket fill and its sibling's resize are separate observations.
         # Leave both orders in place until their working quantities agree.
         for member in pending:
-            exits = self.book.orders.unsettled_exits(member.signal_key or "")
+            brackets = self.book.orders.unsettled_brackets(member.signal_key or "")
             resizing = (
                 member.filled_quantity
-                and any(i.fills for i in exits)
+                and any(i.fills for i in brackets)
                 and any(
-                    i.signed_working_quantity != -member.filled_quantity for i in exits
+                    i.signed_working_quantity != -member.filled_quantity
+                    for i in brackets
                 )
             )
             if not resizing and not any(
                 i.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
-                for i in exits
+                for i in brackets
             ):
                 continue
             waiting = self._waiting(state)
-            for info in exits:
+            for info in brackets:
                 self._listen(info, waiting)
             self._wait(waiting)
             return None
@@ -732,14 +733,14 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         key = position.signal_key
         protection = self.book.protection.for_signal(key)
         if protection and not protection.stop_installed:
-            self.controller.recover_protection(only=key)
+            self.controller.recover_brackets(only=key)
         stops = self.book.orders.active(
             signal_key=key, role=StandardOrderRole.STOP_LOSS
         )
         if len(stops) == 1:
             stop = stops[0]
             if (
-                exit_covers_position(position, stop)
+                bracket_covers_position(position, stop)
                 and stop.trade.order.orderType in STOP_TYPES
                 and self.book.positions.for_signal(key) == position
             ):
@@ -850,7 +851,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
     def _detach(self, state: RollState) -> None:
         if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
             for member in state.participants:
-                for info in self.book.orders.unsettled_exits(member.signal_key or ""):
+                for info in self.book.orders.unsettled_brackets(
+                    member.signal_key or ""
+                ):
                     self.book.unbind_order_events(info.orderId, id(self))
         super()._detach(state)
 
@@ -909,7 +912,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         return details.minTick
 
     def _broker_orders_known(self, state: RollState) -> bool:
-        """A position comparison cannot detect an extra working exit."""
+        """A position comparison cannot detect unrecognized working orders."""
         for trade in self.controller.ib.openTrades():
             if trade.contract not in (state.old_contract, state.new_contract):
                 continue
@@ -958,44 +961,45 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         for member in state.participants:
             key = member.signal_key or ""
             position = self.book.positions.for_signal(key)
-            exits = self.book.orders.unsettled_exits(key)
+            brackets = self.book.orders.unsettled_brackets(key)
             if not member.filled_quantity:
-                if not exits:
+                if not brackets:
                     continue
-                if len({info.role for info in exits}) != len(exits):
+                if len({info.role for info in brackets}) != len(brackets):
                     self._block(
-                        state, f"Ambiguous old exits for flat participant {key}"
+                        state, f"Ambiguous old brackets for flat participant {key}"
                     )
                     return
             elif (
                 not position
                 or not self._held(member, state.old_contract)
-                or not compatible_exits(position, exits)
+                or not compatible_brackets(position, brackets)
                 or any(
                     info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}
-                    for info in exits
+                    for info in brackets
                 )
             ):
-                self._block(state, "Ambiguous old roll protection or changed holding")
+                self._block(state, "Ambiguous old brackets or changed holding")
                 return
             try:
                 terms = {
-                    info.role: _transfer_terms(ProtectionTerms.capture(info))
-                    for info in exits
+                    info.role: _transfer_terms(BracketTerms.capture(info))
+                    for info in brackets
                 }
             except ValueError as exc:
-                self._block(state, f"Cannot transfer exits for {key}: {exc}")
+                self._block(state, f"Cannot transfer brackets for {key}: {exc}")
                 return
             groups[key] = RollBrackets(
-                member, state.generation, terms, tuple(info.orderId for info in exits)
+                member,
+                state.generation,
+                terms,
+                tuple(info.orderId for info in brackets),
             )
         if not groups:
             self._complete(state)
             return
         self._checkpoint_brackets(
-            replace(
-                state, brackets=groups, stage=FutureRollStage.CANCELLING_PROTECTION
-            ),
+            replace(state, brackets=groups, stage=FutureRollStage.CANCELLING_BRACKETS),
             self._continue_cancellation,
         )
 
@@ -1023,7 +1027,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 # the write. Only cancellation is safe to resume from that state.
                 if self._safe(current) and (
                     current is state
-                    or current.stage is FutureRollStage.CANCELLING_PROTECTION
+                    or current.stage is FutureRollStage.CANCELLING_BRACKETS
                 ):
                     action(current)
             except Exception as exc:
@@ -1048,10 +1052,10 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 or (p.filled_quantity and not group)
                 or any(
                     not group or info.orderId not in group.pending
-                    for info in self.book.orders.unsettled_exits(key)
+                    for info in self.book.orders.unsettled_brackets(key)
                 )
             ):
-                self._block(state, "Frozen roll holding or protection changed")
+                self._block(state, "Frozen roll holding or brackets changed")
                 return False
             if not group:
                 continue
@@ -1059,7 +1063,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 info = self.book.orders.by_id(term.order_id)
                 if (
                     not info
-                    or not state._matches_old_exit(info)
+                    or not state._matches_old_bracket(info)
                     or (
                         info.trade.orderStatus.status
                         not in {"Submitted", "PreSubmitted", "PendingCancel"}
@@ -1067,7 +1071,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         else not info.cancelled
                     )
                 ):
-                    self._block(state, "Old protection cancellation is unconfirmed")
+                    self._block(state, "Old bracket cancellation is unconfirmed")
                     return False
         return True
 
@@ -1124,9 +1128,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 continue
             try:
                 for term in group.terms.values():
-                    _exit_fields(term.options, transfer=True)
+                    _bracket_price_fields(term.options, transfer=True)
             except ValueError as exc:
-                self._block(state, f"Cannot transfer exits for {key}: {exc}")
+                self._block(state, f"Cannot transfer brackets for {key}: {exc}")
                 return
         generation = self.controller.broker_generation
         for group in state.brackets.values():
@@ -1223,7 +1227,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             except ValueError as exc:
                 self._block(state, str(exc))
                 return
-            state = state._with_exits(replace(state._current_exits, transferred=True))
+            state = state._with_brackets(
+                replace(state._current_brackets, transferred=True)
+            )
         self.advance(
             self.book.update_roll(
                 replace(state, participant_index=state.participant_index + 1)
@@ -1251,7 +1257,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     or (restoring and not self._zero_rejection_for(state))
                     or any(
                         t.orderId not in state.brackets[key].replacements.values()
-                        for t in self.book.orders.unsettled_exits(key)
+                        for t in self.book.orders.unsettled_brackets(key)
                     )
                 ):
                     self._block(
@@ -1305,7 +1311,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         if not state._cancelled() or any(
             not (original := self.book.orders.by_id(term.order_id))
-            or not state._matches_old_exit(original)
+            or not state._matches_old_bracket(original)
             or not original.cancelled
             for group in state.brackets.values()
             for term in group.terms.values()
@@ -1314,15 +1320,15 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             return
         generation = self.controller.broker_generation
         waiting = False
-        exit_filled = False
+        bracket_filled = False
         for member in state.participants:
             key = member.signal_key or ""
             if not member.filled_quantity:
                 if not self._held(
                     member, state.old_contract
-                ) or self.book.orders.unsettled_exits(key):
+                ) or self.book.orders.unsettled_brackets(key):
                     self._block(
-                        state, f"Flat roll participant or exits changed for {key}"
+                        state, f"Flat roll participant or brackets changed for {key}"
                     )
                     return
                 continue
@@ -1332,9 +1338,9 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 return
             if any(
                 info.orderId not in group.replacements.values()
-                for info in self.book.orders.unsettled_exits(key)
+                for info in self.book.orders.unsettled_brackets(key)
             ):
-                self._block(state, f"Competing roll exits for {key}")
+                self._block(state, f"Competing roll brackets for {key}")
                 return
             evidence = {
                 order_id: info
@@ -1352,7 +1358,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 self._block(state, outcome.reason)
                 return
             for info in evidence.values():
-                exit_filled |= bool(info.fills)
+                bracket_filled |= bool(info.fills)
                 self._listen(info, state)
             if outcome.cancel_id is not None:
                 self.controller.cancel(evidence[outcome.cancel_id].trade)
@@ -1369,8 +1375,8 @@ class SignalFutureRollExecutor(FutureRollExecutor):
             )
         elif restoring:
             reason = (
-                "BAG rejected, restored exit filled, remaining brackets verified"
-                if exit_filled
+                "BAG rejected, restored bracket filled, remaining brackets verified"
+                if bracket_filled
                 else "BAG rejected, original brackets restored"
             )
             self._block(state, reason)

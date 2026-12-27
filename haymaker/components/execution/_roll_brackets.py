@@ -1,4 +1,4 @@
-"""Construct and verify one participant's roll exits using supplied evidence."""
+"""Construct and verify one participant's roll brackets using supplied evidence."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -7,15 +7,15 @@ import ib_insync as ibi
 
 from ... import misc
 from ...book import OrderInfo, RollParticipant, RollState, SignalPosition
-from ...book.rolls import ProtectionTerms, RollBrackets
-from ._exit_prices import _filter_exit_prices, _round_exit_prices
+from ...book.rolls import BracketTerms, RollBrackets
+from ._bracket_prices import _filter_bracket_prices, _round_bracket_prices
 
 
 def _zero_rejection(info: OrderInfo) -> bool:
     return info.rejected and not info.fills and not info.unsettled
 
 
-def _transfer_terms(term: ProtectionTerms) -> ProtectionTerms:
+def _transfer_terms(term: BracketTerms) -> BracketTerms:
     """Resolve the distance of an adjusted IB trail before cancelling it."""
     if term.options.get("orderType") != "FIX PEGGED":
         return term
@@ -29,21 +29,21 @@ def _transfer_terms(term: ProtectionTerms) -> ProtectionTerms:
         amount = misc.round_tick(multiple * params["sl_points"], params["min_tick"])
     options.update(orderType="TRAIL", auxPrice=amount)
     options.pop("adjustedOrderType", None)
-    _filter_exit_prices(options)
+    _filter_bracket_prices(options)
     return replace(term, options=options)
 
 
 def _replacement_order(
-    info: ProtectionTerms,
+    info: BracketTerms,
     roll_price: float,
     oca_group: str,
     tick: float | None,
 ) -> ibi.Order:
-    """Prepare a fresh exit from the instructions frozen before cancellation."""
+    """Prepare a fresh bracket from the instructions frozen before cancellation."""
     options = dict(_transfer_terms(info).options, ocaGroup=oca_group)
-    _filter_exit_prices(options)
+    _filter_bracket_prices(options)
     if tick is not None:
-        _round_exit_prices(options, tick, spread=roll_price)
+        _round_bracket_prices(options, tick, spread=roll_price)
     return ibi.Order(**options)
 
 
@@ -103,7 +103,7 @@ def _check_group(
         ):
             remaining = {i.orderId: i.signed_working_quantity for i in orders}
             return _GroupDecision(
-                reason=f"Partial or conflicting exit for {key}, check excess working quantities {remaining}"
+                reason=f"Partial or conflicting bracket for {key}, check excess working quantities {remaining}"
             )
     elif not _holding_matches(group.participant, contract, position, adjusting):
         return _GroupDecision(reason=f"Holding changed for {key}")

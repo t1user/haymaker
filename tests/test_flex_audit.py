@@ -225,7 +225,7 @@ def test_mbt_legacy_mapping_is_only_attribution(tmp_path):
     )
     items, summary = run(tmp_path, orders, *rows, mappings=[mapping])
     assert summary["counts"] == {"operator_attribution": 2}
-    assert items[0]["mapping"]["order"]["surviving_exit_ids"] == [81114]
+    assert items[0]["mapping"]["order"]["surviving_bracket_ids"] == [81114]
     for change in (
         dict(exec_ids=["a"]),
         dict(order_id=81114),

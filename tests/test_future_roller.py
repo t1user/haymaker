@@ -18,7 +18,7 @@ from haymaker.components.execution._roll_brackets import (
     _transfer_terms,
 )
 from haymaker.enums import ExecutionMode
-from haymaker.book.rolls import ProtectionTerms, RollBrackets
+from haymaker.book.rolls import BracketTerms, RollBrackets
 from haymaker.book import (
     Book,
     FutureRollStage,
@@ -692,7 +692,7 @@ def test_signal_roll_reinstalls_stop_before_completion(book):
     assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
 
 
-def test_signal_roll_recovers_protection_cancellation_stage(book):
+def test_signal_roll_recovers_bracket_cancellation_stage(book):
     old = future(1, "NGQ26")
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
@@ -720,7 +720,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
                     filled_quantity=-1,
                 ),
             ),
-            stage=FutureRollStage.CANCELLING_PROTECTION,
+            stage=FutureRollStage.CANCELLING_BRACKETS,
             generation="generation",
             brackets={
                 "beta": RollBrackets(
@@ -743,7 +743,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
                     ),
                     "generation",
                     {
-                        "STOP_LOSS": ProtectionTerms.capture(
+                        "STOP_LOSS": BracketTerms.capture(
                             book.orders.by_id(old_stop.order.orderId)
                         )
                     },
@@ -773,7 +773,7 @@ def test_signal_roll_recovers_protection_cancellation_stage(book):
     assert len(replacement) == 1
 
 
-def test_established_signal_roll_without_exits(book):
+def test_established_signal_roll_without_brackets(book):
     old = future(1, "NGQ26")
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
@@ -1169,7 +1169,7 @@ async def test_signed_roll_movements_with_unrelated_holder(
         ),
     ],
 )
-def test_roll_translates_only_absolute_exit_prices(
+def test_roll_translates_only_absolute_bracket_prices(
     side, spread, kind, levels, unchanged
 ):
     original = ibi.Order(
@@ -1185,10 +1185,10 @@ def test_roll_translates_only_absolute_exit_prices(
         **levels,
         **unchanged,
     )
-    terms = ProtectionTerms(
+    terms = BracketTerms(
         10,
         0,
-        ProtectionTerms.order_options(original),
+        BracketTerms.order_options(original),
         {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25},
     )
     new = _replacement_order(terms, spread, "new", 0.25)
@@ -1205,7 +1205,7 @@ def test_roll_translates_only_absolute_exit_prices(
 
 def test_roll_rounds_the_translated_level_at_a_decimal_half_tick():
     order = ibi.StopOrder("SELL", 1, stopPrice=0.1)
-    terms = ProtectionTerms(1, 0, ProtectionTerms.order_options(order), {})
+    terms = BracketTerms(1, 0, BracketTerms.order_options(order), {})
     assert _replacement_order(terms, 0.05, "new", 0.1).auxPrice == 0.1
 
 
@@ -1223,7 +1223,7 @@ def test_adjusted_trail_uses_reported_distance_before_cancellation():
         adjustedStopPrice=29777.25,
         adjustedTrailingAmount=532.25,
     )
-    info = ProtectionTerms(1, 0, ProtectionTerms.order_options(order), {})
+    info = BracketTerms(1, 0, BracketTerms.order_options(order), {})
     terms = _transfer_terms(info)
     replacement = _replacement_order(terms, 1.25, "fresh", 0.25)
     assert replacement.orderType == "TRAIL" and replacement.auxPrice == 532.25
@@ -1403,11 +1403,11 @@ def test_previous_trail_checkpoint_preserves_only_applicable_prices():
         trailStopPrice=25924,
         adjustedOrderType="None",
     )
-    terms = ProtectionTerms.decode({"order": ibi.util.tree(order), "params": {}})
+    terms = BracketTerms.decode({"order": ibi.util.tree(order), "params": {}})
     assert terms.order_id == 11 and terms.executed_quantity == 0
     assert "order" not in terms.encode()
     replacement = _replacement_order(
-        ProtectionTerms.decode(terms.encode()), 1, "new", 0.25
+        BracketTerms.decode(terms.encode()), 1, "new", 0.25
     )
     assert replacement.orderId == 0 and replacement.ocaGroup == "new"
     assert replacement.trailStopPrice == 25925 and replacement.auxPrice == 125

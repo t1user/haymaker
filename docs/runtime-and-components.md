@@ -165,7 +165,7 @@ even if a completion event was missed.
   Attach Trade listeners with `book.bind_order_events`. Book disconnects them
   on rebind and confirmed termination. Use current state for deferred work
   when a completed order has already left Book. A recovered Flex execution
-  does not emit a Trade event. Recover protection and convergence from
+  does not emit a Trade event. Recover entry brackets and resume convergence from
   reconciled Book state even when the original Trade still says Submitted.
 - Use `book.orders.outstanding_adjustments` to reserve a target through
   unconfirmed cancellation and missing execution details. Fees and write
@@ -214,8 +214,8 @@ position's stop could change risk before a reversal has even closed.
   `position_id`. Hold `contract/protection_inputs` separately from pending
   `target_contract/target_protection_inputs`. Target acceptance cannot overwrite
   a holding. Reject non-zero same-side resizing.
-- After a partial protective exit, converge on the remainder saved by Book.
-  Use `OrderInfo.signed_working_quantity` for exit coverage. It subtracts
+- After a partial bracket fill, converge on the remainder saved by Book.
+  Use `OrderInfo.signed_working_quantity` for bracket coverage. It subtracts
   normalized executions from the working order size, including observed
   OCA reductions. A rebound Trade can lack earlier fills. Never infer a
   sibling resize from another order's execution or from status remaining.
@@ -228,15 +228,15 @@ position's stop could change risk before a reversal has even closed.
   `target_metadata` and copy it to OPEN and CLOSE `params["metadata"]`.
   CLOSE uses the held position's validated protection inputs even when the
   accepted decision requests a reversal. Preserve its timestamp and metadata
-  through the flat interval. Protective and manual exits have their own roles.
-- Check `book.safety` before accepting targets, converging, installing initial
-  protection or starting a roll for a pending manual close. Controller releases
+  through the flat interval. Brackets and manual closes use their own roles.
+- Check `book.safety` before accepting targets, converging, installing entry
+  brackets or starting a roll for a pending manual close. Controller releases
   the holding after verifying cancellations and broker quantity. Respect
   the same target reservation during a manual close.
-- On a partial protective exit, reduce a satisfied target with its holding
-  in the fill operation. Preserve other decisions and skip exits captured
-  by unfinished rolls. A full protective exit clears the target and blocks
-  the exited direction.
+- On a partial bracket fill, reduce a satisfied target with its holding
+  in the fill operation. Preserve other decisions and skip brackets captured
+  by unfinished rolls. A bracket fill that flattens the position clears the target and
+  blocks re-entry in that direction.
 - Reserve a cancelled partial signal OPEN until immediate reconciliation
   verifies its executions and fresh broker net. Save `partial_entry_finalized`
   with the held entry basis. Apply the [cancellation rule](order-recovery.md#callback-order).
@@ -247,19 +247,21 @@ position's stop could change risk before a reversal has even closed.
 ### First installation
 
 A saved basis survives entry retirement. The registration write distinguishes
-a missed first installation from a later loss of protection. Neither the
+a missed first installation from a later loss of a bracket. Neither the
 write nor a local submission confirms broker acceptance.
 
 - Protect a full OPEN after broker completion and accounting. For a cancelled
   partial OPEN, wait for reconciliation and the saved entry basis before
-  installing protection.
+  installing the entry brackets.
   Accept newer targets while the entry write is pending. Check
   `book.signal_deferred(signal_key)` before convergence, even after OPEN
-  eviction. Protect the actual holding before resuming a newer target or waiting roll.
-  The stop-loss is required. The take-profit is optional. Regular closes join the protective orders' OCA group
-  so IB cancels the other exits when one fills.
+  eviction. Install brackets for the actual holding before resuming a newer target or
+  waiting roll.
+  The stop-loss is required. The take-profit is optional. Regular closes join
+  the brackets' OCA group, so IB cancels the remaining orders in the group
+  when an order fills.
   Copy both group and type from verified survivors. Reject unresolved,
-  duplicate or incompatible exits before closing.
+  duplicate or incompatible brackets before closing.
 - Book saves the signed entry size, concrete Contract and weighted price in
   ProtectionState with the final normalized OPEN fill. Registering the initial
   stop sets stop_installed in the same operation.
@@ -297,21 +299,21 @@ write nor a local submission confirms broker acceptance.
   rejection code, role, position ID, discrepancy and execution evidence,
   including unmatched commissions. `_incomplete_reason()` keeps the review
   record resident. Restoration uses it to suppress retries on that position
-  across restarts and rolls. `unsettled_exits()` excludes it while the
-  evidence remains clear, so a close or roll uses only the surviving exits.
+  across restarts and rolls. `unsettled_brackets()` excludes it while the
+  evidence remains clear, so a close or roll uses only the surviving brackets.
   The retained rejection alone does not require the old expiry to remain
   qualified at startup.
   An uncertain cancellation or rejected required stop still blocks work.
 - An emergency close under `remove` reserves the holding until flat. Its
   final fill clears the target and protection without blocking a direction.
-  A winning protective exit retains its direction block. An incomplete
+  A winning bracket retains its direction block. An incomplete
   emergency close fails reconciliation and requires review.
 - Order options follow built-in fallback < global defaults < model constructor.
   StandardOrderRole values are conventions. Custom strings remain valid.
 
-For operator actions see [missing brackets](source/execution.rst#initial-and-missing-protection).
+For operator actions see [missing brackets](source/execution.rst#initial-and-missing-brackets).
 Verify with `tests/test_bracket_recovery.py` and `tests/test_bracket_execution.py`.
-During an unfinished roll use [the captured exits](futures-rolling.md#exit-transfer).
+During an unfinished roll use [the captured brackets](futures-rolling.md#bracket-transfer).
 
 ## Market data, persistence and timeouts
 

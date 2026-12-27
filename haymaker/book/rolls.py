@@ -125,7 +125,7 @@ def roll_movements(
 class FutureRollStage(StrEnum):
     """Record durable progress through one recoverable futures-series roll.
 
-    Values describe broker work as well as bracket-protection replacement.
+    Values describe broker work as well as bracket replacement.
     ``BLOCKED`` is intentionally durable and requires operator review;
     ``COMPLETE`` is the only state excluded from active recovery.
     """
@@ -136,7 +136,7 @@ class FutureRollStage(StrEnum):
     ROLL_ORDER_ACTIVE = "ROLL_ORDER_ACTIVE"
     ROLL_FILLED = "ROLL_FILLED"
     LOADING_REFERENCE_PRICE = "LOADING_REFERENCE_PRICE"
-    CANCELLING_PROTECTION = "CANCELLING_PROTECTION"
+    CANCELLING_BRACKETS = "CANCELLING_PROTECTION"  # Persisted value.
     RESTORING = "RESTORING"
     CONFIRMING = "CONFIRMING"
     COMPLETE = "COMPLETE"
@@ -207,8 +207,8 @@ class RollParticipant:
 
 
 @dataclass(frozen=True)
-class ProtectionTerms:
-    """One old exit's identity, accounted baseline and replacement inputs."""
+class BracketTerms:
+    """One old bracket's identity, accounted baseline and replacement inputs."""
 
     order_id: int
     executed_quantity: float
@@ -217,7 +217,7 @@ class ProtectionTerms:
 
     @staticmethod
     def order_options(order: ibi.Order) -> dict[str, Any]:
-        """Retain local exit instructions without identity or transmission fields."""
+        """Retain local bracket instructions without identity or transmission fields."""
         options = ibi.util.dataclassNonDefaults(order)
         for key in (
             "orderId",
@@ -235,7 +235,7 @@ class ProtectionTerms:
         return options
 
     @classmethod
-    def capture(cls, info: OrderInfo) -> ProtectionTerms:
+    def capture(cls, info: OrderInfo) -> BracketTerms:
         params = dict(info.params)
         local = params.pop("exit_options", None)
         order = info.trade.order
@@ -265,10 +265,10 @@ class ProtectionTerms:
         }
 
     @classmethod
-    def decode(cls, data: Mapping[str, Any]) -> ProtectionTerms:
+    def decode(cls, data: Mapping[str, Any]) -> BracketTerms:
         params = decode_tree(data["params"])
         if "order" in data:
-            # Previous checkpoints admitted only unfilled exits.
+            # Previous checkpoints admitted only unfilled brackets.
             order = decode_tree(data["order"])
             return cls(order.orderId, 0, cls.order_options(order), params)
         return cls(
@@ -281,11 +281,11 @@ class ProtectionTerms:
 
 @dataclass(frozen=True)
 class RollBrackets:
-    """Track one frozen participant's original exits and subsequent orders."""
+    """Track one frozen participant's original brackets and subsequent orders."""
 
     participant: RollParticipant
     generation: str
-    terms: Mapping[str, ProtectionTerms]
+    terms: Mapping[str, BracketTerms]
     pending: tuple[int, ...]
     oca_group: str = field(default_factory=lambda: str(uuid4()))
     replacements: Mapping[str, int] = field(default_factory=dict)
@@ -355,7 +355,7 @@ class RollBrackets:
                 **{k: v for k, v in data.items() if k != "filled"},
                 "participant": RollParticipant.decode(data["participant"]),
                 "terms": {
-                    role: ProtectionTerms.decode(t) for role, t in data["terms"].items()
+                    role: BracketTerms.decode(t) for role, t in data["terms"].items()
                 },
                 "pending": tuple(data["pending"]),
             }
@@ -377,12 +377,12 @@ class RollState:
         old_movement: Signed group execution quantity on the original expiry.
         new_movement: Signed group execution quantity on the destination expiry.
         generation: Unique identity shared with orders submitted for this roll.
-        brackets: Captured exits and registration progress by signal.
+        brackets: Captured brackets and registration progress by signal.
         participant_index: Durable cursor for serial participant processing.
         stage: Last durably accepted roll stage.
         roll_order_id: Current BAG order id, when one is active or filled.
         reference_price: Filled or observed calendar-spread price used to shift
-            protective prices.
+            bracket prices.
         failure_reason: Actionable explanation when ``stage`` is ``BLOCKED``.
         created_at: Start time of this roll generation.
         updated_at: Time of the latest durable transition.
@@ -458,15 +458,15 @@ class RollState:
         if not 0 <= self.participant_index <= len(participants):
             raise ValueError("participant_index is outside participants")
         seen: set[int] = set()
-        for key, exits in self.brackets.items():
+        for key, brackets in self.brackets.items():
             if (
-                key != exits.participant.signal_key
-                or exits.participant not in participants
-                or exits.generation != self.generation
-                or seen & exits.order_ids()
+                key != brackets.participant.signal_key
+                or brackets.participant not in participants
+                or brackets.generation != self.generation
+                or seen & brackets.order_ids()
             ):
                 raise ValueError("Signal roll bracket ownership conflict")
-            seen.update(exits.order_ids())
+            seen.update(brackets.order_ids())
         if self.roll_order_id is not None and (
             type(self.roll_order_id) is not int
             or self.roll_order_id <= 0
@@ -496,7 +496,7 @@ class RollState:
         return sum((p.filled_quantity for p in self.participants), 0.0)
 
     def _cancelled(self) -> bool:
-        # A participant closed while waiting may still have exits to cancel.
+        # A participant closed while waiting may still have brackets to cancel.
         return all(
             not p.filled_quantity or p.signal_key in self.brackets
             for p in self.participants
@@ -525,7 +525,7 @@ class RollState:
         return self.stage in {FutureRollStage.COMPLETE, FutureRollStage.BLOCKED}
 
     def _released(self) -> RollState:
-        """Release movement and protection state after completion or reset."""
+        """Release movement and bracket state after completion or reset."""
         return replace(
             self,
             participants=(),
@@ -547,7 +547,7 @@ class RollState:
         }
 
     def _bag_params(self) -> dict[str, Any]:
-        """Keep physical attribution independent of individual exit orders."""
+        """Keep physical attribution independent of individual bracket orders."""
         params = {
             **self._order_params(),
             "old_contract": self.old_contract,
@@ -578,41 +578,42 @@ class RollState:
                 and ("roll_signals" in info.params) == (owner is None)
                 and ("roll_participant" in info.params) == (owner is not None)
             )
-        exits = self.brackets.get(info.signal_key or "")
-        if not exits or role not in exits.terms:
+        brackets = self.brackets.get(info.signal_key or "")
+        if not brackets or role not in brackets.terms:
             return False
-        member = exits.participant
+        member = brackets.participant
         return (
             info.role == role
             and info.position_id == member.position_id
             and info.execution_model_name == member.execution_model_name
             and info.trade.contract
-            == (self.old_contract if exits.restoring else self.new_contract)
+            == (self.old_contract if brackets.restoring else self.new_contract)
             and info.signed_total_quantity == -member.filled_quantity
             and info.params.get("roll_generation") == self.generation
             and info.params.get("roll_state_key") == self.series_key
             and info.params.get("roll_participant") == self.participants.index(member)
-            and info.trade.order.ocaGroup in ("", exits.oca_group)
+            and info.trade.order.ocaGroup in ("", brackets.oca_group)
         )
 
     @property
-    def _current_exits(self) -> RollBrackets:
+    def _current_brackets(self) -> RollBrackets:
         member = self.current_participant
         if not member or not member.signal_key:
             raise ValueError("Missing signal participant")
         return self.brackets[member.signal_key]
 
-    def _with_exits(self, exits: RollBrackets) -> RollState:
+    def _with_brackets(self, brackets: RollBrackets) -> RollState:
         return replace(
-            self, brackets={**self.brackets, exits.participant.signal_key or "": exits}
+            self,
+            brackets={**self.brackets, brackets.participant.signal_key or "": brackets},
         )
 
-    def _matches_old_exit(self, info: OrderInfo) -> bool:
-        exits = self.brackets.get(info.signal_key or "")
-        if not exits or info.role not in exits.terms:
+    def _matches_old_bracket(self, info: OrderInfo) -> bool:
+        brackets = self.brackets.get(info.signal_key or "")
+        if not brackets or info.role not in brackets.terms:
             return False
-        member = exits.participant
-        term = exits.terms[info.role]
+        member = brackets.participant
+        term = brackets.terms[info.role]
         return (
             term.order_id == info.orderId
             and info.trade.contract == self.old_contract
@@ -637,41 +638,44 @@ class RollState:
         """Checkpoint registration and confirmed outcomes with the order write."""
         if info.role == "ROLL":
             return self._with_bag(info)
-        exits = self.brackets.get(info.signal_key or "")
-        if not exits:
+        brackets = self.brackets.get(info.signal_key or "")
+        if not brackets:
             return self
-        term = exits.terms.get(info.role)
+        term = brackets.terms.get(info.role)
         if term and term.order_id == info.orderId:
-            if not self._matches_old_exit(info):
+            if not self._matches_old_bracket(info):
                 return replace(
                     self,
                     stage=FutureRollStage.BLOCKED,
                     failure_reason=(
-                        "Old exit filled during roll cancellation"
+                        "Old bracket filled during roll cancellation"
                         if info.executed_quantity != term.executed_quantity
-                        else "Old exit evidence conflict"
+                        else "Old bracket evidence conflict"
                     ),
                 )
             if info.cancelled:
-                return self._with_exits(
+                return self._with_brackets(
                     replace(
-                        exits,
-                        pending=tuple(i for i in exits.pending if i != info.orderId),
+                        brackets,
+                        pending=tuple(i for i in brackets.pending if i != info.orderId),
                     )
                 )
             return self
         if not self._matches(info, info.role):
             return self
-        if exits.replacements.get(info.role, info.orderId) != info.orderId:
+        if brackets.replacements.get(info.role, info.orderId) != info.orderId:
             raise ValueError("Ambiguous roll replacement")
-        if info.role in exits.replacements:
+        if info.role in brackets.replacements:
             return self
-        return self._with_exits(
-            replace(exits, replacements={**exits.replacements, info.role: info.orderId})
+        return self._with_brackets(
+            replace(
+                brackets,
+                replacements={**brackets.replacements, info.role: info.orderId},
+            )
         )
 
     def _with_bag(self, info: OrderInfo) -> RollState:
-        """Replace both endpoint movements without changing the exit cursor."""
+        """Replace both endpoint movements without changing the bracket cursor."""
         if info.params.get("roll_generation") != self.generation:
             return self
         if not self._matches(info, "ROLL"):
@@ -763,7 +767,7 @@ class RollState:
             data["mode"] == ExecutionMode.SIGNAL
             and stage
             in {
-                FutureRollStage.CANCELLING_PROTECTION,
+                FutureRollStage.CANCELLING_BRACKETS,
                 FutureRollStage.SUBMITTING_ROLL,
                 FutureRollStage.ROLL_ORDER_ACTIVE,
                 FutureRollStage.ROLL_FILLED,

@@ -134,8 +134,8 @@ class SignalPosition:
 STOP_TYPES = frozenset({"STP", "STP LMT", "TRAIL", "FIX PEGGED"})
 
 
-def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
-    """Verify one exit against the holding and its accounted executions."""
+def bracket_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
+    """Verify one bracket against the holding and its accounted executions."""
     return (
         info.signal_key == state.signal_key
         and info.position_id == state.position_id
@@ -148,25 +148,27 @@ def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
     )
 
 
-def compatible_exits(
+def compatible_brackets(
     state: SignalPosition,
-    exits: tuple[OrderInfo, ...],
+    brackets: tuple[OrderInfo, ...],
     *,
     correcting_to: float | None = None,
 ) -> bool:
     """Check coverage and OCA membership, including confirmed resizes on reconnect."""
-    groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
-    if len({info.role for info in exits}) != len(exits):
+    groups = {
+        (info.trade.order.ocaGroup, info.trade.order.ocaType) for info in brackets
+    }
+    if len({info.role for info in brackets}) != len(brackets):
         return False
     corrected = replace(state, filled_quantity=correcting_to) if correcting_to else None
     return len(groups) <= 1 and all(
         info.trade.order.ocaGroup.strip()
         and info.trade.order.ocaType in {1, 2, 3}
         and (
-            exit_covers_position(state, info)
-            or (corrected is not None and exit_covers_position(corrected, info))
+            bracket_covers_position(state, info)
+            or (corrected is not None and bracket_covers_position(corrected, info))
         )
-        for info in exits
+        for info in brackets
     )
 
 
@@ -225,7 +227,7 @@ class SignalTarget:
 class ProtectionState:
     """Saved protection inputs for the current signal position.
 
-    Protective order status and fills remain authoritative in Book.orders.
+    Bracket status and fills remain authoritative in Book.orders.
 
     Args:
         signal_key: Signal owning the current position.
@@ -402,22 +404,21 @@ class SignalExecutionState:
         )
 
     def with_fill(
-        self, info: OrderInfo, record: FillRecord, *, roll_exit: bool
+        self, info: OrderInfo, record: FillRecord, *, roll_bracket: bool
     ) -> SignalExecutionState:
         """Apply a new execution already deduplicated by its order."""
         old_quantity = self.filled_quantity
         delta = record.execution.shares * fill_direction(record)
         quantity = sum_quantities((old_quantity, delta))
         blocked = self.blocked_direction
-        protective = info.role in {"STOP_LOSS", "TAKE_PROFIT"}
-        protective_exit = quantity == 0 and protective
+        bracket_flattened = quantity == 0 and info.is_bracket
         emergency_exit = quantity == 0 and info.role == EMERGENCY_CLOSE
         clear_target = (
-            protective_exit
+            bracket_flattened
             or emergency_exit
             or (quantity == 0 and bool(old_quantity) and info.role == "MANUAL")
         )
-        if protective_exit and old_quantity:
+        if bracket_flattened and old_quantity:
             blocked = 1 if old_quantity > 0 else -1
         elif info.role == "OPEN" and quantity != 0:
             blocked = None
@@ -434,8 +435,8 @@ class SignalExecutionState:
                 target_created_at=withdrawn,
             )
         elif (
-            protective
-            and not roll_exit
+            info.is_bracket
+            and not roll_bracket
             and old_quantity * quantity > 0
             and abs(quantity) < abs(old_quantity)
             and self.position_id is not None
@@ -743,7 +744,7 @@ class PositionStore:
         return state.blocked_direction if state is not None else None
 
     def _after_fill(
-        self, info: OrderInfo, record: FillRecord, *, roll_exit: bool
+        self, info: OrderInfo, record: FillRecord, *, roll_bracket: bool
     ) -> SignalExecutionState:
         assert info.signal_key is not None
         state = self._signals.get(info.signal_key)
@@ -759,7 +760,7 @@ class PositionStore:
                     signal_key=info.signal_key, position_id=info.position_id
                 ),
             )
-        return state.with_fill(info, record, roll_exit=roll_exit)
+        return state.with_fill(info, record, roll_bracket=roll_bracket)
 
     def _new_position(
         self, contract: ibi.Contract, target: SignalTarget

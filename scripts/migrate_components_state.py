@@ -449,7 +449,7 @@ def _validate_restoration(
             raise ValueError(
                 f"Book restoration changes legacy signal {expected.signal_key!r}"
             )
-    _validate_legacy_protection(book)
+    _validate_legacy_brackets(book)
     return {
         "validated": True,
         "auto_roll_futures": book.auto_roll_futures,
@@ -471,8 +471,8 @@ def _validate_restoration(
     }
 
 
-def _validate_legacy_protection(book: Book) -> None:
-    """Require settled positions with matching live protection before cutover."""
+def _validate_legacy_brackets(book: Book) -> None:
+    """Require settled positions with matching working brackets before cutover."""
     for state in book.positions._signal_states().values():
         if state.filled_quantity and (
             state.contract is None or not state.contract.conId or not state.position_id
@@ -481,8 +481,8 @@ def _validate_legacy_protection(book: Book) -> None:
                 f"Held signal {state.signal_key!r} lacks a concrete Contract or position"
             )
         stops: list[OrderInfo] = []
-        protection = book.orders.active(signal_key=state.signal_key)
-        for info in protection:
+        working_orders = book.orders.active(signal_key=state.signal_key)
+        for info in working_orders:
             remaining = info.trade.order.totalQuantity - sum(
                 record.execution.shares for record in info.fills
             )
@@ -496,7 +496,7 @@ def _validate_legacy_protection(book: Book) -> None:
                 or remaining != abs(state.filled_quantity)
             ):
                 raise ValueError(
-                    f"Protective orderId={info.orderId} disagrees with signal {state.signal_key!r}"
+                    f"Bracket orderId={info.orderId} disagrees with signal {state.signal_key!r}"
                 )
             if info.role == "STOP_LOSS":
                 stops.append(info)
@@ -504,17 +504,17 @@ def _validate_legacy_protection(book: Book) -> None:
             raise ValueError(
                 f"Held signal {state.signal_key!r} requires exactly one active stop before cutover"
             )
-        if len(protection) > 2:
+        if len(working_orders) > 2:
             raise ValueError("Only one optional take-profit is supported")
-        if len(protection) > 1:
-            groups = {info.trade.order.ocaGroup for info in protection}
+        if len(working_orders) > 1:
+            groups = {info.trade.order.ocaGroup for info in working_orders}
             if (
                 len(groups) != 1
                 or "" in groups
-                or len({i.trade.order.ocaType for i in protection}) != 1
+                or len({i.trade.order.ocaType for i in working_orders}) != 1
             ):
                 raise ValueError(
-                    f"Signal {state.signal_key!r} has inconsistent protection OCA groups"
+                    f"Signal {state.signal_key!r} has inconsistent bracket OCA groups"
                 )
 
 
@@ -682,7 +682,7 @@ class _Plan:
             or info.trade.orderStatus.status not in {"Submitted", "PreSubmitted"}
             or info.submitted_at > timestamp
         ):
-            raise ValueError("Unsettled protective order")
+            raise ValueError("Unsettled bracket")
         if info.active:
             self.unique(info.role, info.signal_key)
         if info.active and info.role == "STOP_LOSS":
@@ -762,7 +762,7 @@ class _Plan:
 
     def finish(self, digest: str, auto_roll_futures: bool) -> None:
         if self.account is None and self.stops:
-            raise ValueError("Missing account for protected positions")
+            raise ValueError("Missing account for positions with brackets")
         self.digest = digest
         meta = book_metadata(
             mode=ExecutionMode.SIGNAL.value,

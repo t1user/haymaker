@@ -38,7 +38,7 @@ earlier write stalled, a sample submission reached `trader.trade` after
 891.1 microseconds and returned after 2,219.9 microseconds. The worker
 remained blocked until the test released it.
 
-After 20 entry and protective exit cycles the fake broker still held
+After 20 entry and bracket cycles the fake broker still held
 60 Trades and 40 fills. Book retained no orders, event bindings, fee
 timers or pending writes. The live blotter buffer was empty. The roll
 tests separately check listener removal after commissions arrive.
@@ -247,7 +247,7 @@ evidence on both paths.
 - `test_roll_end_to_end.py` compares the independent broker ledger with
   current and restored Book quantities on both expiries. It covers shared
   orders, zero-net quotes, partial fills, repeated targets between leg
-  callbacks, late fees, old and destination exit races, rejected replacements
+  callbacks, late fees, old and destination bracket races, rejected replacements
   and restart between transfers. Verify reductions across expiries, contract
   holdings after order retirement, supersession during a partial BAG and
   reset with a waiting roll. Check physical mismatches even with a matching

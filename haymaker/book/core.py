@@ -584,7 +584,7 @@ class Book:
 
     @_operation
     def save_order(self, info: OrderInfo) -> OrderInfo:
-        """Register attribution and checkpoint any dependent protection or roll."""
+        """Register attribution and checkpoint any dependent bracket or roll state."""
         self._record_order(info)
         self._settle_cancellation(info)
         return info
@@ -744,7 +744,7 @@ class Book:
         if reason := info._incomplete_reason():
             return reason
         for close in self.safety.pending():
-            if info.orderId in close.exit_ids or (
+            if info.orderId in close.bracket_ids or (
                 close.order_id == info.orderId and not close.flat
             ):
                 return "manual"
@@ -1008,9 +1008,9 @@ class Book:
     def checkpoint_roll_brackets(
         self, state: RollState, confirmed: Callable[[], None]
     ) -> None:
-        """Confirm the frozen group before changing its broker protection."""
+        """Confirm the frozen group before changing its brackets."""
         if state.stage not in {
-            FutureRollStage.CANCELLING_PROTECTION,
+            FutureRollStage.CANCELLING_BRACKETS,
             FutureRollStage.RESTORING,
             FutureRollStage.CONFIRMING,
         }:
@@ -1114,7 +1114,7 @@ class Book:
         quantity = submitted_quantity(order)
         if (
             self.orders.by_id(order.orderId) is not info
-            or not info.protective_exit
+            or not info.is_bracket
             or not info.active
             or quantity * info.signed_total_quantity <= 0
             or abs(quantity) <= info.working_size
@@ -1437,17 +1437,19 @@ class Book:
                 )
             return
         if info.signal_key:
-            roll_exit = False
-            if info.role in {"STOP_LOSS", "TAKE_PROFIT"}:
+            roll_bracket = False
+            if info.is_bracket:
                 roll = self.rolls.for_signal(info.signal_key)
                 group = roll.brackets.get(info.signal_key) if roll else None
-                roll_exit = group is not None and info.orderId in group.order_ids()
+                roll_bracket = group is not None and info.orderId in group.order_ids()
             for record in sorted(records, key=lambda item: item.time):
                 before = self.positions.for_signal(info.signal_key)
-                state = self.positions._after_fill(info, record, roll_exit=roll_exit)
+                state = self.positions._after_fill(
+                    info, record, roll_bracket=roll_bracket
+                )
                 self.positions._put_signal(state)
                 if (
-                    info.protective_exit
+                    info.is_bracket
                     and before is not None
                     and before.position_id == info.position_id
                     and before.filled_quantity

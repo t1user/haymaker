@@ -5,8 +5,9 @@ with a historical dataloader and separate dataframe research tools. Live order
 execution, reconciliation and futures rolling are high-risk code.
 
 Use the [terminology reference](docs/source/terminology.rst) in documentation,
-code comments, new function and variable names, diagnostics, and agent
-conversations about Haymaker. Preserve existing identifiers and broker messages
+code comments, class, function, property and variable names, diagnostics, and agent
+conversations about Haymaker. Use bracket for orders with the `STOP_LOSS`
+or `TAKE_PROFIT` role. Preserve existing identifiers and broker messages
 verbatim when quoting them. New synonyms require an explicit decision and
 coordinated updates.
 
@@ -56,7 +57,7 @@ not be loaded. Follow the linked implementation constraints as project rules.
 | --- | --- |
 | Book, persistence, conversion or audit | [Accounting and recovery](docs/order-recovery.md), [storage](docs/source/storage.rst) and [verification](docs/recovery-verification.md) |
 | Controller, Trader, reset or sync | [Accounting and recovery](docs/order-recovery.md), [verification](docs/recovery-verification.md) and [operator recovery](docs/source/recovery.rst) |
-| Atom, Pipe, components, routing, protection or strategy composition | [Components instructions](haymaker/components/AGENTS.md), including for external strategies. Also read the strategy project's own instructions for configuration, data and operations. |
+| Atom, Pipe, components, routing, brackets or strategy composition | [Components instructions](haymaker/components/AGENTS.md), including for external strategies. Also read the strategy project's own instructions for configuration, data and operations. |
 | Futures selection or rolling, including Book and Controller changes | [Components instructions](haymaker/components/AGENTS.md) and [roll sequencing](docs/futures-rolling.md) |
 | Live startup, contracts, configuration, queues or storage | [Runtime and components](docs/runtime-and-components.md) and the [configuration](docs/source/configuration.rst) or [storage guide](docs/source/storage.rst) |
 | Connection recovery, downloads or dataframe research | Read the applicable [supervisor](haymaker/supervisor/AGENTS.md), [dataloader](haymaker/dataloader/AGENTS.md) or [research](haymaker/research/AGENTS.md) instructions. |
@@ -114,7 +115,7 @@ Discuss material deviations and obtain agreement before implementing them.
   blotter rows, rebuild holdings from order history or reopen the archive.
 - Keep fill and commission callbacks synchronous and active during recovery
   and suspension. Reject new strategy work while suspended. Preserve
-  reconciliation, protection, pending roll recovery and reset liquidation.
+  reconciliation, bracket recovery, pending roll recovery and reset liquidation.
   Never infer cancellation from absence or resubmit because evidence is missing.
 - Compare fresh positions by account and concrete Contract. Default to
   `position_mismatch_policy: fail`. An outage alone calls for supervisor

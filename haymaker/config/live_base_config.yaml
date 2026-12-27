@@ -41,7 +41,7 @@ controller: # Trading reconciliation, startup actions, and scheduling.
   sync_resync_delay: 1 # Seconds between reconciliation passes.
   position_mismatch_policy: fail # Unexplained Book/broker mismatch: fail, or opt into correct.
   cancel_unknown_trades: false # Unknown active orders fail sync; true cancels and retries.
-  missing_brackets: ignore # Action for missing protection: ignore, warn, remove, or restore.
+  missing_brackets: ignore # Action for missing brackets: ignore, warn, remove, or restore.
 
 flex: # Optional execution-level Trade Confirmation CSV query.
   enabled: false # Allow one recovery request after IB history leaves known gaps.
@@ -89,9 +89,9 @@ orders: # Default IB fields applied to generated orders.
     tif: Day # Opening orders expire at the end of the trading day.
   close: # Fields applied to closing orders.
     tif: GTC # Closing orders remain active until cancelled.
-  stop: # Fields applied to protective stop orders.
-    outsideRth: true # Allow protective stops outside regular trading hours.
-    tif: GTC # Protective stops remain active until cancelled.
+  stop: # Fields applied to stop-loss orders.
+    outsideRth: true # Allow stop-loss orders outside regular trading hours.
+    tif: GTC # Stop-loss orders remain active until cancelled.
   take_profit: # Fields applied to take-profit orders.
     tif: GTC # Take-profit orders remain active until cancelled.
   oca_type: 2 # IB one-cancels-all behavior for linked orders.

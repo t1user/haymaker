@@ -4,7 +4,7 @@ Accounting and recovery
 
 Use Book to compare filled positions, accepted targets and working orders.
 If trading stops, start with :ref:`position-mismatch-policy`. For missing
-protection see :ref:`execution:Initial and missing protection`. For an
+protection see :ref:`execution:Initial and missing brackets`. For an
 interrupted transfer see :ref:`execution:Interrupted rolls`. Keep broker
 evidence and the original database intact during investigation.
 
@@ -53,7 +53,7 @@ with ``book.portfolios.save(key, mapping)`` and ``load(key)``.
 
 Book stores orders, state and optional blotter rows in ``orders``, ``state`` and
 ``blotter``. Each ``signal_execution:{signal_key}`` holds at most one position,
-its accepted target, protection and direction block. Protective flattening
+its accepted target, protection and direction block. A bracket fill that flattens the position
 clears the opening target in the same operation as the fill. A reversal keeps
 held protection inputs separate from the next opening's inputs.
 
@@ -88,7 +88,7 @@ flat until a new decision arrives.
 Check the order status, actual fills, fees and remaining working orders.
 Compare Book with broker positions on each concrete contract. Verify the
 remaining stop quantity and OCA group before deciding whether to trade
-again. A partial OPEN must pass :ref:`execution:Initial and missing protection`.
+again. A partial OPEN must pass :ref:`execution:Initial and missing brackets`.
 
 Book withdraws only the decision that submitted the order, matched by
 identity and creation time. Book retains that time across restarts and
@@ -122,9 +122,9 @@ a manual close of the last holding sets the target to zero. If another
 expiry remains open, Book withdraws the decision and leaves the other
 holding alone. A signal close clears protection inputs
 and preserves the direction block. Controller cancels that position's remaining
-exits. An earlier partial stop fill reduces the size you need to close.
-A competing exit during the manual close requires review. If the workload
-stops before cancellation, reconciliation resumes it. Book keeps the exit
+brackets. An earlier partial stop fill reduces the size you need to close.
+A competing bracket fill during the manual close requires review. If the workload
+stops before cancellation, reconciliation resumes it. Book keeps the bracket
 IDs and the position ID in
 ``execution_safety:current`` until cancellation is confirmed and a fresh broker
 position comparison succeeds. The holding stays flat until a new target.
@@ -238,7 +238,7 @@ Missing fees alone follow the commission timeout and reporting rules.
 
 A missing stop keeps its last broker status. Inspect ``discrepancy`` on the
 order for the observation time, owner, broker IDs, contract, side, requested
-size, surviving exit IDs and Book and broker quantities. Controller cannot
+size, surviving bracket IDs and Book and broker quantities. Controller cannot
 infer a fill, replace the stop or correct the position while the discrepancy
 remains unresolved. Check actual executions and any earlier position repair
 before resuming.
@@ -267,7 +267,7 @@ row. A missing fee keeps the order resident.
 When executions cover the full size and the order is absent from the open
 list, inspect ``execution_resolution`` for the original discrepancy and its
 resolution. The last observed IB status remains intact. Controller checks
-positions and surviving exits again before releasing the order.
+positions and surviving brackets again before releasing the order.
 
 Broker identity
 ---------------
@@ -293,7 +293,7 @@ including roll spreads and liquidations. An explicit time in force such as
 ``GTC`` takes precedence. Modifications and other order types keep their settings.
 
 Haymaker reserves ``orderRef``. Controller assigns a fresh UUID in hexadecimal
-to every new submission, including each protective child, replacement and reset
+to every new submission, including each bracket, replacement and reset
 order. A modification retains the original reference. Imported and manual
 orders keep their broker reference, even when blank. Book preserves a saved
 reference when IB omits it and rejects conflicting nonempty references.
@@ -360,7 +360,7 @@ Each fill updates Book and queues its writes before the next callback runs.
 Book checks live and recovered executions against the same ordered
 ``OrderInfo.fills``. A repeated execution can supply a missing fee without
 moving the holding again. Book saves new fills and the resulting absolute
-position together. Broker work such as cancelling protection runs afterward. A conflicting
+position together. Broker work such as cancelling brackets runs afterward. A conflicting
 execution price, quantity, side or contract under the same execution ID
 disables trading.
 
@@ -442,7 +442,7 @@ or roll, IB can still show the starting position or include fills that Book
 has yet to receive. Haymaker calculates that range per Contract, including
 both roll expiries. A difference within the range triggers another comparison
 after settlement or the deferral deadline. A mismatch outside it stops trading
-even with automatic correction enabled. A pending plan or a standing exit
+even with automatic correction enabled. A pending plan or a standing bracket
 does not defer a mismatch.
 
 Periodic checks and daily roll discovery wait for outstanding adjustments,
@@ -605,7 +605,7 @@ setting against the intended application before deployment.
 
 Before cutover, reconcile the old runtime, finish entries, closes, reversals and
 futures rolls, then stop it and flush its persistence queues. Existing positions
-may remain open with their protective orders. ``--source-stopped`` confirms this
+may remain open with their brackets. ``--source-stopped`` confirms this
 operator-owned prerequisite; the converter does not connect to the broker or
 verify that a process has stopped. It is mandatory with ``--apply``. A preliminary
 dry-run may omit it, but must be repeated against the settled source.
@@ -645,7 +645,7 @@ Its next entry gets a new identity and uses the new target's inputs.
 The converter saves a price basis only when the original stop memo matches
 a unique complete OPEN for the same signal, position and Contract. A memo
 copied through a legacy roll cannot establish the intervening spreads.
-Missing evidence leaves the basis unknown and preserves valid surviving exits.
+Missing evidence leaves the basis unknown and preserves valid surviving brackets.
 Converted models use ``legacy:<signal_key>`` names. The adapted strategy
 must use those names and the same signal keys.
 Settled targets equal held quantities. They have no pending opening address.
@@ -654,7 +654,7 @@ retain historical fill evidence
 and legacy accounting keys. Book takes the reconciled quantity directly from
 the snapshot. Newer or explicitly unaccounted fills,
 missing snapshot signals, duplicate identities, multiple accounts and working
-non-protective orders are refused. Each held legacy position must have exactly
+orders outside the bracket roles are refused. Each held legacy position must have exactly
 one matching active stop; optional take-profits must match its quantity,
 Contract, direction, position and OCA group. Missing old trailing stops are not
 reconstructed. Zero broker order IDs and contradictory persisted active/status
@@ -667,7 +667,7 @@ order unfinished.
 Before writing, conversion restores a real Book using isolated in-memory savers
 and checks legacy state and protection. It rereads the source to detect changes.
 These checks establish restorable accounting, not live broker agreement: startup
-still reconciles the account and uses the configured mismatch policy. A protective
+still reconciles the account and uses the configured mismatch policy. A bracket
 fill after the old runtime stops must be recovered by the new runtime before
 strategy startup. Run only one runtime against the account.
 
@@ -753,7 +753,7 @@ The output labels operator attribution separately. It never changes Book.
 For repair, stop trading and preserve the original database and broker
 evidence. Review ownership separately from the execution economics. Check
 whether an earlier correction or reset already changed exposure. Test any
-proposed repair with an isolated Book and verify holdings and protection.
+proposed repair with an isolated Book and verify holdings and brackets.
 A repair needs separate authorization. Require fresh broker reconciliation
 on restart. Never reopen an archived order automatically.
 
@@ -766,8 +766,8 @@ Cutover and rollback
    fresh target. Keep Flex recovery disabled until representative generated
    references have survived a round trip through the intended report profile.
    Check its execution coverage and time zone.
-2. Reconcile the old runtime. Finish entries, exits and rolls. Verify standing
-   protection, flush queued changes and stop the process. Confirm the final
+2. Reconcile the old runtime. Finish entries, closes and rolls. Verify standing
+   brackets, flush queued changes and stop the process. Confirm the final
    flush and ensure there is no other writer. Repeat the dry-run against
    the actual legacy snapshot collection. Resolve discrepancies before a
    separately authorized conversion. See :ref:`state-conversion`.
@@ -775,7 +775,7 @@ Cutover and rollback
    restore. Check outstanding orders, pending writes, manual closes and roll
    state. On the first startup leave restoration enabled. Do not use
    ``--cold-start`` to bypass restoration. Verify the broker's open orders,
-   fresh positions and protection against Book before allowing strategy work.
+   fresh positions and brackets against Book before allowing strategy work.
    Reconcile any fill during downtime. Never run both writers.
 4. If verification fails before any new trading, stop the new runtime,
    preserve both databases and check the broker again before considering
@@ -790,4 +790,4 @@ by reason. Compare ``required_quantity`` with normalized fills and examine
 wait calls for fee evidence. A storage wait calls for checking writer
 confirmations and any rejected revision. A position wait after Flex needs a
 fresh comparison. Preserve review evidence and investigate any competing
-exits. Elapsed time alone never authorizes retirement.
+brackets. Elapsed time alone never authorizes retirement.

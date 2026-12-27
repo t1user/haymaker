@@ -32,7 +32,7 @@ pending orders and targets. ``target_quantity`` is accepted desired exposure.
 ``position_id`` identifies an independently managed signal position. Rolling
 preserves it; a subsequent opening or reversal creates a new ID.
 ``ProtectionState`` stores that position's identity and protection inputs;
-order records remain authoritative for protective order status and fills.
+order records remain authoritative for bracket status and fills.
 
 **Signal execution** manages independent signal positions.
 **Contract execution** combines signal contributions into absolute targets.

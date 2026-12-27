@@ -16,8 +16,8 @@ before editing.
 | Diagnose bars or missing signals | `components/streamers.py`, `aggregators.py` and `dataframe_aggregators.py` in the same package, `components/timeouts.py` | [Market data and timeouts](runtime-and-components.md#market-data-persistence-and-timeouts) |
 | Calculate a Signal or allocate a target | `components/signal_models.py`, `components/signal_processors.py`, `components/portfolio.py` | [Direction and allocation](runtime-and-components.md#signal-execution-processing-and-allocation), [Portfolio policy](source/execution.rst#portfolio-boundaries) |
 | Route, accept or resume work | `components/execution/models.py`, `components/execution/router.py` | [Execution and routing](runtime-and-components.md#execution-and-routing) |
-| Protect a signal position | `components/execution/brackets.py`, `controller/sync_brackets.py` | [Model responsibilities](runtime-and-components.md#signal-positions-and-protection), [operator checks](source/execution.rst#initial-and-missing-protection) |
-| Roll futures | `controller/future_roller.py`, `components/execution/` modules `future_roll.py`, `_roll_brackets.py` and `_exit_prices.py`, `book/rolls.py` | [Sequencing](futures-rolling.md), [strategy options](source/execution.rst#futures-rolling) |
+| Protect a signal position | `components/execution/brackets.py`, `controller/sync_brackets.py` | [Model responsibilities](runtime-and-components.md#signal-positions-and-protection), [operator checks](source/execution.rst#initial-and-missing-brackets) |
+| Roll futures | `controller/future_roller.py`, `components/execution/` modules `future_roll.py`, `_roll_brackets.py` and `_bracket_prices.py`, `book/rolls.py` | [Sequencing](futures-rolling.md), [strategy options](source/execution.rst#futures-rolling) |
 | Place, modify or cancel an order | `controller/controller.py`, `trader.py`, `book/orders.py`, `book/core.py` | [Identity](order-recovery.md#submission-and-identity), [callbacks](order-recovery.md#callback-order) |
 | Reconcile or reset | `controller/sync_coordinator.py`, `controller/sync_routines.py`, `controller/reset.py`, `book/manual.py` | [Sync order](order-recovery.md#sync-order), [offline tests](recovery-verification.md#recovery-coverage) |
 | Inspect holdings and targets | `book/core.py`, `book/positions.py`, `book/targets.py`, `book/portfolio.py` | [Book queries](source/recovery.rst#book-and-controller-ownership), [accounting boundaries](order-recovery.md#accounting-boundaries) |
@@ -36,7 +36,7 @@ before editing.
    order movement on each concrete Contract. A larger difference fails even
    under `correct`. See the [worked example](order-recovery.md#scheduled-and-explicit-comparisons).
 3. After comparing orders and positions, `SyncCoordinator.run` calls
-   `recover_protection()`, then `future_roller.recover()`. A Book mutation
+   `recover_brackets()`, then `future_roller.recover()`. A Book mutation
    during roll recovery requires another comparison before `sync_brackets`.
    Streamers start only after successful startup reconciliation.
 

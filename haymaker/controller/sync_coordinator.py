@@ -17,7 +17,7 @@ retaining that one broker-position snapshot. The ordered flow is:
 3. Fail on unexplained mismatches by default. With ``position_mismatch_policy``
    set to ``correct``, apply the existing position/target correction rules.
 4. Skip correction trades when unresolved unknown broker orders remain active.
-5. Recover initial protection using reconciled entry fills and initialized
+5. Recover initial brackets using reconciled entry fills and initialized
    Contract details, then resume persisted rolls. Repeat the comparison if
    roll recovery changed Book.
 6. Delegate remaining bracket-record and broker stop-loss protection handling to
@@ -48,7 +48,7 @@ from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
-from haymaker.book.positions import compatible_exits, sum_quantities
+from haymaker.book.positions import compatible_brackets, sum_quantities
 from haymaker.book.rolls import roll_movements
 from haymaker.book.orders import EMERGENCY_CLOSE, OrderInfo, cancellation_confirmed
 from haymaker.components.messages import StandardOrderRole
@@ -157,7 +157,7 @@ class SyncCoordinator:
             if close.flat
             and all(
                 (info := book.orders.by_id(key)) is not None and info.cancelled
-                for key in close.exit_ids
+                for key in close.bracket_ids
             )
         }
         before = book.mutation_number
@@ -237,9 +237,7 @@ class SyncCoordinator:
                         or state.position_id != info.position_id
                         or not state.filled_quantity
                     ):
-                        raise SyncBrokenStateError(
-                            "Stale protective exit after Flex recovery"
-                        )
+                        raise SyncBrokenStateError("Stale bracket after Flex recovery")
             book.confirm_recovered_positions()
         for info in book.orders.query(role=EMERGENCY_CLOSE):
             if info.unsettled or book.incomplete_emergency_close(info):
@@ -263,7 +261,7 @@ class SyncCoordinator:
             )
             if self.controller.position_mismatch_policy == "fail":
                 # Apply this before restart/order shortcuts and any roll or
-                # protection recovery. A fresh net quantity cannot explain an
+                # entry bracket recovery. A fresh net quantity cannot explain an
                 # external adjustment or authorize a change of attribution.
                 raise SyncBrokenStateError(
                     "position mismatch (position_mismatch_policy=fail); "
@@ -321,7 +319,7 @@ class SyncCoordinator:
             ) from exc
         for close in ready:
             book.confirm_manual_close(close)
-        self.controller.recover_protection()
+        self.controller.recover_brackets()
         before = book.mutation_number
         try:
             self.controller.future_roller.recover()
@@ -336,9 +334,9 @@ class SyncCoordinator:
             settled = await sync_brackets(self.controller)
         except BracketSyncError as exc:
             raise SyncBrokenStateError(f"bracket sync failed: {exc}") from exc
-        if settled and (disputed := book.orders.disputed_protection()) is not None:
+        if settled and (disputed := book.orders.disputed_bracket()) is not None:
             raise SyncBrokenStateError(
-                f"Protective order {disputed.orderId} has unresolved size or side"
+                f"Bracket {disputed.orderId} has unresolved size or side"
             )
         self.needs_snapshot = not settled or before != book.mutation_number
         return (
@@ -464,7 +462,7 @@ class SyncCoordinator:
             self.refreshed = True
 
     def _verify_manual_closes(self, ready: set[ManualClose]) -> bool:
-        """Check each close before any mismatch correction or exit remediation."""
+        """Check each close before any mismatch correction or bracket remediation."""
         book = self.controller.book
         waiting = False
         for close in book.safety.pending():
@@ -473,7 +471,7 @@ class SyncCoordinator:
             manual = book.orders.by_id(close.order_id)
             if close.flat:
                 if (
-                    self.controller.cancel_manual_close_protection(close)
+                    self.controller.cancel_manual_close_brackets(close)
                     or close not in ready
                     or (manual is not None and manual.unsettled)
                 ):
@@ -506,14 +504,14 @@ class SyncCoordinator:
         """Record absence without changing the last verified broker status."""
         book = self.controller.book
         broker = {p.contract.conId: p.position for p in positions}
-        exits: dict[int, list[int]] = {}
+        bracket_ids: dict[int, list[int]] = {}
         for key in sorted(orders.open_ids):
             survivor = book.orders.by_id(key)
             if survivor and survivor.role in {
                 StandardOrderRole.STOP_LOSS,
                 StandardOrderRole.TAKE_PROFIT,
             }:
-                exits.setdefault(survivor.trade.contract.conId, []).append(key)
+                bracket_ids.setdefault(survivor.trade.contract.conId, []).append(key)
         logical = book.positions.by_contract()
         for trade in orders.unresolved:
             info = book.orders.match_trade(trade)
@@ -532,7 +530,7 @@ class SyncCoordinator:
                 contract=misc.tree(contract),
                 side=trade.order.action,
                 requested_quantity=trade.order.totalQuantity,
-                surviving_exit_ids=exits.get(contract.conId, []),
+                surviving_exit_ids=bracket_ids.get(contract.conId, []),
                 book_quantity=logical.get(contract, 0.0) if contract.conId else None,
                 broker_quantity=broker.get(contract.conId, 0.0),
                 reason="Absent from open orders without verified terminal status",
@@ -643,7 +641,7 @@ class SyncCoordinator:
         # Check the whole comparison before applying any inferred correction.
         book = self.controller.book
         corrections = []
-        brackets: list[tuple[OrderInfo, float]] = []
+        bracket_corrections: list[tuple[OrderInfo, float]] = []
         for contract in errors:
             states = book.positions.signal_positions_for_contract(contract)
             if len(states) != 1:
@@ -659,21 +657,21 @@ class SyncCoordinator:
                 raise PositionsOutOfSync(
                     "Partial reduction or reversal requires review"
                 )
-            exits = book.orders.unsettled_exits(state.signal_key)
+            brackets = book.orders.unsettled_brackets(state.signal_key)
             if (
                 book.rolls.for_signal(state.signal_key)
                 or book.orders.outstanding_adjustments(signal_key=state.signal_key)
-                or not compatible_exits(state, exits, correcting_to=quantity)
-                or any(info.quantity_conflict(info.trade) for info in exits)
+                or not compatible_brackets(state, brackets, correcting_to=quantity)
+                or any(info.quantity_conflict(info.trade) for info in brackets)
             ):
                 raise PositionsOutOfSync(
                     f"Cannot correct unresolved work for {state.signal_key!r}"
                 )
             corrections.append((state, quantity))
-            brackets.extend((info, quantity) for info in exits)
+            bracket_corrections.extend((info, quantity) for info in brackets)
 
-        if brackets:
-            await self.controller._correct_brackets(brackets)
+        if bracket_corrections:
+            await self.controller._correct_brackets(bracket_corrections)
         if self.controller.comparison_interrupted() is not None:
             return
         # A fill while awaiting broker confirmation invalidates the comparison.

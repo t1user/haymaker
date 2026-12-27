@@ -150,7 +150,7 @@ def test_order_info_persists_complete_trade_identifiers_and_fill(side, quantity)
 
 
 def test_restored_profit_rejection_requires_clear_execution_evidence():
-    """Only a confirmed, empty rejection can leave the operational exits."""
+    """Only a confirmed, empty rejection can leave the bracket queries."""
     profit = trade(side="SELL")
     profit.orderStatus.status = ibi.OrderStatus.Cancelled
     info = order_info(
@@ -763,7 +763,7 @@ def test_close_fill_closes_position_without_changing_block(book):
     assert state.protection_inputs == {}
 
 
-def test_protective_fill_closes_position_and_latest_target(book):
+def test_bracket_fill_closes_position_and_latest_target(book):
     trade_ = trade(side="SELL", quantity=1)
     book._update_signal_state(
         signal_execution_state(
@@ -789,7 +789,7 @@ def test_protective_fill_closes_position_and_latest_target(book):
 
 
 @pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
-def test_partial_protective_fill_sets_block_only_when_position_is_flat(book, role):
+def test_partial_bracket_fill_sets_block_only_when_position_is_flat(book, role):
     trade_ = trade(side="SELL", quantity=2)
     book._update_signal_state(
         signal_execution_state(
@@ -1657,28 +1657,28 @@ def test_mixed_clients_before_permanent_id(book, exec_id):
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("decision", [4, 0, -4, 5])
 def test_partial_stop_batch(book, sign, decision):
-    exit_trade = trade(side="SELL" if sign > 0 else "BUY", quantity=4)
+    stop_trade = trade(side="SELL" if sign > 0 else "BUY", quantity=4)
     book._update_signal_state(
         signal_execution_state(
             signal_key="alpha",
             execution_model_name="brackets",
-            contract=exit_trade.contract,
+            contract=stop_trade.contract,
             filled_quantity=4 * sign,
             position_id="position-1",
-            target_contract=exit_trade.contract,
+            target_contract=stop_trade.contract,
             target_quantity=decision * sign,
             target_created_at=datetime.now(timezone.utc),
             target_metadata={"a": 1},
             protection_inputs={"atr": 10},
         )
     )
-    info = order_info(exit_trade, role="STOP_LOSS")
+    info = order_info(stop_trade, role="STOP_LOSS")
     book.save_order(info)
     before = book.positions._for_signal("alpha")
-    fills = [fill(exit_trade, exec_id=str(i)) for i in range(4)]
+    fills = [fill(stop_trade, exec_id=str(i)) for i in range(4)]
     mutation = book.mutation_number
-    assert book.apply_fill(exit_trade, fills[0])
-    assert not book.apply_fill(exit_trade, fills[0])
+    assert book.apply_fill(stop_trade, fills[0])
+    assert not book.apply_fill(stop_trade, fills[0])
     assert book.mutation_number == mutation + 1
     assert (
         book.positions._for_signal("alpha").target_quantity
@@ -1694,6 +1694,6 @@ def test_partial_stop_batch(book, sign, decision):
         before.position, filled_quantity=sign, updated_at=state.position.updated_at
     )
     assert state.protection == before.protection and state.blocked_direction is None
-    book.apply_fill(exit_trade, fills[3])
+    book.apply_fill(stop_trade, fills[3])
     flat = book.positions._for_signal("alpha")
     assert flat.blocked_direction == sign and flat.target_quantity == 0

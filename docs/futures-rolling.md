@@ -37,22 +37,22 @@ executor compatible until completion.
 ## Signal roll checkpoints
 
 The group can change while entries settle. After freezing the group, any
-unaccounted change can invalidate both the spread size and the exits.
+unaccounted change can invalidate both the spread size and the brackets.
 A queued write alone cannot authorize an irreversible broker action.
 
 - Wait for all participating adjustments. Verify the initial stop on the
-  old Contract after a waiting OPEN. Wait for PendingSubmit exits to receive
+  old Contract after a waiting OPEN. Wait for PendingSubmit brackets to receive
   broker acknowledgement. Refresh all holdings together and
   block replaced positions. Submit one BAG for the signed sum of eligible
   quantities. A zero net needs one quote unless every signal is flat.
   Include unrelated holders in both endpoint comparisons.
-- Before cancellation save each old exit ID, already accounted quantity
-  and intended replacement terms. A partial exit can roll its remainder.
+- Before cancellation save each old bracket ID, already accounted quantity
+  and intended replacement terms. A partially filled bracket can roll its working remainder.
   Wait for a sibling resize or cancellation when its size still disagrees.
   Confirm the group checkpoint before cancelling. A new execution after
   that checkpoint blocks the transfer.
   Keep the writer guard across reconnects. Resume cancellation from current
-  evidence after confirmation. Retain outstanding exits of a participant
+  evidence after confirmation. Retain outstanding brackets of a participant
   that closed while waiting only for cancellation. Never restore or copy them.
   Block on unverified broker orders on either expiry.
   Compare fresh quantities on both expiries. Restore the original terms only
@@ -60,7 +60,7 @@ A queued write alone cannot authorize an irreversible broker action.
   review after restoration.
 Serialize fresh position requests with sync. Obtain the zero-net quote
 before cancellation. Broker absence or pending cancellation never proves
-cancellation. A verified rejection can restore the old exits only after
+cancellation. A verified rejection can restore the old brackets only after
 a fresh comparison.
 
 ## BAG accounting
@@ -87,7 +87,7 @@ net, substitute each participant's starting holding and include subsequent
 position changes. Count the group's movements once, even when blocked.
 Keep unrelated holdings on both expiries.
 
-## Exit transfer
+## Bracket transfer
 
 - Keep roll bracket construction and verification in `_roll_brackets.py`.
   Pass current evidence into these functions. Only the executor reads Book,
@@ -96,15 +96,15 @@ Keep unrelated holdings on both expiries.
   cancellation or submission before continuing or starting a timeout.
 - Keep original terms, outstanding IDs, fresh OCA group and replacement IDs
   per signal in RollState. Bind PendingCancel without resending.
-- Save old exit terms before cancellation and remove outstanding IDs only with
+- Save old bracket terms before cancellation and remove outstanding IDs only with
   confirmed cancellations. Rebind the recorded replacement before continuing.
   Release temporary state only on completion.
 - Check the captured order types and adjustments for the entire group before
   the first cancellation, including on recovery. Skip translation checks for
-  flat participants whose exits only need cancellation. Block the roll if any
+  flat participants whose brackets only need cancellation. Block the roll if any
   replacement needs an unsupported translation. Filter inapplicable broker
   price fields only when copying instructions for a roll.
-- Add the signed spread once to absolute exit prices, including fixed
+- Add the signed spread once to absolute bracket prices, including fixed
   stop prices, triggers and any explicit trailing stop level. Add in decimal
   arithmetic before rounding to the destination tick. Keep distances
   and offsets unchanged, including TRAIL `auxPrice`.
@@ -117,7 +117,7 @@ Keep unrelated holdings on both expiries.
   Preserve the signal's position ID and accepted decision.
   A legacy position without a verified basis retains an unknown adjustment.
 - For established holdings, confirm old cancellations before transferring
-  the logical holding. Confirm the batch checkpoint, then send captured exits
+  the logical holding. Confirm the batch checkpoint, then send captured brackets
   consecutively in one turn, stop first per signal, with default transmit.
   Verify identity, acknowledgement, side and working size. Use the saved
   placement options for the new orders. The wrapper can retain local TIF,
@@ -125,14 +125,13 @@ Keep unrelated holdings on both expiries.
   them with our request cannot prove acceptance of those settings.
   Cancel a live sibling on full execution, then wait for terminal accounting
   and confirmed cancellation. Recheck both expiries before release.
-  A lone take-profit gets a fresh OCA group. With neither exit, transfer
+  A lone take-profit gets a fresh OCA group. With neither bracket, transfer
   the holding alone. Controller applies policy after group completion.
 
-- Treat a proven rejection of a copied exit without fills as a missing leg.
-  Wait for pending outcomes. Block ambiguous submissions, old exits that
-  fill during cancellation and partial destination exits during transfer.
-  Preserve the target and remaining order for review. A verified full
-  destination exit retains the ordinary protective direction block.
+- Treat a proven rejection of a copied bracket without fills as a missing leg.
+  Wait for pending outcomes. Block ambiguous submissions, old brackets that
+  fill during cancellation and partial fills of destination brackets during transfer.
+  Preserve the target and remaining order for review. A verified full fill of a destination bracket retains the direction block.
 
 Retain each signal's terms and replacement IDs by generation until release.
 A cached order can still show local options. Check actual acknowledgement,
@@ -144,4 +143,4 @@ Use `tests/test_future_roller.py` and `tests/test_roll_end_to_end.py` with
 the [independent broker ledger](recovery-verification.md#broker-events-and-confirmations).
 Check both expiries between execution and status, across disconnects and
 after restart at a saved checkpoint. Verify the next adjustment and each
-surviving exit. A flat aggregate alone cannot verify participant attribution.
+surviving bracket. A flat aggregate alone cannot verify participant attribution.

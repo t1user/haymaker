@@ -523,7 +523,7 @@ def test_component_order_is_refused_before_writes():
     assert client["fresh"]["state"].documents == []
 
 
-def test_models_collection_copy_preserves_source_and_restores_existing_protection(
+def test_models_collection_copy_preserves_source_and_restores_existing_brackets(
     atom_runtime_factory, order_saver, state_saver, monkeypatch
 ):
     """A protected position survives conversion and processes its next real fill."""
@@ -745,7 +745,7 @@ def test_duplicate_identities_do_not_overwrite_evidence(collision):
 
 
 @pytest.mark.parametrize("problem", ["absent", "quantity", "position", "active_flag"])
-def test_inconsistent_protection_is_refused(problem):
+def test_inconsistent_brackets_is_refused(problem):
     client = migration_client()
     document = client["legacy"]["orders"].documents[1]
     trade = decode_tree(document["trade"])

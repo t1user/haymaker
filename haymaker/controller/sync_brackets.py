@@ -13,8 +13,8 @@ from haymaker.book import OrderInfo, SignalPosition
 from haymaker.book.orders import EMERGENCY_CLOSE
 from haymaker.book.positions import (
     STOP_TYPES,
-    compatible_exits,
-    exit_covers_position,
+    compatible_brackets,
+    bracket_covers_position,
     sum_quantities,
 )
 from haymaker.components.messages import StandardOrderRole
@@ -33,14 +33,14 @@ class BracketSyncError(Exception):
 
 @dataclass(frozen=True)
 class BracketIssue:
-    """Describe a signal execution position missing its protective stop."""
+    """Describe a signal execution position missing its stop-loss."""
 
     state: SignalPosition
     existing_orders: tuple[OrderInfo, ...]
 
 
 @dataclass(frozen=True)
-class ProtectionIssue:
+class StopCoverageIssue:
     """Describe a broker position lacking enough stop protection."""
 
     contract: ibi.Contract
@@ -59,7 +59,7 @@ class BracketSync:
     controller: Controller
     missing_brackets: list[BracketIssue] = field(default_factory=list)
     obsolete_brackets: list[tuple[str, OrderInfo]] = field(default_factory=list)
-    exposed_positions: list[ProtectionIssue] = field(default_factory=list)
+    exposed_positions: list[StopCoverageIssue] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.compare_bracket_records()
@@ -77,7 +77,7 @@ class BracketSync:
                 continue
             orders = self.controller.book.orders.active(signal_key=signal_key)
             entry_active = any(info.role == StandardOrderRole.OPEN for info in orders)
-            exit_active = any(info.role == StandardOrderRole.CLOSE for info in orders)
+            close_active = any(info.role == StandardOrderRole.CLOSE for info in orders)
             brackets = tuple(
                 info
                 for info in orders
@@ -87,7 +87,7 @@ class BracketSync:
                     StandardOrderRole.TAKE_PROFIT,
                 }
             )
-            if not state.filled_quantity and not exit_active:
+            if not state.filled_quantity and not close_active:
                 self.obsolete_brackets.extend((signal_key, info) for info in brackets)
             elif (
                 state.filled_quantity
@@ -96,7 +96,7 @@ class BracketSync:
                 )
                 and protection.protection_inputs
                 and not entry_active
-                and not exit_active
+                and not close_active
                 and self.controller.book.rolls.for_signal(signal_key) is None
                 and not self._signal_position_is_protected(state, brackets)
             ):
@@ -112,7 +112,7 @@ class BracketSync:
         return any(
             info.role == StandardOrderRole.STOP_LOSS
             and info.trade.order.orderType in STOP_TYPES
-            and exit_covers_position(state, info)
+            and bracket_covers_position(state, info)
             for info in brackets
         )
 
@@ -120,7 +120,7 @@ class BracketSync:
         """Find broker positions without enough opposite-side stop quantity."""
 
         self.exposed_positions = [
-            ProtectionIssue(position.contract, position.position)
+            StopCoverageIssue(position.contract, position.position)
             for position in self.controller.ib.positions()
             if position.position
             and not self.controller.book.safety.for_contract(position.contract)
@@ -180,7 +180,7 @@ async def sync_brackets(controller: Controller) -> bool:
 async def _remove(controller: Controller, findings: BracketSync) -> bool:
     cancelled = []
     for issue in findings.missing_brackets:
-        if not compatible_exits(issue.state, issue.existing_orders):
+        if not compatible_brackets(issue.state, issue.existing_orders):
             for info in issue.existing_orders:
                 controller.cancel(info.trade)
                 cancelled.append(info.trade)
@@ -193,7 +193,7 @@ async def _remove(controller: Controller, findings: BracketSync) -> bool:
         try:
             await asyncio.wait_for(confirmed(), controller.broker_request_timeout)
         except asyncio.TimeoutError as exc:
-            raise BracketSyncError("Protective exit cancellation unconfirmed") from exc
+            raise BracketSyncError("Bracket cancellation unconfirmed") from exc
         # A fill can race cancellation, including a partial fill of the remainder.
         return False
 
@@ -206,5 +206,5 @@ async def _remove(controller: Controller, findings: BracketSync) -> bool:
     for _, info in findings.obsolete_brackets:
         controller.cancel(info.trade)
     if findings.local_records_issue:
-        raise BracketSyncError("Missing or obsolete protection requires review")
+        raise BracketSyncError("Missing or obsolete brackets require review")
     return True

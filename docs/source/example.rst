@@ -39,7 +39,7 @@ keeps that entry in September. The streamer keeps its own market hours.
   and return a :class:`~haymaker.components.SignalCalculation`.
 * The processor decides whether to open or close. A zero STATE requests
   flat. A zero EVENT would leave the position alone. The direction block
-  prevents this model from immediately reopening after a protective exit.
+  prevents this model from immediately reopening after a bracket fill flattens the position.
 * Implement :meth:`~haymaker.components.PositionAllocator.target_for` on an
   ordinary object. Return one absolute target or ``None``. Delegating to
   ``FixedSizeAllocator`` retains the signal key, Contract and metadata.
@@ -51,7 +51,7 @@ keeps that entry in September. The streamer keeps its own market hours.
   For a mean range of 0.25 and tick of 0.25, a long entry at 100 gets
   a sell stop at 99. The execution model owns placement and OCA membership.
   Keep the saved input name and leg behavior compatible on restart.
-  See :ref:`execution:Initial and missing protection`.
+  See :ref:`execution:Initial and missing brackets`.
 
 The model queues its calculation history before emitting a Signal.
 See :ref:`advanced-storage-configuration` for custom stores and audit references.
@@ -89,7 +89,7 @@ gives a sell trigger of 120.
        "alpha", stop=FixedStop(2), take_profit=TouchedProfit(4)
    )
 
-The model supplies OCA membership and submits both exits. Haymaker cannot
+The model supplies OCA membership and submits both brackets. Haymaker cannot
 translate an MIT trigger during a futures roll. Use this example with
 user-managed expiries or close the position before the roll date.
 See :ref:`execution:Bracket execution`.

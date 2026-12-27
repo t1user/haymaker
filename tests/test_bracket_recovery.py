@@ -162,7 +162,7 @@ async def test_offline_entry_recovers_weighted_price_before_remediation(
     assert fresh.book.blotter is None
     assert await controller.sync() is SyncOutcome.OK
     model.recover()
-    model.ensure_entry_brackets(recovered.trade)
+    model.ensure_brackets(recovered.trade)
     await settle_events()
     assert len(replacement.submitted) == 3
 
@@ -248,7 +248,7 @@ async def test_live_duplicate_completion_uses_accounted_price(entry_path):
 async def test_manual_close_stays_flat_until_new_target_after_restart(
     entry_path, restart_entry, outcome, monkeypatch
 ):
-    """Cancel remaining exits even when the stop already reduced the holding."""
+    """Cancel remaining brackets even when the stop already reduced the holding."""
     runtime, broker, model, _ = entry_path
     model.oca_type = 2
     await broker.fill(broker.submitted[0])
@@ -392,10 +392,8 @@ async def test_terminal_fill_recovery_uses_available_evidence(
 
 
 @pytest.mark.parametrize("winner", ["close", "take_profit"])
-async def test_missing_stop_exit_cannot_reverse_exposure(
-    entry_path, restart_entry, winner
-):
-    """Either broker exit wins once; its OCA peer cannot reverse the account."""
+async def test_missing_stop_cannot_reverse_exposure(entry_path, restart_entry, winner):
+    """Either bracket wins once; its OCA peer cannot reverse the account."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.confirm_cancel(broker.submitted[1])
@@ -440,8 +438,8 @@ async def test_partial_emergency_close_requires_review(
 ):
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
-    for exit_trade in broker.openTrades():
-        broker.confirm_cancel(exit_trade)
+    for bracket_trade in broker.openTrades():
+        broker.confirm_cancel(bracket_trade)
     fresh, session, controller, _ = restart_entry(runtime, broker)
     assert await controller.run() is SyncOutcome.FAILED
     close = session.submitted[-1]
@@ -485,7 +483,7 @@ async def test_inadequate_stop_is_removed_and_position_closed(
 
 
 @pytest.mark.parametrize("completion", ["delayed", "fill", "timeout"])
-async def test_incompatible_exit_cancellation_boundary(
+async def test_incompatible_bracket_cancellation_boundary(
     entry_path, restart_entry, monkeypatch, completion
 ):
     """Wait for broker cancellation, re-read fills, and never close on timeout."""
@@ -662,11 +660,11 @@ async def test_incomplete_evidence_fails_without_fabricated_stop(entry_path, mis
             replace_signal_state(state, protection_inputs={})
         )
     with pytest.raises((RuntimeError, KeyError), match="evidence|bracket input"):
-        model.recover_protection()
+        model.recover_brackets()
     assert len(broker.submitted) == 1
 
 
-async def test_controller_disables_on_initial_protection_recovery_failure(
+async def test_controller_disables_on_entry_bracket_recovery_failure(
     entry_path, restart_entry
 ):
     """Ignore policy does not conceal a failed attempted initial installation."""
@@ -701,7 +699,7 @@ async def test_recovery_requires_real_contract_tick(entry_path):
     await account_before_suspension(runtime, broker)
     runtime.contract_registry.details.clear()
     with pytest.raises(RuntimeError, match="minimum tick"):
-        model.recover_protection()
+        model.recover_brackets()
     assert len(broker.submitted) == 1
 
 
@@ -713,18 +711,18 @@ async def test_delayed_entry_callback_cannot_protect_replacement_position(entry_
     runtime.book._update_signal_state(
         replace_signal_state(state, position_id="new-position")
     )
-    model.ensure_entry_brackets(broker.submitted[0])
+    model.ensure_brackets(broker.submitted[0])
     assert len(broker.submitted) == 1
 
 
 async def test_suppressed_stop_does_not_leave_only_take_profit(entry_path, monkeypatch):
-    """A failed critical submission is surfaced before attempting an optional exit."""
+    """A failed critical submission is surfaced before attempting an optional take-profit."""
     runtime, broker, model, _ = entry_path
     await account_before_suspension(runtime, broker)
     submission = Mock(return_value=None)
     monkeypatch.setattr(runtime.controller, "trade", submission)
     with pytest.raises(RuntimeError, match="stop submission was suppressed"):
-        model.ensure_entry_brackets(broker.submitted[0])
+        model.ensure_brackets(broker.submitted[0])
     assert submission.call_count == 1
     assert submission.call_args.kwargs["role"] == StandardOrderRole.STOP_LOSS
 
@@ -827,7 +825,7 @@ async def test_initial_brackets_without_resident_entry(
     assert protection.entry_price == 104
     assert protection.entry_quantity == 3
     assert protection.stop_installed
-    model.recover_protection()
+    model.recover_brackets()
     _, stop, profit = replacement.submitted
     assert stop.order.auxPrice == 94
     assert profit.order.lmtPrice == 124
@@ -852,7 +850,7 @@ async def test_custom_trade_extraction_requires_resident_entry(
     _, replacement, _, model = restart_entry(runtime, broker)
     model.stop = CustomStop(2)
     with pytest.raises(RuntimeError, match="requires a resident entry Trade"):
-        model.recover_protection()
+        model.recover_brackets()
     assert len(replacement.submitted) == 1
 
 
@@ -993,7 +991,7 @@ async def test_restore_rechecks_ownership_and_evidence(
     )
     controller.missing_brackets = "restore"
     if problem == "no_owner":
-        controller._protection_recovery.clear()
+        controller._bracket_recovery.clear()
     if problem == "suppressed_profit":
         submit = controller.trade
         failed = []
@@ -1167,7 +1165,7 @@ async def test_oca_close_cancellation(
     runtime, broker, model, _ = entry_path
     entry = broker.submitted[0]
     await broker.fill(entry)
-    exits = broker.openTrades()
+    brackets = broker.openTrades()
     decision = PositionTarget(
         signal_key="alpha",
         contract=entry.contract,
@@ -1179,23 +1177,28 @@ async def test_oca_close_cancellation(
     close = broker.submitted[-1]
     broker.acknowledge(close)
     assert close.order.ocaGroup and all(
-        t.order.ocaGroup == close.order.ocaGroup for t in exits
+        t.order.ocaGroup == close.order.ocaGroup for t in brackets
     )
+    close_info = runtime.book.orders.match_trade(close)
+    assert close_info is not None and not close_info.is_bracket
+    assert {
+        info.orderId for info in runtime.book.orders.unsettled_brackets("alpha")
+    } == {trade.order.orderId for trade in brackets}
     if winner is None:
         broker.confirm_cancel(close)
         await settle_events()
         assert "Unexpected cancellation of CLOSE" in caplog.text
-        assert broker.openTrades() == exits
+        assert broker.openTrades() == brackets
         assert runtime.book.positions.filled_quantity(entry.contract) == 3
         assert runtime.book.targets.for_signal("alpha") is None
         return
-    exit_trade = next(t for t in exits if t.order.orderType == winner)
+    bracket_trade = next(t for t in brackets if t.order.orderType == winner)
     broker.hold_oca = restart
-    await broker.commission(await broker.fill(exit_trade))
+    await broker.commission(await broker.fill(bracket_trade))
     if restart:
         # The winner has retired before recovery learns about the cancellation.
-        assert runtime.book.orders.by_id(exit_trade.order.orderId) is None
-        broker.apply_oca(exit_trade)
+        assert runtime.book.orders.by_id(bracket_trade.order.orderId) is None
+        broker.apply_oca(bracket_trade)
         runtime, broker, controller, model = restart_entry(runtime, broker)
         assert await controller.run() is SyncOutcome.OK
         model.recover()
@@ -1583,7 +1586,7 @@ async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch
 @pytest.mark.parametrize("entry_path", [({}, {}, 1), ({}, {}, -1)], indirect=True)
 @pytest.mark.parametrize("index", [1, 2])
 @pytest.mark.parametrize("history", ["live", "offline", "previous_session"])
-async def test_partial_exit_restart(
+async def test_partial_bracket_fill_restart(
     entry_path, restart_entry, order_saver, state_saver, index, history
 ):
     runtime, broker, model, _ = entry_path
@@ -1714,7 +1717,7 @@ async def test_partial_stop_before_status(entry_path):
     assert not findings.exposed_positions and not findings.missing_brackets
 
 
-async def test_partial_exit_oversized_sibling(entry_path, restart_entry):
+async def test_partial_bracket_fill_oversized_sibling(entry_path, restart_entry):
     runtime, broker, model, _ = entry_path
     model.oca_type = 2
     await broker.fill(broker.submitted[0])

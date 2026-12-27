@@ -90,9 +90,9 @@ async def test_fail_preserves_accounting_and_blocks_recovery(
     monkeypatch.setattr(controller.ib, "isConnected", lambda: True)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
     recover_rolls = Mock()
-    recover_protection = Mock()
+    recover_brackets = Mock()
     monkeypatch.setattr(controller.future_roller, "recover", recover_rolls)
-    monkeypatch.setattr(controller, "recover_protection", recover_protection)
+    monkeypatch.setattr(controller, "recover_brackets", recover_brackets)
     atom_runtime.request_restart = Mock()
     controller._restart_before_correction = restart_before_correction
 
@@ -102,7 +102,7 @@ async def test_fail_preserves_accounting_and_blocks_recovery(
     assert state_saver.read({}) == before
     assert controller.book.positions.by_contract() == expected_positions
     recover_rolls.assert_not_called()
-    recover_protection.assert_not_called()
+    recover_brackets.assert_not_called()
     atom_runtime.request_restart.assert_not_called()
     assert "policy=fail" in caplog.text
     assert "conId=1" in caplog.text

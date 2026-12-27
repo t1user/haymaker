@@ -22,9 +22,9 @@ from haymaker.base import Atom
 from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.metadata import DecisionMetadata
-from haymaker.book.positions import SignalTarget, compatible_exits, sum_quantities
+from haymaker.book.positions import SignalTarget, compatible_brackets, sum_quantities
 from haymaker.book.targets import ContractTarget
-from haymaker.book.rolls import ProtectionTerms
+from haymaker.book.rolls import BracketTerms
 from haymaker.book.orders import (
     EMERGENCY_CLOSE,
     OrderAttribution,
@@ -158,7 +158,7 @@ class Controller(Atom):
     _scheduled_adjustments: set[int] = field(
         default_factory=set, init=False, repr=False
     )
-    _protection_recovery: dict[
+    _bracket_recovery: dict[
         str, tuple[Callable[[], None], Callable[[], bool] | None]
     ] = field(default_factory=dict, init=False, repr=False)
     _execution_mode: ExecutionMode | None = field(default=None, init=False, repr=False)
@@ -403,7 +403,7 @@ class Controller(Atom):
             and (self._sync_abort_event is None or not self._sync_abort_event.is_set())
         )
 
-    def register_protection_recovery(
+    def register_bracket_recovery(
         self,
         signal_key: str,
         callback: Callable[[], None],
@@ -416,18 +416,16 @@ class Controller(Atom):
         are reconciled, before missing-bracket remediation. Hooks must be
         repeat-safe and must not perform ordinary target convergence.
         """
-        previous = self._protection_recovery.get(signal_key)
+        previous = self._bracket_recovery.get(signal_key)
         if previous is not None and previous != (callback, restore):
-            raise ValueError(
-                f"Protection recovery already registered for {signal_key!r}"
-            )
-        self._protection_recovery[signal_key] = (callback, restore)
+            raise ValueError(f"Bracket recovery already registered for {signal_key!r}")
+        self._bracket_recovery[signal_key] = (callback, restore)
 
-    def recover_protection(self, *, only: str | None = None) -> None:
+    def recover_brackets(self, *, only: str | None = None) -> None:
         """Give models a repair opportunity before missing-bracket remediation."""
         if self.reset or self.zero or self.nuke or self._trading_disabled:
             return
-        for signal_key, (callback, _) in self._protection_recovery.items():
+        for signal_key, (callback, _) in self._bracket_recovery.items():
             if only is not None and signal_key != only:
                 continue
             try:
@@ -438,7 +436,7 @@ class Controller(Atom):
                 ) from exc
 
     def restore_brackets(self) -> bool:
-        """Ask each established position's model to replace missing exits.
+        """Ask each established position's model to replace missing brackets.
 
         Return False if a broker event requires a fresh position comparison.
         """
@@ -454,7 +452,7 @@ class Controller(Atom):
                 continue
             if self.sync_interrupted() is not None:
                 return False
-            hooks = self._protection_recovery.get(key)
+            hooks = self._bracket_recovery.get(key)
             try:
                 if not hooks or not hooks[1]:
                     raise RuntimeError("No registered bracket owner")
@@ -901,13 +899,13 @@ class Controller(Atom):
             for info in self.book.orders.query(signal_key=signal_key, contract=contract)
         ):
             log.warning(
-                "Protection replacement blocked by unresolved order for %s", signal_key
+                "Bracket replacement blocked by unresolved order for %s", signal_key
             )
             return None
         if role == StandardOrderRole.OPEN and self._new_position_lock:
             log.debug("New-position lock suppressed trade for %s", signal_key)
             return None
-        if self._blocked_by_protection(role):
+        if self._blocked_by_disputed_bracket(role):
             return None
         if not self.book.verify_for_rejections(execution_model_name):
             return None
@@ -923,7 +921,7 @@ class Controller(Atom):
             params=params,
         )
 
-    def _blocked_by_protection(self, role: str) -> bool:
+    def _blocked_by_disputed_bracket(self, role: str) -> bool:
         return (
             role
             in {
@@ -931,7 +929,7 @@ class Controller(Atom):
                 StandardOrderRole.TARGET_ADJUSTMENT,
                 StandardOrderRole.ROLL,
             }
-            and self.book.orders.disputed_protection() is not None
+            and self.book.orders.disputed_bracket() is not None
         )
 
     def _submit_registered_trade(
@@ -954,7 +952,7 @@ class Controller(Atom):
         if role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}:
             params = {
                 **(params or {}),
-                "exit_options": ProtectionTerms.order_options(order),
+                "exit_options": BracketTerms.order_options(order),
             }
         metadata = OrderAttribution(
             role=role,
@@ -1083,7 +1081,7 @@ class Controller(Atom):
         return self.trader.cancel(trade)
 
     async def _correct_brackets(self, changes: list[tuple[OrderInfo, float]]) -> None:
-        """Adjust verified exits before accepting an inferred position correction.
+        """Adjust verified brackets before accepting an inferred position correction.
 
         Preserve the working order and its OCA group on an increase. IB reports
         the new total through openOrder. A local Modify event only acknowledges
@@ -1229,11 +1227,7 @@ class Controller(Atom):
             if self.broker_ready and (
                 info.execution_gap()
                 or info.pending_partial_entry
-                or (
-                    info.protective_exit
-                    and info.active
-                    and info.quantity_conflict(trade)
-                )
+                or (info.is_bracket and info.active and info.quantity_conflict(trade))
             ):
                 self.request_reconciliation()
             if info.role == StandardOrderRole.MANUAL:
@@ -1394,7 +1388,7 @@ class Controller(Atom):
             loop.call_soon(resume)
 
     def _finish_manual_close(self, close: ManualClose) -> None:
-        # A suspended workload leaves the recorded exits to reconciliation.
+        # A suspended workload leaves the recorded brackets to reconciliation.
         if (
             self._suspended
             or self.sync_interrupted() is not None
@@ -1403,10 +1397,10 @@ class Controller(Atom):
             return
         try:
             if not self._sync_lock.locked():
-                self.cancel_manual_close_protection(close)
+                self.cancel_manual_close_brackets(close)
             self.request_reconciliation()
         except Exception as exc:
-            self.disable_trading(f"Manual close protection cancellation failed: {exc}")
+            self.disable_trading(f"Manual close bracket cancellation failed: {exc}")
 
     def onCommissionReport(
         self,
@@ -1613,7 +1607,7 @@ class Controller(Atom):
                 raise ValueError("Manual close conflicts with pending contract work")
         else:
             raise ValueError("Ambiguous manual close ownership")
-        exits = []
+        bracket_ids = []
         for active in self.book.orders.active():
             if active.trade.contract != contract and not (
                 signal_key and active.signal_key == signal_key
@@ -1629,11 +1623,11 @@ class Controller(Atom):
                 not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
             ):
                 raise ValueError("Manual close conflicts with working orders")
-            exits.append(active.orderId)
+            bracket_ids.append(active.orderId)
         for working in self.ib.openTrades():
             if working.contract == contract and working.order.orderId != order.orderId:
                 owner = self.book.orders.match_trade(working)
-                if owner is None or owner.orderId not in exits:
+                if owner is None or owner.orderId not in bracket_ids:
                     raise ValueError("Manual close conflicts with a broker order")
         close = ManualClose(
             contract.conId,
@@ -1642,7 +1636,7 @@ class Controller(Atom):
             position_id,
             quantity,
             account,
-            tuple(exits),
+            tuple(bracket_ids),
         )
         info = OrderInfo(
             trade=trade,
@@ -1679,30 +1673,30 @@ class Controller(Atom):
         for info in self.book.orders.active(signal_key=signal_key):
             self.cancel(info.trade)
 
-    def cancel_manual_close_protection(self, close: ManualClose) -> bool:
-        """Request only recorded exits and require explicit broker cancellation."""
+    def cancel_manual_close_brackets(self, close: ManualClose) -> bool:
+        """Request only recorded brackets and require explicit broker cancellation."""
         if not close.flat:
             return False
         waiting = False
-        for order_id in close.exit_ids:
-            exit_info = self.book.orders.by_id(order_id)
+        for order_id in close.bracket_ids:
+            bracket = self.book.orders.by_id(order_id)
             if (
-                exit_info is None
-                or exit_info.position_id != close.position_id
-                or exit_info.signal_key != close.signal_key
-                or exit_info.trade.contract.conId != close.conId
-                or exit_info.role
+                bracket is None
+                or bracket.position_id != close.position_id
+                or bracket.signal_key != close.signal_key
+                or bracket.trade.contract.conId != close.conId
+                or bracket.role
                 not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
             ):
                 raise SyncBrokenStateError(
-                    f"Cannot verify manual close exit {order_id}"
+                    f"Cannot verify manual close bracket {order_id}"
                 )
             # Book flags each new competing execution while the manual close
             # is pending. Earlier partial fills already reduced the holding.
-            if not exit_info.cancelled:
+            if not bracket.cancelled:
                 waiting = True
-                if exit_info.active:
-                    self.cancel(exit_info.trade)
+                if bracket.active:
+                    self.cancel(bracket.trade)
         return waiting
 
     def close_position_for_signal(
@@ -1716,13 +1710,13 @@ class Controller(Atom):
             return
         if self.book.orders.outstanding_adjustments(signal_key=signal_key):
             raise SyncBrokenStateError(f"Unsettled adjustment for {signal_key!r}")
-        exits = self.book.orders.unsettled_exits(signal_key)
-        if not compatible_exits(state, exits):
-            raise SyncBrokenStateError(f"Unsafe protective exits for {signal_key!r}")
+        brackets = self.book.orders.unsettled_brackets(signal_key)
+        if not compatible_brackets(state, brackets):
+            raise SyncBrokenStateError(f"Unsafe brackets for {signal_key!r}")
         action = "BUY" if state.filled_quantity < 0 else "SELL"
         options = {}
-        if exits:
-            order = exits[0].trade.order
+        if brackets:
+            order = brackets[0].trade.order
             options = {"ocaGroup": order.ocaGroup, "ocaType": order.ocaType}
         self.trade(
             state.contract,

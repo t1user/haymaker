@@ -123,7 +123,7 @@ positions always use concrete contracts.
 
 Contract execution omits ``signal_key`` and intent. Signal execution keeps
 the ``signal_key`` and the request intent supplied by ``PortfolioWrapper``.
-An OPEN selects the opening contract. CLOSE and protective exits use the
+An OPEN selects the opening contract. CLOSE and brackets use the
 signal's held contract. REVERSE closes it first, then resolves the new
 opening under a fresh ``position_id``. Book keeps the holding's protection
 inputs separate from the pending decision. A new address alone cannot
@@ -407,9 +407,8 @@ entry value while flat and only the exit value while positioned. An opposing
 exit closes and never reverses directly. STATE exit zero closes; EVENT exit
 zero is ignored.
 
-Either processor can set ``respect_blocked_direction=True``. A protective
-STOP_LOSS or TAKE_PROFIT that completely flattens a position establishes the
-block. Opening in the blocked direction is suppressed, opening in the opposite
+Either processor can set ``respect_blocked_direction=True``. A bracket fill that
+flattens the position establishes the block. Opening in the blocked direction is suppressed, opening in the opposite
 direction is allowed, and its first actual fill clears the old block. Ordinary
 CLOSE and ROLL fills do not alter it. The model checks the saved policy
 again before opening. If the opposite entry is cancelled without a fill,
@@ -531,20 +530,20 @@ gives each opening a fresh ``position_id``. A suppressed OPEN releases its
 unused ID. For rejected and cancelled orders see :ref:`cancelled-decisions`.
 A partial fill retains the original ID and inputs.
 A working partial entry waits for completion or verified cancellation of
-the remainder before the model installs protection.
+the remainder before the model installs its entry brackets.
 The stop-loss is critical protection for every established position; a
 take-profit is optional and its absence is not a synchronization failure.
 Regular CLOSE orders join the active brackets' OCA group, allowing IB to cancel
-the unfilled protective orders when any exit fills.
-The close copies both the group and type from surviving exits. Each exit
+the remaining orders in the group when an order fills.
+The close copies both the group and type from surviving brackets. Each bracket
 must cover the remaining holding and agree on ownership and OCA terms.
-Unresolved or incompatible exits prevent a competing close.
+Unresolved or incompatible brackets prevent a competing close.
 
-Initial and missing protection
-------------------------------
+Initial and missing brackets
+----------------------------
 
 During ordinary reconciliation Controller checks orders and positions,
-then asks the model to install missed initial protection. It next resumes
+then asks the model to install missed entry brackets. It next resumes
 unfinished rolls. If roll recovery changes Book, Controller compares
 positions again before applying the missing-bracket policy.
 
@@ -556,7 +555,7 @@ across restarts.
 Book saves the concrete Contract, signed entry size and weighted price with
 the complete OPEN fill. It records initial stop installation when Controller
 registers the stop. Recovery can therefore distinguish a missed installation
-from a lost stop after the entry and cancelled exits leave memory.
+from a lost stop after the entry and cancelled brackets leave memory.
 Registration alone does not establish broker acceptance. If IB rejects the
 initial stop, Controller disables trading and requires review even under
 ``missing_brackets=ignore``. A later ordinary cancellation of a working stop
@@ -570,15 +569,16 @@ take-profit on an established position.
 A partial stop-loss or take-profit fill reduces a satisfied target to the
 signed quantity still held. Book retains the original entry basis and any
 superseding decision. A working GTC order can outlast the execution history
-available after reconnecting. For each working exit Haymaker subtracts its
+available after reconnecting. For each working bracket Haymaker subtracts its
 accounted fills from the order size. Check each sibling separately. A partial
 fill alone does not confirm that IB reduced the other order. Haymaker
-rounds built-in exit levels to the nearest Contract tick. An exact tie
+rounds built-in bracket levels to the nearest Contract tick. An exact tie
 uses the lower price, including for negative prices. Book keeps the
 unrounded weighted entry price.
 
-An unfinished roll handles its own exits. A full protective exit sets the
-target to zero and blocks re-entry in that direction for lock-aware processors.
+An unfinished roll handles its own brackets. A bracket fill that flattens the
+position sets the target to zero and blocks re-entry in that direction for
+lock-aware processors.
 An older mismatch without new fill evidence still requires review.
 
 A working partial entry keeps its original order and target. On reconnect,
@@ -586,10 +586,10 @@ Book checks cached executions before releasing a cancelled entry's position
 ID and protection inputs. A completed Trade can omit those executions.
 If IB confirms cancellation of the remainder, Controller compares the fills
 and held quantity with fresh broker positions. Book saves the signed quantity
-and weighted entry price for protection. The cancellation ends the original
+and weighted entry price for the brackets. The cancellation ends the original
 decision. A newer decision retains its creation time across restarts.
 The model accepts newer targets while Book saves the entry. It waits for
-confirmation and installs protection before acting on a close, reversal or
+confirmation and installs brackets before acting on a close, reversal or
 waiting roll. A closed position receives no new brackets.
 
 Missing entry evidence, ambiguous orders, unknown Contract ticks or a failed
@@ -598,8 +598,8 @@ during reconciliation, Controller disables trading and reports the signal.
 
 For established positions, ``controller.missing_brackets`` defaults to
 ``ignore``. Use ``warn`` to report missing stops, ``remove`` to close an exposed
-position or ``restore`` to replace missing configured exits. Under ``restore``,
-the model keeps compatible exits and reuses their OCA group. When both legs
+position or ``restore`` to replace missing configured brackets. Under ``restore``,
+the model keeps compatible brackets and reuses their OCA group. When both legs
 are missing, it submits the stop first and checks the holding and stop again
 before submitting a take-profit. It leaves the target unchanged. A manual
 close, unfinished signal roll or outstanding adjustment defers restoration.
@@ -625,22 +625,22 @@ Book retains the rejection for review and suppresses retries for that
 ``position_id``, including after a restart or roll. Once the rejection is
 terminal with no fills or unresolved evidence, a regular CLOSE can join the
 stop's OCA group. A roll can transfer the holding and stop. A later OPEN
-on the same signal gets a new position ID and its own configured exits.
+on the same signal gets a new position ID and its own configured brackets.
 
-Check the broker position, working exits, quantities, OCA group and rejection
+Check the broker position, working brackets, quantities, OCA group and rejection
 message against the signal and position ID in Book. Resolve any discrepancy
 before resuming. A failed cancellation cannot establish a rejection.
 
-With ``missing_brackets=remove``, required protection is checked against the
+With ``missing_brackets=remove``, required stop-loss coverage is checked against the
 position's contract, side, identity and remaining stop quantity. Optional
-take-profit absence is permitted. Emergency closes share the surviving exits'
-OCA group. Incompatible exits must first confirm cancellation within
+take-profit absence is permitted. Emergency closes share the surviving brackets'
+OCA group. Incompatible brackets must first confirm cancellation within
 ``broker_request_timeout``; otherwise reconciliation fails without submitting
 an independent close. Controller compares fresh positions after cancellation.
 Active entries, closes and rolls retain their sequencing.
 
 Remediation disables trading. The final emergency fill clears the target and
-protection, preserving any direction block. If the protective exit fills
+protection, preserving any direction block. If the bracket fills
 first, its normal direction block applies. The signal stays flat until a new
 target arrives. An incomplete emergency close blocks startup. Check the
 remaining position and broker orders before resuming.
@@ -686,7 +686,7 @@ movement on its own expiry. The roll can advance only when both legs
 account for the full spread quantity. The aggregate moves exposure immediately.
 Both execution modes wait for the order to finish and for the full spread
 quantity and price before completing the roll or installing replacement
-exits. Leg details and fees can arrive later.
+brackets. Leg details and fees can arrive later.
 
 :class:`~haymaker.components.ContractFutureRollExecutor` waits for any
 adjustment on the specification, reads the remaining holding and submits
@@ -705,28 +705,28 @@ a durable message queue: on process recovery, reconcile allocations with Book's
 latest targets and holdings instead of requiring an old callback to replay.
 Ordinary upstream ``targetReachedEvent`` feedback remains a PositionTarget.
 Target verification waits for roll sequencing (within its configured retry
-limit), but does not wait for standing protective stop/take-profit orders.
+limit), but does not wait for standing brackets.
 
 :class:`~haymaker.components.SignalFutureRollExecutor` preserves
 ``signal_key`` and ``position_id`` while processing logical positions serially.
 The executor sums the signed quantities of signals due for the same pair of
 expiries. It buys one spread order for a positive sum and sells for a negative
 sum. For example, +3 and −2 require a BUY of 1. The two signals keep their
-full sizes and separate exits. The broker comparison includes every
+full sizes and separate brackets. The broker comparison includes every
 holding on both expiries.
 
 A nonempty group with zero net obtains one spread quote before cancellation. If all signals
 closed while waiting, the group needs no quote or BAG. A traded
 group uses the same quantity-weighted execution price for every holding.
 Partial fills delay all transfers. Before requesting cancellations, the
-executor confirms a checkpoint with the entire group's working exits.
+executor confirms a checkpoint with the entire group's working brackets.
 Reconnecting cannot bypass a pending write. The executor waits for every
 cancellation and compares both expiries with fresh broker positions.
 Only then can it confirm the separate BAG submission checkpoint.
 Only the live continuation that requested this checkpoint can send the BAG.
 An interruption before registration requires broker review.
 
-Holdings lack their cancelled brackets until replacement. An old exit fill
+Holdings lack their cancelled brackets until replacement. An old bracket fill
 stops the roll. Check both expiries, outstanding orders, executions and saved
 terms before intervening. A confirmed zero-fill BAG rejection triggers
 automatic restoration on the original expiry after a fresh position check.
@@ -734,9 +734,9 @@ The roll remains blocked for review even after confirmed restoration.
 A cancellation alone, missing evidence or a partial execution cannot
 authorize restoration.
 After transferring the logical holdings, the executor confirms the batch
-checkpoint and sends each signal's exits consecutively with normal transmission.
+checkpoint and sends each signal's brackets consecutively with normal transmission.
 It sends the stop first if present. A lone take-profit gets its own fresh
-OCA group. An established holding without exits rolls without submitting
+OCA group. An established holding without brackets rolls without submitting
 either leg. Controller then applies the configured missing-bracket policy.
 
 After the entire signal roll completes, Controller notifies the models and
@@ -747,7 +747,7 @@ The signed spread is the new expiry's price minus the old expiry's price.
 The executor adds it once to fixed stop and limit prices, explicit trailing
 stop levels, triggers and adjusted stop prices. Trailing distances, percentages
 and offsets stay unchanged.
-Zero and negative levels count as prices. A trailing exit carries its
+Zero and negative levels count as prices. A trailing stop carries its
 distance and any explicit stop level available to Haymaker. IB can move
 the trail without exposing its new level on the Trade. A replacement can
 therefore start a new trail. Check the working stop in TWS if continuity
@@ -759,9 +759,9 @@ Before submitting work, bracket rolling waits for OPEN, CLOSE and emergency
 orders of all participants, then refreshes their quantities together from
 Book. If an OPEN finishes while the roll waits, the model installs its
 initial stop on the held Contract. The roll verifies that stop and waits
-for acknowledgement of any submitted exits before requesting cancellations.
+for acknowledgement of any submitted brackets before requesting cancellations.
 If a position closed while waiting, the executor still confirms cancellation
-of its outstanding exits. It never copies or restores them.
+of its outstanding brackets. It never copies or restores them.
 A changed position identity blocks submission. Once submitted, the group
 stays fixed through restarts and target changes. A cancelled partial
 requires review. Check actual executions on both expiries before resolving
@@ -772,7 +772,7 @@ signal keeps its signal key and position ID. A shared spread records each
 nonzero signal, position ID, owning model and signed quantity in
 ``OrderInfo.params["roll_signals"]``. Its single-owner fields are empty.
 The blotter and offline execution audit retain the membership alongside
-the actual broker executions and fees. Each replacement exit belongs to
+the actual broker executions and fees. Each replacement bracket belongs to
 its own participant.
 
 For an unfinished signal roll, physical exposure includes
@@ -806,14 +806,14 @@ ambiguous submission, or explicit ``BLOCKED`` state fails closed. Process
 shutdown warns about incomplete roll work; preserve the mode and executor name
 until it completes or is reviewed.
 
-Each signal gets a separate OCA group. A partially executed exit transfers
+Each signal gets a separate OCA group. A partially executed bracket transfers
 only its working remainder. If a sibling still covers the original size,
 the roll waits for a resize or cancellation. A new fill during cancellation
 blocks the roll. Both transfer and restoration check ownership, working
 quantity and direction and wait for PreSubmitted or Submitted. A conflicting
 group or unknown working order on either expiry blocks the roll.
 
-Haymaker submits the saved exit settings. For an existing Trade,
+Haymaker submits the saved bracket settings. For an existing Trade,
 ``ib_insync`` can retain the original time in force, permission to trade
 outside regular hours, OCA settings and adjustable parameters. The cached
 values cannot confirm which settings IB accepted.
@@ -823,12 +823,12 @@ both outcomes and compares fresh positions on both expiries before release.
 If the connection drops during cancellation, the executor stops the batch
 and resumes from the saved roll and current broker orders after reconnecting.
 
-A confirmed rejection of a destination exit without fills leaves that leg missing.
+A confirmed rejection of a destination bracket without fills leaves that leg missing.
 The executor continues with any other saved leg. Controller applies the
 missing-bracket policy after completion. A rejected initial stop always
 requires review. An unresolved replacement must never be resubmitted solely
 because its ID is missing. A partial replacement fill during transfer or an
-old exit filling during cancellation blocks the roll. Compare both expiries,
+old bracket filling during cancellation blocks the roll. Compare both expiries,
 the working remainder and the accepted target before resuming.
 
 For an interrupted roll, check the following before authorizing any repair.
@@ -883,7 +883,7 @@ metadata. Custom legs that override Trade extraction or calling receive the
 resident IB Trade. Its status and session fills can lag Book accounting.
 These legs require the resident Trade during recovery as well.
 
-Built-in exits default to GTC and allow trading outside regular hours.
+Built-in brackets default to GTC and allow trading outside regular hours.
 Global ``orders.stop`` and ``orders.take_profit`` override these defaults.
 Constructor options take precedence, including explicit ``False``. For example,
 to restrict the take-profit to regular hours even when the global setting
@@ -899,15 +899,15 @@ allows extended hours, use the following model.
 Omitting the option inherits the global value or the leg's default of
 ``True``. Legs control order type, side, quantity and calculated prices,
 distances and triggers. The model sets the OCA group and type. Restored and
-copied exits round translated absolute prices to the destination tick. Book
+copied brackets round translated absolute prices to the destination tick. Book
 retains the full spread.
 
 For a :ref:`custom take-profit <custom-take-profit>`, supply tick-valid
 prices for fields Haymaker cannot interpret. Initial placement and restoration
 without a price adjustment preserve those fields. If the executor cannot
-translate a working exit to another expiry, it blocks the roll for review
-before cancelling any exits. Check the original holding and its working
-protection before intervening.
+translate a working bracket to another expiry, it blocks the roll for review
+before cancelling any brackets. Check the original holding and its working
+brackets before intervening.
 
 At acceptance, the model copies the decision into ``SignalTarget.metadata``.
 Book stores it as ``target_metadata``. Each OPEN and CLOSE records that decision
@@ -917,8 +917,8 @@ Only validated protection inputs determine the brackets. Reserve ``metadata``
 for the decision when choosing a leg's ``vol_field``.
 
 A reversal uses the same decision and target creation time for the replacement
-OPEN after restart unless the model accepts a newer target. Protective and
-manual exits retain their own roles. Conversion keeps legacy parameters and
+OPEN after restart unless the model accepts a newer target. Brackets and
+manual closes use their own roles. Conversion keeps legacy parameters and
 leaves unavailable decision metadata empty.
 
 Use string keys and nested mappings, lists, strings, bytes, booleans, signed

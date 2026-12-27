@@ -367,7 +367,7 @@ class LiveRuntime:
         self.context.workload_generation += 1
         try:
             log.debug("Will run controller...")
-            # Recovery builds price-sensitive protective orders before any
+            # Recovery builds price-sensitive brackets before any
             # streamer starts; it needs actual Contract ticks, not fallbacks.
             await self.startup_jobs.init_data()
             self.context.book.validate_ownership()

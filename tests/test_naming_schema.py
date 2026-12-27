@@ -99,7 +99,7 @@ def test_contract_positions_keep_expiries_and_stocks_separate(book):
     assert book.positions.filled_quantity(contract(99)) == 0
 
 
-def test_protective_exit_recovery_updates_all_views_once(
+def test_bracket_fill_recovery_updates_all_views_once(
     book, order_saver, state_saver, monkeypatch
 ):
     opening = trade(quantity=1)

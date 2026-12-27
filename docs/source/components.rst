@@ -165,7 +165,7 @@ Execution and routing
    :members: accept, recover, onFutureRollCompletedEvent
 
 .. autoclass:: haymaker.components.BracketExecutionModel
-   :members: accept, recover, recover_protection, ensure_entry_brackets, restore_brackets, onFutureRollCompletedEvent
+   :members: accept, recover, recover_brackets, ensure_brackets, restore_brackets, onFutureRollCompletedEvent
 
 .. autoclass:: haymaker.components.ExecutionRule
 
@@ -216,7 +216,7 @@ Futures rolling
 
 .. autoclass:: haymaker.components.RollParticipant
 
-.. autoclass:: haymaker.book.rolls.ProtectionTerms
+.. autoclass:: haymaker.book.rolls.BracketTerms
 
 .. autoclass:: haymaker.book.rolls.RollBrackets
 

@@ -1,4 +1,4 @@
-"""Applicable order prices for initial, restored and rolled exits."""
+"""Applicable order prices for initial, restored and rolled brackets."""
 
 from collections.abc import Mapping
 from decimal import Decimal
@@ -8,7 +8,7 @@ import ib_insync as ibi
 
 from ... import misc
 
-_EXIT_PRICES = {
+_BRACKET_PRICES = {
     "lmtPrice",
     "auxPrice",
     "trailStopPrice",
@@ -22,7 +22,9 @@ _EXIT_PRICES = {
 }
 
 
-def _exit_fields(options: Mapping[str, Any], *, transfer: bool) -> dict[str, bool]:
+def _bracket_price_fields(
+    options: Mapping[str, Any], *, transfer: bool
+) -> dict[str, bool]:
     """Map applicable fields to whether they are absolute price levels."""
     kind = options["orderType"]
     adjustment = options.get("adjustedOrderType")
@@ -38,11 +40,11 @@ def _exit_fields(options: Mapping[str, Any], *, transfer: bool) -> dict[str, boo
     if transfer:
         if not fields:
             raise ValueError(
-                f"Unsupported exit order type for price translation: {kind!r}"
+                f"Unsupported bracket order type for price translation: {kind!r}"
             )
         if adjustment and adjustment not in {"STP", "STP LMT", "TRAIL"}:
             raise ValueError(
-                f"Unsupported exit adjustment for price translation: {adjustment!r}"
+                f"Unsupported bracket adjustment for price translation: {adjustment!r}"
             )
     if kind == "STP LMT" or adjustment == "STP LMT":
         fields["lmtPriceOffset"] = False
@@ -55,20 +57,20 @@ def _exit_fields(options: Mapping[str, Any], *, transfer: bool) -> dict[str, boo
     return fields
 
 
-def _filter_exit_prices(options: dict[str, Any]) -> None:
+def _filter_bracket_prices(options: dict[str, Any]) -> None:
     """Validate copied instructions and discard inapplicable broker price fields."""
     if options.get("adjustedOrderType") in (None, "None"):
         options.pop("adjustedOrderType", None)
-    fields = _exit_fields(options, transfer=True)
-    for name in _EXIT_PRICES - fields.keys():
+    fields = _bracket_price_fields(options, transfer=True)
+    for name in _BRACKET_PRICES - fields.keys():
         options.pop(name, None)
 
 
-def _round_exit_prices(
+def _round_bracket_prices(
     options: dict[str, Any], tick: float, *, spread: float = 0
 ) -> None:
     """Round absolute levels without removing fields supplied by a custom leg."""
-    for name, absolute in _exit_fields(options, transfer=bool(spread)).items():
+    for name, absolute in _bracket_price_fields(options, transfer=bool(spread)).items():
         if (
             absolute
             and options.get(name, ibi.util.UNSET_DOUBLE) != ibi.util.UNSET_DOUBLE

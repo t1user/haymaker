@@ -1,4 +1,4 @@
-"""Bracket-specific position execution and protective-order builders."""
+"""Signal execution with brackets and the builders for each bracket leg."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ import ib_insync as ibi
 
 from ...enums import ActiveNext, ExecutionMode
 from ...book.orders import EMERGENCY_CLOSE
-from ...book.positions import STOP_TYPES, compatible_exits
+from ...book.positions import STOP_TYPES, compatible_brackets
 from ...book import FutureRollStage, OrderInfo, SignalPosition, SignalTarget, RollState
 from ...contract_registry import DetailsContainer
 from ...misc import action, round_tick, sign
 from ...validators import finite_number, non_empty_string
 from ..messages import TargetIntent, PositionTarget, StandardOrderRole
-from ._exit_prices import _round_exit_prices
+from ._bracket_prices import _round_bracket_prices
 from .future_roll import FutureRollExecutor
 from .models import ExecutionModel, _order_options
 
@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 
 
 class AbstractBracketLeg(ABC):
-    """Build a protective exit from the held position's saved inputs.
+    """Build a bracket from the held position's saved inputs.
 
     Implement :meth:`_order` to calculate fields without submitting anything.
     The model supplies entry facts and the current held size, so this hook
@@ -129,12 +129,12 @@ class AbstractBracketLeg(ABC):
 
         Args:
             params: Entry ``contract``, ``action``, ``price``, unsigned
-                ``amount``, exit ``reverseAction`` and ``direction``
+                ``amount``, bracket ``reverseAction`` and ``direction``
                 (+1 to buy, -1 to sell), ``min_tick``, ``vol_field_name``,
                 ``vol_field_value`` and distance ``sl_points``.
 
         Returns:
-            IB order fields including the exit action, order type, full
+            IB order fields including the bracket action, order type, full
             remaining quantity and applicable prices. The model supplies
             OCA membership and submits the order. See :ref:`signal-example`
             and :ref:`custom-take-profit`.
@@ -387,7 +387,7 @@ class BracketExecutionModel(ExecutionModel):
 
     Args:
         signal_key: Required stable signal identity.
-        stop: Required protective stop leg.
+        stop: Required stop-loss leg.
         take_profit: Optional take-profit leg. Stop-loss protection remains
             critical even when no take-profit is configured.
         which_contract: Role for a new automatic OPEN. NEXT is the default.
@@ -404,8 +404,8 @@ class BracketExecutionModel(ExecutionModel):
 
     Newly received targets require an initially consistent TargetIntent.
     After acceptance, numeric target is authoritative and recovery derives work
-    from Book instead of replaying intent. Regular closes join the protective
-    orders' OCA group so the filled close cancels remaining brackets. Non-zero
+    from Book instead of replaying intent. Regular closes join the brackets'
+    OCA group so the filled close cancels remaining brackets. Non-zero
     same-side resizing is not supported; use
     :class:`~haymaker.components.SerialTargetExecutionModel` for that policy.
 
@@ -478,8 +478,8 @@ class BracketExecutionModel(ExecutionModel):
         )
         self.controller.future_roller.completedEvent += self.onFutureRollCompletedEvent
         self._failed_take_profit: str | None = None
-        self.controller.register_protection_recovery(
-            signal_key, self.recover_protection, restore=self.restore_brackets
+        self.controller.register_bracket_recovery(
+            signal_key, self.recover_brackets, restore=self.restore_brackets
         )
 
     def accept(self, target: PositionTarget) -> bool:
@@ -565,22 +565,22 @@ class BracketExecutionModel(ExecutionModel):
                     self._bind_entry(info.trade)
                 elif info.role == StandardOrderRole.CLOSE:
                     self._bind_convergence(info.trade)
-            self.recover_protection()
+            self.recover_brackets()
             self._converge()
 
-    def recover_protection(self) -> None:
+    def recover_brackets(self) -> None:
         """Restore missed initial brackets using the held position's saved entry.
 
         In ordinary sync Controller invokes this after comparing positions
         and before resuming rolls or applying its missing-bracket policy. Existing stops, including terminal historical
         stops, are not recreated: recovering broker-maintained trailing state
-        or intentionally removed protection is outside initial installation.
+        or intentionally removed brackets is outside initial installation.
         Working partial entries wait for completion or a reconciled cancellation.
 
         Raises:
             RuntimeError: If the position or complete entry evidence is ambiguous.
         """
-        pending = self._initial_protection()
+        pending = self._pending_brackets()
         if pending is None:
             return
         state, orders = pending
@@ -603,7 +603,7 @@ class BracketExecutionModel(ExecutionModel):
                 "Contract minimum tick is unavailable for bracket recovery"
             )
         if entries:
-            self.ensure_entry_brackets(entries[0].trade)
+            self.ensure_brackets(entries[0].trade)
             return
         protection = self.book.protection.for_signal(self.signal_key)
         if (
@@ -618,12 +618,12 @@ class BracketExecutionModel(ExecutionModel):
         for leg in (self.stop, None if has_take_profit else self.take_profit):
             if leg and leg._requires_trade():
                 raise RuntimeError("Custom bracket leg requires a resident entry Trade")
-        self._install_entry_brackets(None, state, dynamic, has_take_profit)
+        self._install_brackets(None, state, dynamic, has_take_profit)
 
-    def _initial_protection(
+    def _pending_brackets(
         self,
     ) -> tuple[SignalPosition, tuple[OrderInfo, ...]] | None:
-        """Select an unprotected position without interfering with other stages."""
+        """Select a position awaiting its initial brackets."""
         if self.book.safety.for_signal(self.signal_key):
             return None
         state = self.book.positions.for_signal(self.signal_key)
@@ -700,7 +700,7 @@ class BracketExecutionModel(ExecutionModel):
         return values
 
     def _converge(self) -> None:
-        # A reconciled OPEN can leave Book before its callback installs protection.
+        # A reconciled OPEN can leave Book before its callback installs brackets.
         # Accept newer targets, but let that callback resume convergence.
         if (
             not self.controller.accepts_targets
@@ -743,7 +743,7 @@ class BracketExecutionModel(ExecutionModel):
             self._submit_open(state, accepted)
 
     def onFutureRollCompletedEvent(self, state: RollState) -> None:
-        """Resume signal convergence after its roll and protection complete."""
+        """Resume signal convergence after its roll and bracket transfer complete."""
 
         if any(
             participant.signal_key == self.signal_key
@@ -849,16 +849,16 @@ class BracketExecutionModel(ExecutionModel):
         self.controller.bind_adjustment(trade, id(self), self._converge)
 
     def _active_signal_oca_options(self, state: SignalPosition) -> dict[str, Any]:
-        exits = self.book.orders.unsettled_exits(self.signal_key)
-        if not compatible_exits(state, exits):
-            raise RuntimeError("Incompatible or unconfirmed protective orders")
-        if not exits:
+        brackets = self.book.orders.unsettled_brackets(self.signal_key)
+        if not compatible_brackets(state, brackets):
+            raise RuntimeError("Incompatible or unconfirmed brackets")
+        if not brackets:
             return {}
-        order = exits[0].trade.order
+        order = brackets[0].trade.order
         return {"ocaGroup": order.ocaGroup, "ocaType": order.ocaType}
 
     def _complete_entry(self, order_id: int, position_id: str | None) -> None:
-        """Install protection before resuming a newer close or reversal target."""
+        """Install brackets before resuming a newer close or reversal target."""
         state = self.book.positions.for_signal(self.signal_key)
         if self._entry_attempt != (order_id, position_id):
             return
@@ -868,11 +868,11 @@ class BracketExecutionModel(ExecutionModel):
         try:
             info = self.book.orders.by_id(order_id)
             if info is None:
-                self.recover_protection()
+                self.recover_brackets()
             elif not info.unsettled and (
                 info.partial_entry_finalized or info.remaining_quantity == 0
             ):
-                self.ensure_entry_brackets(info.trade)
+                self.ensure_brackets(info.trade)
         except Exception as exc:
             self.controller.disable_trading(
                 f"Initial bracket installation failed for {self.signal_key!r}: {exc}"
@@ -880,8 +880,8 @@ class BracketExecutionModel(ExecutionModel):
             return
         self._converge()
 
-    def ensure_entry_brackets(self, entry_trade: ibi.Trade) -> None:
-        """Install missing initial protection using accounted entry executions.
+    def ensure_brackets(self, entry_trade: ibi.Trade) -> None:
+        """Install missing entry brackets using accounted entry executions.
 
         Both live completion and recovery use the configured bracket legs, the
         held position's saved inputs, and its quantity-weighted execution price.
@@ -896,7 +896,7 @@ class BracketExecutionModel(ExecutionModel):
             RuntimeError: If evidence is incomplete, inconsistent or submission
                 of the required stop is suppressed.
         """
-        pending = self._initial_protection()
+        pending = self._pending_brackets()
         if pending is None:
             return
         state, orders = pending
@@ -907,7 +907,7 @@ class BracketExecutionModel(ExecutionModel):
             return  # A delayed callback must never protect a subsequent position.
         trade = self._entry_for_brackets(info, state)
         dynamic, has_take_profit = self._initial_oca_options(orders, state)
-        self._install_entry_brackets(trade, state, dynamic, has_take_profit)
+        self._install_brackets(trade, state, dynamic, has_take_profit)
 
     def _entry_for_brackets(self, info: OrderInfo, state: SignalPosition) -> ibi.Trade:
         """Require a complete, fill-accounted entry for this exact held position."""
@@ -936,7 +936,7 @@ class BracketExecutionModel(ExecutionModel):
         take_profits = [
             order for order in orders if order.role == StandardOrderRole.TAKE_PROFIT
         ]
-        if not compatible_exits(state, tuple(take_profits)):
+        if not compatible_brackets(state, tuple(take_profits)):
             raise RuntimeError(
                 "Existing take-profit is incompatible with initial brackets"
             )
@@ -952,7 +952,7 @@ class BracketExecutionModel(ExecutionModel):
         """Restore missing configured legs after a successful broker comparison.
 
         Controller invokes this under the ``restore`` policy. Keep compatible
-        exits and reuse their OCA identity. Confirm the working stop before
+        brackets and reuse their OCA identity. Confirm the working stop before
         adding a missing take-profit.
 
         Returns:
@@ -978,7 +978,7 @@ class BracketExecutionModel(ExecutionModel):
             raise RuntimeError("Initial stop installation is incomplete")
         if self.book.safety.for_contract(state.contract):
             return True
-        stop, profit = self._restoration_exits(state)
+        stop, profit = self._restoration_brackets(state)
         survivor = stop or profit
         dynamic = (
             {
@@ -996,7 +996,7 @@ class BracketExecutionModel(ExecutionModel):
                 self.stop_options,
                 dynamic,
             )
-            stop, profit = self._restoration_exits(state)
+            stop, profit = self._restoration_brackets(state)
             if (
                 not stop
                 or stop.orderId != trade.order.orderId
@@ -1042,12 +1042,12 @@ class BracketExecutionModel(ExecutionModel):
             return True
         return True
 
-    def _restoration_exits(
+    def _restoration_brackets(
         self, state: SignalPosition
     ) -> tuple[OrderInfo | None, OrderInfo | None]:
         """Require confirmed cancellation or a single compatible survivor per role."""
         orders = self._position_orders(state)
-        exits = []
+        brackets = []
         for info in orders:
             if info.role not in {
                 StandardOrderRole.STOP_LOSS,
@@ -1058,14 +1058,12 @@ class BracketExecutionModel(ExecutionModel):
                 self._failed_take_profit = state.position_id
                 continue
             if info.discrepancy or info.review_reason or info.execution_gap():
-                raise RuntimeError(
-                    info.review_reason or "Unresolved protective order evidence"
-                )
+                raise RuntimeError(info.review_reason or "Unresolved bracket evidence")
             if not info.terminal:
-                exits.append(info)
-        if not compatible_exits(state, tuple(exits)):
-            raise RuntimeError("Incompatible or unconfirmed protective orders")
-        by_role = {o.role: o for o in exits}
+                brackets.append(info)
+        if not compatible_brackets(state, tuple(brackets)):
+            raise RuntimeError("Incompatible or unconfirmed brackets")
+        by_role = {o.role: o for o in brackets}
         stop = by_role.get(StandardOrderRole.STOP_LOSS)
         profit = by_role.get(StandardOrderRole.TAKE_PROFIT)
         if stop and stop.trade.order.orderType not in STOP_TYPES:
@@ -1164,7 +1162,7 @@ class BracketExecutionModel(ExecutionModel):
                 raise RuntimeError("Held Contract minimum tick is unavailable")
             adjustment = saved.price_adjustment if restore else 0
             assert adjustment is not None
-            _round_exit_prices(fields, tick, spread=adjustment)
+            _round_bracket_prices(fields, tick, spread=adjustment)
         if restore:
             if fields["orderType"] == "TRAIL":
                 fields.pop("trailStopPrice", None)
@@ -1173,10 +1171,10 @@ class BracketExecutionModel(ExecutionModel):
         if order.action != action(
             -sign(state.filled_quantity)
         ) or order.totalQuantity != abs(state.filled_quantity):
-            raise RuntimeError("Bracket exit does not match the held position")
+            raise RuntimeError("Bracket does not match the held position")
         return order, memo
 
-    def _install_entry_brackets(
+    def _install_brackets(
         self,
         trade: ibi.Trade | None,
         state: SignalPosition,
