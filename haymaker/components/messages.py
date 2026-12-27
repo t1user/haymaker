@@ -92,8 +92,9 @@ class SignalPair:
     ``1``.
 
     Args:
-        entry: Value consulted while the signal is effectively flat.
-        exit: Value consulted while the signal has an effective position.
+        entry: Value used when ``Book.signal_quantity(signal_key)`` is zero.
+        exit: Value used when that quantity is nonzero, including a pending
+            reversal's accepted target. See :ref:`terminology:Target intent`.
 
     Raises:
         TypeError: If either value is not a real number.

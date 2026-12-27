@@ -35,9 +35,15 @@ Contract selection
 .. autoclass:: haymaker.contract_selector.GoldComex
 
 .. autoclass:: haymaker.contract_selector.FutureSelector
-   :members: nth_contract, active_contract, next_contract, contracts, all_contracts, past_contracts, date_ranges, date_ranges_next, date_ranges_for
+   :members: from_details, from_contracts, nth_contract, active_contract, next_contract, contracts, all_contracts, past_contracts, date_ranges, date_ranges_next, date_ranges_for
 
 .. autoclass:: haymaker.details_processor.Details
+   :members: is_open, is_liquid, next_open
+
+.. autoclass:: haymaker.stitcher.FuturesStitcher
+   :members: data, inspect
+
+.. autoexception:: haymaker.stitcher.NoDataError
 
 Trading messages
 ----------------

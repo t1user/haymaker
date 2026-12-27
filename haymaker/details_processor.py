@@ -148,44 +148,28 @@ class Details:
             raise AttributeError(f"{self.__class__.__name__} has no attribute {name}")
 
     def is_open(self, _now: datetime | None = None) -> bool:
-        """
-        Given current time check if the market is open for underlying contract.
+        """Return whether the contract is within its trading hours.
 
         Args:
-            _now (Optional[datetime], optional): Defaults to None.
-            If not provided current time will be used. Only situation when
-            it's useful to provide `_now` is in testing.
-
-        Returns:
-            bool: True if market is open, False otherwise.
+            _now: Aware time to check. Defaults to the current UTC time.
         """
         return self._is_active(self.trading_hours, _now)
 
     def is_liquid(self, _now: datetime | None = None) -> bool:
-        """
-        Given current time check if the market is during liquid hours
-        for underlying contract.
+        """Return whether the contract is within its liquid hours.
 
         Args:
-            _now (Optional[datetime], optional): . Defaults to None.
-            If not provided current time will be used. Only situation when
-            it's useful to provide `_now` is in testing.
-
-        Returns:
-            bool: True if market is liquid, False otherwise.
+            _now: Aware time to check. Defaults to the current UTC time.
         """
         return self._is_active(self.liquid_hours, _now)
 
     def next_open(self, _now: datetime | None = None) -> datetime | None:
-        """
-        Return time of nearest market re-open (regardless if market is
-        open now).  Should be used after it has been tested that
-        :meth:`is_active` is False.
+        """Return the next session start or ``None`` if none is scheduled.
+
+        Call this when :meth:`is_open` returns false.
 
         Args:
-            _now (Optional[datetime], optional): Defaults to None.
-            If not provided current time will be used. Only situation when
-            it's useful to provide `_now` is in testing.
+            _now: Aware time to check. Defaults to the current UTC time.
         """
         return self._next_open(self.trading_hours, _now)
 

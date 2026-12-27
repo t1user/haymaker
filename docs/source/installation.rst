@@ -1,51 +1,24 @@
 Installation
 ============
 
-To install Haymaker, it’s recommended to use a virtual environment to isolate dependencies. Ensure you have Python (version 3.11 or later recommended) and ``git`` installed on your system.
-
-Follow these steps to clone and install Haymaker:
+Use Linux with Python 3.11 through 3.13 and Git. Create a virtual
+environment in the checkout and activate it before installing Haymaker.
 
 .. code-block:: bash
-   :caption: Cloning and installing Haymaker
 
    git clone https://github.com/t1user/haymaker.git
    cd haymaker
-   python -m venv venv  # Create a virtual environment
-   source venv/bin/activate  # Activate on Unix/macOS
-   # venv\Scripts\activate  # Activate on Windows
-   pip install .
+   python -m venv venv
+   source venv/bin/activate
+   python -m pip install .
 
-Optional Dependencies
+Optional dependencies
 ---------------------
 
-Haymaker supports additional features through optional dependency groups. Install them as needed:
+Run the command for the extras you need in the same environment.
 
-- **Jupyter Environment for Research**:
-
-  .. code-block:: bash
-     :caption: Installing with Jupyter support
-
-     pip install .[notebooks]
-
-  This includes tools like Jupyter notebooks for strategy research and analysis.
-
-- **Development Tools**:
-
-  .. code-block:: bash
-     :caption: Installing with development tools
-
-     pip install .[dev]
-
-  This includes linters, type checkers, and testing frameworks for development.
-
-- **All Features**:
-
-  .. code-block:: bash
-     :caption: Installing all optional dependencies
-
-     pip install .[all]
-
-  This installs all optional dependencies (notebooks and development tools).
-
-.. note::
-   Activate the virtual environment before running Haymaker commands or scripts. Deactivate it with ``deactivate`` when done.
+* ``python -m pip install '.[notebook]'`` installs ``ipykernel`` and research
+  packages. Install a Jupyter frontend separately if you need one.
+* ``python -m pip install '.[dev]'`` installs the development tools,
+  including pytest, Black, mypy and the documentation dependencies.
+* ``python -m pip install '.[all]'`` installs all optional dependencies.

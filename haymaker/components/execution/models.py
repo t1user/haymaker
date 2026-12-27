@@ -160,7 +160,8 @@ class SerialTargetExecutionModel(ExecutionModel):
             executor. Omit it to use the built-in
             :class:`ContractFutureRollExecutor`.
         which_contract: Automatic openings and increases use NEXT by default.
-            Pass ``ActiveNext.ACTIVE`` to wait until the roll date.
+            Pass ``ActiveNext.ACTIVE`` to open on ACTIVE at submission,
+            including inside the margin.
 
     Automatic execution works on the total for one registered specification.
     It reduces the earliest held expiry first and closes before reversing.

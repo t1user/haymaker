@@ -365,7 +365,14 @@ class FutureSelector(AbstractBaseContractSelector):
         *args,
         **kwargs,
     ) -> Self:
+        """Build a selector from qualified futures details for one series.
 
+        Args:
+            detailsChain: Contract details in expiry order.
+            roll_bdays: Business days before the wrapper's reference date.
+            roll_margin_bdays: Weekdays before ACTIVE rolls to advance NEXT.
+            today: Naive UTC selection time. Defaults to the current UTC time.
+        """
         try:
             contract = detailsChain[0].contract
         except IndexError:
@@ -392,7 +399,14 @@ class FutureSelector(AbstractBaseContractSelector):
         today: datetime | None = None,
         _future_wrapper_factory=future_wrapper_factory,  # for testing
     ) -> Self:
+        """Build a selector from the futures used for historical prices.
 
+        Args:
+            futuresChain: Qualified futures for one series in expiry order.
+            roll_bdays: Business days before the wrapper's reference date.
+            roll_margin_bdays: Weekdays before ACTIVE rolls to advance NEXT.
+            today: Naive UTC selection time. Defaults to the current UTC time.
+        """
         try:
             future_wrapper = _future_wrapper_factory(futuresChain[0])
         except IndexError:

@@ -393,7 +393,7 @@ async def test_terminal_fill_recovery_uses_available_evidence(
 
 @pytest.mark.parametrize("winner", ["close", "take_profit"])
 async def test_missing_stop_cannot_reverse_exposure(entry_path, restart_entry, winner):
-    """Either bracket wins once; its OCA peer cannot reverse the account."""
+    """A CLOSE or take-profit fill cancels its OCA peer without reversing exposure."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.confirm_cancel(broker.submitted[1])

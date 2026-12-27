@@ -108,7 +108,15 @@ Target intent
 * ``REVERSE`` requests the opposite direction. Signal execution closes the held
   position before opening its replacement, possibly on another contract.
 
-Acceptance validates intent against effective quantity, including relevant
-working orders. Numeric target state is authoritative afterward. Recovery
+Processors and intent validation use ``Book.signal_quantity(signal_key)``.
+While an adjustment, its deferred callback or a signal roll is pending,
+this returns the accepted target quantity if one exists. Otherwise it
+returns effective quantity.
+
+For example, while a CLOSE works during a reversal from +2 to -2, filled
+quantity is still +2 and effective quantity is zero. The accepted target
+is -2. A new request for +2 therefore needs REVERSE intent.
+
+After acceptance the numeric target determines what happens next. Recovery
 computes remaining work from positions, targets and orders; it does not replay
 intent. Contract execution targets omit intent.

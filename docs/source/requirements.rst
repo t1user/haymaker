@@ -1,8 +1,8 @@
 Requirements
 ============
 
-* Linux 
-* Python 3.11 or higher
+* Linux
+* Python 3.11 through 3.13
 * A running TWS or IB Gateway application
 
 Dependencies

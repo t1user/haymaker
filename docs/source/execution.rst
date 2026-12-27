@@ -79,7 +79,26 @@ An execution model defaults to ``ActiveNext.NEXT``.
 Each OPEN or increase resolves its own instrument when the model submits
 the order. Pass ``which_contract=ActiveNext.ACTIVE`` to either built-in
 model to open on ACTIVE. A role change leaves existing orders and holdings
-alone. See :ref:`signal-example` for early entry with ACTIVE data.
+alone. For example, switch to NEXT after submitting a September OPEN
+inside the margin. That order, its stop and its CLOSE still use September.
+A later OPEN can use December.
+
+After qualification, compare the subscription and the automatic entry
+candidate in the :ref:`signal-example` strategy. September can be open while
+December is closed.
+
+.. code-block:: python
+
+   registry = streamer.contract_registry
+   member = registry.get_contract(streamer.contract_spec, execution.which_contract)
+   entry_details = registry.get_details(member)
+   if entry_details is not None and streamer.contract_details is not None:
+       print(streamer.contract_details.is_open(), entry_details.is_open())
+
+Use :meth:`~haymaker.details_processor.Details.is_liquid` for liquid hours.
+When a market is closed, :meth:`~haymaker.details_processor.Details.next_open`
+returns the next scheduled opening or ``None`` if the schedule has no later
+session.
 
 The :ref:`futures-settings` apply to every instrument, including stocks.
 With automatic rolling, SignalModel emits ``self.contract_spec`` and
@@ -333,7 +352,8 @@ The DataFrame components are public from both
 ``haymaker.components.dataframe_aggregators`` and the package-level
 ``haymaker.components`` toolbox.
 
-The first cumulative frame establishes a baseline without emitting.
+``FuturesPandasAggregator`` emits its first usable snapshot. Only the four
+groupers below use the first cumulative frame as a baseline without emitting.
 The DataFrame groupers recalculate their complete output from each cumulative
 input frame and emit only when a new group has completed. ``CountGrouper``
 uses a fixed number of source rows, ``VolumeGrouper`` and ``TickGrouper`` use
@@ -391,21 +411,23 @@ Custom market-data stores and Signal persistence policies are described in
 Signal execution processing
 ===========================
 
-Binary processors use ``Book.signal_direction(signal_key)``. While an order,
-its deferred callback or a signal roll is pending, the accepted target sets
-the direction for processing and intent validation. During a reversal from
-long to short, STATE zero cancels the pending short before it opens. Without
-pending work, processors use effective quantity so a suppressed order can
-retry. Values must be exactly ``-1``, ``0``, or
+Binary processors use ``Book.signal_direction(signal_key)``. While an
+adjustment, its deferred callback or a signal roll is pending, processors
+and :ref:`intent validation <terminology:Target intent>` use the accepted
+target if one exists. Otherwise they use effective quantity. A standing
+bracket alone does not change this rule. During a reversal from long to
+short, STATE zero cancels the pending short before it opens.
+
+Values must be exactly ``-1``, ``0``, or
 ``1``. For scalar input, STATE zero requests flat and EVENT zero is ignored.
 Matching direction is suppressed. ``OpposingSignalPolicy.CLOSE`` closes first;
 ``REVERSE`` requests the opposite direction in one decision. The model
 closes the old holding before opening the new one.
 
 ``BinaryEntryExitSignalProcessor`` consumes a SignalPair. It consults only the
-entry value while flat and only the exit value while positioned. An opposing
-exit closes and never reverses directly. STATE exit zero closes; EVENT exit
-zero is ignored.
+entry value for direction zero and only the exit value for either nonzero
+direction. An opposing exit closes without reversing. A zero exit closes
+for STATE and has no effect for EVENT.
 
 Either processor can set ``respect_blocked_direction=True``. A bracket fill that
 flattens the position establishes the block. Opening in the blocked direction is suppressed, opening in the opposite

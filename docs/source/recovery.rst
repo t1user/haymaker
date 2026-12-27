@@ -99,6 +99,23 @@ a later ``created_at`` can request the original quantity again. Check the latest
 target before intervening. A rejection also ends its submitting decision
 and counts toward the model's rejection limit. Cancellations do not.
 
+For a rejected restoration of an optional take-profit, look up the order
+ID from the log in the running Book.
+
+.. code-block:: python
+
+   info = book.orders.by_id(order_id)
+   if info is not None:
+       print(info.review_reason, info.rejection_code)
+       print(info.rejected_take_profit_restoration)
+
+A true result requires a terminal rejection with a position ID, no fills,
+no discrepancy and no unresolved commission evidence. Book retains the
+rejection for review across restarts. Haymaker leaves the stop working
+and skips further attempts to restore this take-profit for the position.
+A later close or roll can proceed. A missing required stop or an uncertain
+submission still needs the checks in :ref:`execution:Initial and missing brackets`.
+
 Manual closes and unknown executions
 ------------------------------------
 
@@ -574,8 +591,10 @@ Accounting API
 --------------
 
 .. autoclass:: haymaker.book.Book
+   :members: signal_quantity, signal_direction, effective_quantity
 
 .. autoclass:: haymaker.book.OrderInfo
+   :members: rejected_take_profit_restoration
 
 .. autoclass:: haymaker.book.FillRecord
 
@@ -614,6 +633,8 @@ Changing the rolling setting or Book schema
 
 A populated Book requires its original execution mode and rolling setting.
 Startup refuses an earlier schema or a different ``auto_roll_futures``.
+Schema 3 cannot read schema 2 whole-order checkpoints. Haymaker does
+not convert component schemas or switch rolling settings automatically.
 Preserve the marker and recover the original Book before making the change.
 
 Recover with the version and configuration that wrote the data. Reconcile
@@ -698,6 +719,11 @@ The converter saves a price basis only when the original stop memo matches
 a unique complete OPEN for the same signal, position and Contract. A memo
 copied through a legacy roll cannot establish the intervening spreads.
 Missing evidence leaves the basis unknown and preserves valid surviving brackets.
+
+A converted ``dev`` bracket can lack ``exit_options``. Before cancelling the
+old bracket during a roll, ``BracketTerms.capture`` uses the available order
+fields in that case. Schema 3 saves the resolved terms before cancellation
+so replacement or restoration after a restart uses the same instructions.
 Converted models use ``legacy:<signal_key>`` names. The adapted strategy
 must use those names and the same signal keys.
 Settled targets equal held quantities. They have no pending opening address.

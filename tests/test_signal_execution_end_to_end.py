@@ -490,6 +490,18 @@ async def test_pending_decisions(position, direction, partial, case):
         signal.onData(observation(0))
         assert len(requests) == 2
     elif case == "reverse_back":
+        assert runtime.book.effective_quantity("alpha") == 0
+        assert runtime.book.signal_quantity("alpha") == -2 * direction
+        with pytest.raises(ValueError, match="expected REVERSE"):
+            model.accept(
+                PositionTarget(
+                    contract=entry.contract,
+                    signal_key="alpha",
+                    target_quantity=2 * direction,
+                    intent=TargetIntent.OPEN,
+                    metadata={"atr": 5},
+                )
+            )
         signal.onData(observation(direction))
         assert requests[-1].intent is TargetIntent.REVERSE
     elif case == "pair":

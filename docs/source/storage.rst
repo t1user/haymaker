@@ -129,7 +129,7 @@ with a dedicated ordered ``DRAIN`` sink. Keep the same metadata selection.
 
    signals = TrendModel(
        signal_key,
-       contract,
+       contract_spec,
        SignalType.STATE,
        metadata_fields=["mean_range"],
        persistence=signal_persistence,

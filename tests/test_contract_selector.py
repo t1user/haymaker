@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import runpy
+from unittest.mock import patch
 
 import pytest
 import pandas as pd
@@ -310,3 +311,37 @@ def test_register_future_wrapper(monkeypatch):
         register_future_wrapper("GC", object)
     with pytest.raises(TypeError):
         register_future_wrapper("GC", AbstractBaseFutureWrapper)
+
+
+def test_gold_history_example(monkeypatch):
+    from haymaker.stitcher import FuturesStitcher
+
+    examples = Path(__file__).parents[1] / "docs/examples"
+    monkeypatch.syspath_prepend(str(examples))
+    monkeypatch.setattr(
+        contract_selector_module,
+        "_future_wrappers",
+        contract_selector_module._future_wrappers.copy(),
+    )
+    with patch.dict("sys.modules"):
+        example = runpy.run_path(str(examples / "gold_history.py"))
+    selector = example["selector"]
+    assert selector.active_contract.localSymbol == "GCM6"
+    assert selector.next_contract.localSymbol == "GCZ6"
+    for name, ranges in [
+        ("history", selector.date_ranges),
+        ("early", selector.date_ranges_next),
+    ]:
+        row = example[name].inspect().iloc[0]
+        assert row.roll_day == row.sync_point == ranges[selector.active_contract][1]
+        assert row.roll_day == datetime(2026, 5, 18 if name == "history" else 14)
+        assert (row.old_contract, row.new_contract, row.offset) == ("GCM6", "GCZ6", 40)
+    assert example["prices"].close.eq(140).all()
+
+    hours = pd.date_range("2026-04-15", "2026-06-10", freq="h", tz="US/Eastern")
+    frames = {
+        c: pd.DataFrame({"close": frame.close.iloc[0]}, index=hours)
+        for c, frame in example["frames"].items()
+    }
+    roll = FuturesStitcher(frames, **example["offsets"]).inspect().iloc[0]
+    assert roll.sync_point == pd.Timestamp("2026-05-15 11:00", tz="US/Eastern")

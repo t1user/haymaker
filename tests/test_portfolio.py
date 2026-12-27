@@ -120,19 +120,19 @@ def test_fixed_size_allocator_rejects_zero(sizing):
         FixedSizeAllocator(sizing).target_for(request())
 
 
-def test_portfolio_rejects_bare_source_string(atom_runtime):
-    """A single source must not silently become a universe of characters."""
+def test_portfolio_rejects_bare_signal_key_string(atom_runtime):
+    """Reject a single signal key passed as a collection of characters."""
     with pytest.raises(TypeError, match="not a string"):
         EchoPortfolio(signal_keys="alpha")
 
 
-def test_fixed_size_allocator_uses_source_mapping():
+def test_fixed_size_allocator_uses_signal_key_mapping():
     allocator = FixedSizeAllocator({"alpha": 2, "beta": 4})
 
     assert allocator.target_for(request()).target_quantity == 2
 
 
-def test_fixed_size_allocator_missing_source_mapping_raises():
+def test_fixed_size_allocator_missing_signal_key_mapping_raises():
     with pytest.raises(KeyError):
         FixedSizeAllocator({"beta": 2}).target_for(request())
 
@@ -218,7 +218,7 @@ def test_contract_portfolio_rejects_wrong_message_at_runtime(atom_runtime):
         EchoPortfolio().onData({"value": 1})
 
 
-def test_registered_portfolio_rejects_unknown_source(atom_runtime):
+def test_registered_portfolio_rejects_unknown_signal_key(atom_runtime):
     portfolio = EchoPortfolio(signal_keys={"alpha", "beta"})
 
     with pytest.raises(KeyError, match="Unknown"):

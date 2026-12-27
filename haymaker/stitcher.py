@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 
 class NoDataError(Exception):
-    pass
+    """No usable price history or overlapping pair is available."""
 
 
 class NonOverLappingDfsError(Exception):
@@ -61,71 +61,33 @@ class RollRecord:
 
 @dataclass
 class FuturesStitcher:
-    """
-    Construct a continuous back-adjusted futures price series (Panama Canal method)
-    from a dict of individual contract dataframes.
+    """Stitch overlapping futures histories into a continuous price series.
 
-    Each contract is adjusted so that prices are continuous at roll points.
-    The latest contract is never adjusted; all earlier contracts are shifted
-    or scaled by the cumulative roll gap.
+    See :ref:`wrapper-example` for runnable inputs. The latest contract
+    keeps its prices. Earlier prices include the cumulative adjustment
+    across subsequent rolls.
 
-    All internal timestamp operations are performed in the native timezone of
-    the source dataframes. Roll timestamps are first computed in the instrument's
-    local timezone (tz_info) and then converted to the df's native timezone.
-    This avoids mixed-timezone comparisons and unnecessary conversions. The
-    timezone of each df is read directly from the df argument at the point of
-    use, never from a cached source-level property, so synthetic dfs in tests
-    behave correctly.
-
-    Parameters
-    ----------
-    source : dict[ibi.Future, pd.DataFrame]
-        Mapping of futures contracts to their OHLCV dataframes. Dataframes
-        must have a DatetimeIndex and at minimum a 'close' column. All
-        dataframes must be either all tz-aware or all tz-naive.
-    adjust_type : 'add' | 'mul' | None
-        Adjustment method. 'add' shifts prices by the absolute gap at roll.
-        'mul' scales prices by the ratio at roll. None stitches without
-        any price adjustment.
-    selector : FutureSelector | None
-        Optional pre-built selector. If None, one is built from source keys
-        using roll_bdays and roll_margin_bdays.
-    roll_bdays : int | None
-        Business days before last trading day to roll. Passed to FutureSelector
-        if selector is None.
-    roll_margin_bdays : int | None
-        Business days before roll when next contract becomes active. Passed
-        to FutureSelector if selector is None.
-    which_contract : ActiveNext
-        Use ACTIVE history by default. Pass NEXT when stitching observations
-        from a streamer that changes expiry at the early-entry boundary.
-    tz_info : ZoneInfo
-        The instrument's local timezone. Used to interpret roll_hour — e.g.
-        roll_hour=10 with tz_info=ZoneInfo("US/Eastern") means "roll at 10am
-        Eastern", while tz_info=ZoneInfo("Europe/Berlin") means "roll at 10am
-        Frankfurt time". Roll timestamps are computed in this timezone then
-        converted to the df's native timezone for slicing. Defaults to
-        US/Eastern.
-    roll_hour : int
-        Hour of day in tz_info timezone at which the roll sync point is
-        sought. Defaults to 10.
-    buffer_bdays : int
-        Number of business days before each contract's start date to include
-        in the slice, ensuring overlap between adjacent contracts for sync
-        point finding. Defaults to 3.
-
-    Public attributes
-    -----------------
-    data : pd.DataFrame
-        The stitched, back-adjusted continuous price series, in the same
-        timezone as the source dataframes.
-
-    Public methods
-    --------------
-    inspect() -> pd.DataFrame | None
-        Returns a DataFrame summarising each roll event: roll day, sync point,
-        contract names, prices at sync, and individual offset. Returns None
-        if no rolls were processed.
+    Args:
+        source: Qualified futures mapped to frames with an ordered
+            DatetimeIndex and at least a ``close`` column. Use either
+            timezone-aware indices throughout or naive indices throughout.
+        adjust_type: Add price differences with ``"add"``, scale by ratios
+            with ``"mul"`` or use ``None`` for unadjusted prices.
+        selector: Prebuilt selector. By default the stitcher calls
+            :meth:`~haymaker.contract_selector.FutureSelector.from_contracts`
+            on the keys of ``source``.
+        roll_bdays: Business days before the wrapper's reference date.
+            Applies only when the stitcher builds the selector.
+        roll_margin_bdays: Weekdays before ACTIVE rolls to advance NEXT.
+            Applies only when the stitcher builds the selector.
+        tz_info: Instrument timezone for intraday synchronization.
+            Defaults to US/Eastern.
+        roll_hour: Local hour to seek on the business day before the roll.
+            Defaults to 11. Daily frames use the roll date itself.
+        buffer_bdays: Business days of overlap to retain before each
+            contract's range. Defaults to three.
+        which_contract: Select ACTIVE ranges by default or NEXT for
+            early entry.
     """
 
     source: dict[ibi.Future, pd.DataFrame]
@@ -307,17 +269,11 @@ class FuturesStitcher:
         return list(reversed(result))
 
     @cached_property
-    def data(self) -> pd.DataFrame:
-        """
-        Build and return the continuous back-adjusted price series.
+    def data(self) -> "pd.DataFrame":
+        """Return the continuous series in the input frames' timezone.
 
-        Each contract is sliced to its active period (from the previous sync
-        point to its own sync point) and adjusted by the cumulative offset.
-        The latest contract is appended unadjusted from its sync point onward.
-        All timestamps are in the df's native timezone — no conversion is
-        performed here.
-
-        Raises NoDataError if no roll records could be computed.
+        Raises:
+            NoDataError: If no pair of contracts could be stitched.
         """
         records = self._roll_records
         if not records:
@@ -472,13 +428,10 @@ class FuturesStitcher:
             return inner.index[-1]
 
     def inspect(self) -> pd.DataFrame | None:
-        """
-        Return a DataFrame summarising each roll event, sorted by sync point.
+        """Return one row per roll in time order, or ``None`` without rolls.
 
-        Columns: roll_day, sync_point, old_contract, new_contract,
-        old_close, new_close, offset, cum_offset (cummulative offset).
-
-        Returns None if no roll records were computed.
+        Each row shows the roll day, synchronization point, contract names,
+        both closing prices and the individual and cumulative offsets.
         """
         if not self._roll_records:
             return None

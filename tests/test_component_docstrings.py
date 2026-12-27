@@ -4,20 +4,36 @@ from datetime import datetime, timedelta, timezone
 import inspect
 from pathlib import Path
 import runpy
+from textwrap import dedent
 from types import ModuleType
 from unittest.mock import Mock
 
 import ib_insync as ibi
+import pandas as pd
 import pytest
 from signal_execution_harness import PositionBroker, settle_events
 
 from haymaker import components
+from haymaker.async_wrappers import QueueShutdownPolicy
 from haymaker.base import Atom, Pipe
 from haymaker.components import execution
 from haymaker.controller import Controller
 from haymaker.datastore import AsyncDataStore, SignalFramePersistence
 
 DOCS = Path(__file__).parents[1] / "docs"
+
+
+def run_snippet(page: str, first_line: str, namespace: dict) -> None:
+    """Run a published Python block with the strategy's existing names."""
+    source = (DOCS / f"source/{page}.rst").read_text()
+    block = source.split(".. code-block:: python\n\n   " + first_line, 1)[1]
+    # Blocks may contain blank lines between imports and class definitions.
+    lines = []
+    for line in ("   " + first_line + block).splitlines():
+        if line and not line.startswith("   "):
+            break
+        lines.append(line)
+    exec(dedent("\n".join(lines)), namespace)
 
 
 def test_component_modules_own_the_package_exports():
@@ -121,6 +137,10 @@ async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_f
     persistence = runtime.signal_persistence_factory.return_value
     persistence.save.return_value = "trend-history"
     strategy["frames"].save_frequency = 0  # No periodic writes in this test.
+    grouped = []
+    grouper = components.CountGrouper(5)
+    grouper.dataEvent += grouped.append
+    strategy["frames"].connect(grouper)
     strategy["strategy"].onStart({})
 
     # Rise to 100, then stay above the stop until the averages converge.
@@ -140,6 +160,8 @@ async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_f
         )
     strategy["streamer"].on_new_bar(bars)
     await settle_events()
+    assert len(persistence.save.call_args.args[0]) == 100
+    assert not grouped
     (entry,) = broker.submitted
     assert (entry.order.action, entry.order.totalQuantity) == ("BUY", 1)
     target = runtime.book.targets.for_signal(strategy["signal_key"])
@@ -185,10 +207,81 @@ async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_f
     assert not runtime.book.positions.by_contract()
     assert broker.quantities == {member: 0}
 
+    if not auto_roll_futures:
+        # The next OPEN follows the selector while data and audit stay on September.
+        signals = strategy["signals"]
+        seen = []
+        signals.dataEvent += seen.append
+        rising = pd.DataFrame(
+            {"close": range(100), "high": 100, "low": 99.75},
+            index=pd.date_range(start, periods=100, freq="h"),
+        )
+        signals.onData(rising)
+        opening = broker.submitted[-1]
+        assert opening.contract == seen[-1].contract == december
+        assert strategy["streamer"].contract == strategy["frames"].contract == contract
+        assert persistence.save.call_args.kwargs["active_contract"] == contract
+        await broker.fill(opening, price=100)
+        stop = broker.submitted[-1]
+        assert stop.order.auxPrice == 99
+        await broker.fill(stop, price=99)
+        signals.onData(rising.assign(close=range(100, 0, -1)))
+        signals.onData(rising)
+        assert [s.value for s in seen] == [1, 0, 1]
+        assert broker.submitted[-1] is stop
+        assert runtime.book.positions.blocked_direction(strategy["signal_key"]) == 1
+        assert not runtime.book.positions.by_contract()
+
     runtime.workload_generation += 1
     strategy["strategy"].onStart({})
     assert strategy["streamer"].contract == strategy["frames"].contract == december
     assert strategy["frames"]._df.empty
+
+
+def test_signal_extension_snippets(example_runtime, capsys):
+    strategy = runpy.run_path(str(DOCS / "examples/signal_strategy.py"))
+    registry = example_runtime.contract_registry
+    registry.today = datetime(2026, 9, 10)
+    september = ibi.Future("ES", "20260918", "CME", conId=101, localSymbol="ESU6")
+    december = ibi.Future("ES", "20261218", "CME", conId=102, localSymbol="ESZ6")
+    registry.reset_data(
+        [
+            [
+                open_session(september),
+                ibi.ContractDetails(contract=december, timeZoneId="UTC"),
+            ]
+        ]
+    )
+    run_snippet("execution", "registry = streamer.contract_registry", strategy)
+    assert capsys.readouterr().out.strip() == "True False"
+
+    sink = example_runtime.frame_store_provider.queued_sink.return_value
+    sink.shutdown_policy = QueueShutdownPolicy.DRAIN
+    run_snippet(
+        "storage", "from haymaker.async_wrappers import QueueShutdownPolicy", strategy
+    )
+    signals = strategy["signals"]
+    signals.onStart({})
+    data = pd.DataFrame(
+        {"close": range(50), "high": 50, "low": 49},
+        index=pd.date_range("2026-09-01", periods=50, freq="h", tz="UTC"),
+    )
+    signals.onData(data)
+    assert sink.enqueue_write.call_args.args[0].startswith("trend.es.hourly_ESU6_")
+
+    run_snippet(
+        "example",
+        "from haymaker.components import SignalCalculation, SignalPair",
+        strategy,
+    )
+    checked = strategy["CheckedTrend"](
+        strategy["signal_key"], strategy["contract_spec"], components.SignalType.STATE
+    )
+    signal = checked.create_signal(data)
+    assert signal.value == 1 and signal.as_of == data.index[-1]
+    assert signal.metadata == {"mean_range": 1}
+    with pytest.raises(ValueError, match="flat or long"):
+        checked.validate_signal_value(-1)
 
 
 async def test_contract_strategy_example(example_runtime):

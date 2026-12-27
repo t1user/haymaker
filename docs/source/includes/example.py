@@ -25,11 +25,14 @@ class EMACrossSignalModel(PandasSignalModel):
         super().__init__(signal_key, contract, SignalType.STATE)
 
     def df(self, df: pd.DataFrame) -> pd.DataFrame:
-        df["fast_ema"] = df["close"].ewm(self.fast_lookback).mean()
-        df["slow_ema"] = df["close"].ewm(self.slow_lookback).mean()
-        df["signal"] = np.sign(df["fast_ema"] - df["slow_ema"])
-        df["atr"] = indicators.atr(df, self.atr_lookback)
-        return df
+        fast = df["close"].ewm(self.fast_lookback).mean()
+        slow = df["close"].ewm(self.slow_lookback).mean()
+        return df.assign(
+            fast_ema=fast,
+            slow_ema=slow,
+            signal=np.sign(fast - slow),
+            atr=indicators.atr(df, self.atr_lookback),
+        )
 
 
 es_contract = ibi.ContFuture("ES", "CME")

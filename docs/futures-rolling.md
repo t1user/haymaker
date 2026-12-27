@@ -56,13 +56,11 @@ A queued write alone cannot authorize an irreversible broker action.
   evidence after confirmation. Retain outstanding brackets of a participant
   that closed while waiting only for cancellation. Never restore or copy them.
   Block on unverified broker orders on either expiry.
-  Compare fresh quantities on both expiries. Restore the original terms only
-  after a verified zero-fill BAG rejection and fresh comparison. Block for
-  review after restoration.
-Serialize fresh position requests with sync. Obtain the zero-net quote
-before cancellation. Broker absence or pending cancellation never proves
-cancellation. A verified rejection can restore the old brackets only after
-a fresh comparison.
+  Neither broker absence nor PendingCancel confirms cancellation.
+- Obtain any required zero-net quote before cancellation. Serialize fresh
+  position requests with sync and compare both expiries. Restore the
+  original terms only after a verified zero-fill BAG rejection and a fresh
+  comparison. Block for review after restoration.
 
 ## BAG accounting
 

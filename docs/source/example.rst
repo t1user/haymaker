@@ -38,8 +38,11 @@ keeps that entry in September. The streamer keeps its own market hours.
   semantics, override :meth:`~haymaker.components.PandasSignalModel.row_to_calculation`
   and return a :class:`~haymaker.components.SignalCalculation`.
 * The processor decides whether to open or close. A zero STATE requests
-  flat. A zero EVENT would leave the position alone. The direction block
-  prevents this model from immediately reopening after a bracket fill flattens the position.
+  flat. A zero EVENT would leave the position alone. **After a stop flattens
+  this position, this strategy cannot re-enter on its own.** Book blocks
+  the long direction. Only a fill on an opposite OPEN clears the block.
+  This model emits only 0 and 1, so a flat STATE followed by another 1
+  leaves it flat. An ordinary CLOSE sets no such block.
 * Implement :meth:`~haymaker.components.PositionAllocator.target_for` on an
   ordinary object. Return one absolute target or ``None``. Delegating to
   ``FixedSizeAllocator`` retains the signal key, Contract and metadata.
@@ -55,6 +58,32 @@ keeps that entry in September. The streamer keeps its own market hours.
 
 The model queues its calculation history before emitting a Signal.
 See :ref:`advanced-storage-configuration` for custom stores and audit references.
+
+Custom row conversion and validation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For hourly bars with an aware DatetimeIndex, this variant of ``TrendModel``
+takes the observation time from the row label. It keeps only the range
+needed by the stop. The framework constructs the Signal and passes its
+normalized value to the validation hook before emission.
+
+.. code-block:: python
+
+   from haymaker.components import SignalCalculation, SignalPair
+
+   class CheckedTrend(TrendModel):
+       def row_to_calculation(self, row: pd.Series) -> SignalCalculation:
+           return SignalCalculation(
+               value=row["signal"],
+               metadata={"mean_range": row["mean_range"]},
+               as_of=row.name.to_pydatetime(),
+           )
+
+       def validate_signal_value(self, value: float | SignalPair) -> None:
+           if value not in (0, 1):
+               raise ValueError("Expected a flat or long STATE")
+
+For example, a calculated value of -1 raises before the processor sees it.
 
 .. _custom-take-profit:
 
@@ -139,10 +168,21 @@ Managing expiries yourself
 ---------------------------
 
 Set ``futures.auto_roll_futures: false`` for the entire application.
-In the signal strategy above the Signal now carries the qualified contract
-observed by ``TrendModel``. The bracket model uses it directly, even
-inside the margin. To open on the following eligible expiry while observing
-ACTIVE, override the selection hook in the signal model.
+No scheduled roll moves a holding. Restore Book under its original
+:ref:`rolling setting <target-cutover>`.
+
+Signal execution
+~~~~~~~~~~~~~~~~
+
+``TrendModel`` resolves ``self.contract`` when it builds each Signal.
+Suppose the workload starts on September futures. On September 15 the
+registry advances ACTIVE to December. The streamer and aggregator still
+use September data and calculation history still identifies September
+as the workload's ACTIVE contract. While flat, a new long Signal now
+names December and the bracket model buys December.
+
+To select the following eligible expiry explicitly, override the hook.
+Before the margin NEXT can still be ACTIVE.
 
 .. code-block:: python
 
@@ -191,25 +231,35 @@ The selector still applies the configured business-day offset.
 .. literalinclude:: ../examples/gold_selection.py
    :language: python
 
-In a standalone historical script, put the same module on the import path
-and import it before building the selector or stitcher. Here ``frames`` maps
-qualified GC futures to overlapping price DataFrames. Match the application's
-offsets. The example uses seven business days and a two-weekday margin.
+Save :download:`gold_history.py <../examples/gold_history.py>` alongside
+``gold_selection.py`` and run ``python gold_history.py``. Registration affects
+selectors built afterward in this process. It leaves existing selectors
+and registry membership unchanged.
 
-.. code-block:: python
+.. literalinclude:: ../examples/gold_history.py
+   :language: python
 
-   import gold_selection
-   from haymaker.stitcher import FuturesStitcher
+On May 14 the selector prints ``GCM6 GCZ6``. ACTIVE still selects June.
+NEXT has advanced to December. Both skip August. The first stitcher builds
+a selector with :meth:`~haymaker.contract_selector.FutureSelector.from_contracts`.
+The second reuses the selector built with
+:meth:`~haymaker.contract_selector.FutureSelector.from_details`.
+Both use the same seven business days and two-weekday margin.
 
-   history = FuturesStitcher(frames, roll_bdays=7, roll_margin_bdays=2)
-   prices = history.data
-   rolls = history.inspect()
+The two :meth:`~haymaker.stitcher.FuturesStitcher.inspect` results give
+these dates and price adjustments.
 
-To reuse a selector built for those frames, pass ``selector=selector``.
-The stitcher uses ACTIVE ranges by default. Pass
-``which_contract=ActiveNext.NEXT`` for early-entry history. Registration
-affects selectors built afterward in the same process. It leaves existing
-selectors and registry membership unchanged.
+.. code-block:: text
+
+   role    roll_day    sync_point  old_contract  new_contract  offset
+   ACTIVE  2026-05-18  2026-05-18  GCM6          GCZ6          40.0
+   NEXT    2026-05-14  2026-05-14  GCM6          GCZ6          40.0
+
+The stitcher adds 40 to June's 100, so ``prices.close`` stays at 140.
+The roll day determines when the selector changes. The synchronization
+point determines which two closes set the offset. With overlapping hourly
+US/Eastern frames, ACTIVE still rolls on Monday, May 18, but compares
+prices at 11:00 local time on Friday, May 15.
 
 Writing a different execution model
 -----------------------------------

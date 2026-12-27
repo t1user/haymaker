@@ -12,7 +12,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sphinx_helpers import PublicTypeFormatter  # noqa: E402
+from sphinx_helpers import (
+    PublicTypeFormatter,
+    link_viewcode_to_signatures,
+)  # noqa: E402
 
 project = "Haymaker"
 copyright = "2025, t1user"
@@ -58,3 +61,7 @@ intersphinx_mapping = {
 }
 
 github_url = "https://github.com/t1user/haymaker"
+
+
+def setup(app) -> None:
+    app.connect("html-page-context", link_viewcode_to_signatures)
