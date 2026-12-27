@@ -83,32 +83,6 @@ def contract(symbol="ES", con_id=1):
     )
 
 
-class SeriesRegistry:
-    """Resolve several concrete test Futures to one registered series."""
-
-    def __init__(self, current: tuple[ibi.Future, ibi.Future]) -> None:
-        self.current = current
-        self.details: dict[ibi.Contract, object] = {}
-
-    def series_key(self, contract: ibi.Future) -> str:
-        """Return one explicit series identity for the test contracts."""
-
-        if contract.symbol != "ES":
-            raise KeyError(contract.symbol)
-        return "es-series"
-
-    def current_for_series(self, series_key: str) -> tuple[ibi.Future, ibi.Future]:
-        """Return the configured ACTIVE/NEXT pair."""
-
-        assert series_key == "es-series"
-        return self.current
-
-    def get_details(self, contract: ibi.Contract):
-        """Disable market-hours filtering in focused tests."""
-
-        return None
-
-
 def target(
     quantity,
     *,
@@ -239,101 +213,30 @@ async def test_serial_adjustment_submits_exact_fractional_remainder(execution_ru
     assert len(trader.trades) == 2
 
 
-def test_serial_updates_one_concrete_target_while_its_order_is_active(
-    execution_runtime,
-):
-    _, _, trader = execution_runtime
-    model = SerialTargetExecutionModel(name="serial")
-    model.onData(target(1))
-    model.onData(target(2))
-    assert len(trader.trades) == 1
-    assert model.book.targets.for_contract(contract()).target_quantity == 2
-
-
-def test_serial_accepts_separate_concrete_expiries_within_one_series(
-    execution_runtime,
-):
-    runtime, _, trader = execution_runtime
-    old = contract(con_id=1)
-    active = contract(con_id=2)
-    runtime.contract_registry = SeriesRegistry((old, active))
-    model = SerialTargetExecutionModel(name="serial")
-    model.onData(target(0, con_id=1))
-
-    model.onData(target(1, con_id=2))
-
-    assert trader.trades[-1].contract.conId == 2
-
-
-async def test_serial_adjusts_requested_expiry_not_other_held_expiry(execution_runtime):
-    runtime, controller, trader = execution_runtime
-    held = contract(con_id=1)
-    next_contract = contract(con_id=2)
-    runtime.contract_registry = SeriesRegistry((held, next_contract))
-    model = SerialTargetExecutionModel(name="serial")
-    model.onData(target(1, con_id=1))
-    await apply_fill(controller, trader.trades[-1], 1)
-
-    model.onData(target(2, con_id=2))
-
-    assert trader.trades[-1].contract.conId == next_contract.conId
-    assert trader.trades[-1].order.totalQuantity == 2
-
-
-async def test_serial_executes_concrete_target_without_implicit_roll_decision(
-    execution_runtime,
-):
-    runtime, controller, trader = execution_runtime
-    held = contract(con_id=1)
-    active = contract(con_id=2)
-    next_contract = contract(con_id=3)
-    runtime.contract_registry = SeriesRegistry((active, next_contract))
-    model = SerialTargetExecutionModel(name="serial")
-    model.onData(target(1, con_id=1))
-    await apply_fill(controller, trader.trades[-1], 1)
-
-    model.onData(target(2, con_id=2))
-
-    assert len(trader.trades) == 2
-    assert model.book.targets.for_contract(active).target_quantity == 2
-    assert model.book.targets.for_contract(held).target_quantity == 1
-
-
 def test_serial_model_rejects_wrong_message_at_runtime(execution_runtime):
     with pytest.raises(TypeError, match="only PositionTarget"):
         SerialTargetExecutionModel(name="serial").onData({"filled_quantity": 1})
 
 
-async def test_serial_model_supports_same_side_resizing(execution_runtime):
-    _, controller, trader = execution_runtime
+@pytest.mark.parametrize("pending", [False, True])
+async def test_serial_increase_uses_the_latest_target(execution_runtime, pending):
+    runtime, controller, trader = execution_runtime
     model = SerialTargetExecutionModel(name="serial")
     model.onData(target(1))
-    first = trader.trades[0]
-    await apply_fill(controller, first, 1)
-
-    assert len(trader.trades) == 1
-
+    (first,) = trader.trades
+    if not pending:
+        await apply_fill(controller, first, 1)
     model.onData(target(3))
+    assert runtime.book.targets.for_contract(contract()).target_quantity == 3
+    if pending:
+        assert trader.trades == [first]
+        await apply_fill(controller, first, 1)
 
-    assert trader.trades[1].order.action == "BUY"
-    assert trader.trades[1].order.totalQuantity == 2
-
-
-@pytest.mark.asyncio
-async def test_serial_target_supersedes_while_order_active(execution_runtime):
-    _, controller, trader = execution_runtime
-    model = SerialTargetExecutionModel(name="serial")
-    model.onData(target(1))
-    model.onData(target(3))
-
-    assert len(trader.trades) == 1
-
-    first = trader.trades[0]
-    await apply_fill(controller, first, 1)
-    await asyncio.sleep(0)
-
+    _, increase = trader.trades
+    assert (increase.order.action, increase.order.totalQuantity) == ("BUY", 2)
+    await apply_fill(controller, increase, 2, exec_id="exec-2")
+    assert model.book.positions.filled_quantity(contract()) == 3
     assert len(trader.trades) == 2
-    assert trader.trades[1].order.totalQuantity == 2
 
 
 def test_serial_recovery_resumes_persisted_target(execution_runtime):

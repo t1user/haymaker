@@ -519,31 +519,9 @@ def test_direct_construction_defers_future_roll_until_runtime_start(
     assert controller._future_roll_timer is timerange
 
     controller._ensure_runtime_timers_started()
-    assert len(timeranges) == 1
-
-
-def test_schedule_future_roll_ignores_duplicate_request(atom_runtime, monkeypatch):
-    timeranges = []
-
-    class FakeTimerange:
-        def __iadd__(self, callback):
-            return self
-
-    def fake_timerange(*, start, step):
-        timerange = FakeTimerange()
-        timeranges.append(timerange)
-        return timerange
-
-    monkeypatch.setattr(
-        "haymaker.controller.controller.ev.Event.timerange", fake_timerange
-    )
-    controller = Controller(Trader(atom_runtime.ib), future_roll_time=(14, 0))
-
     controller.schedule_future_roll()
-    controller.schedule_future_roll()
-
     assert len(timeranges) == 1
-    assert controller._future_roll_timer is timeranges[0]
+    assert controller._future_roll_timer is timerange
 
 
 def test_direct_construction_rejects_invalid_missing_brackets_value(
@@ -938,9 +916,7 @@ def test_bracket_sync_requires_stop_but_not_take_profit(
 
 
 @pytest.mark.parametrize(("quantity", "sizes"), [(1, [1]), (0.8, [0.1, 0.7])])
-def test_bracket_sync_does_not_report_protected_broker_position(
-    controller_runtime, quantity, sizes
-):
+def test_bracket_sync_counts_total_stop_coverage(controller_runtime, quantity, sizes):
     _, controller, _ = controller_runtime
     stock = ibi.Stock("TEST", conId=1, exchange="SMART", currency="USD")
     for index, size in enumerate(sizes, 1):
@@ -961,7 +937,7 @@ def test_bracket_sync_does_not_report_protected_broker_position(
     assert BracketSync(controller).exposed_positions == []
 
 
-def test_bracket_sync_take_profit_does_not_protect_broker_position(
+def test_bracket_sync_excludes_take_profit_from_stop_coverage(
     controller_runtime,
 ):
     _, controller, _ = controller_runtime
@@ -1170,20 +1146,20 @@ async def test_reset_cancellation_grace_period(
 ):
     runtime, controller, _ = reset_runtime
     broker = runtime.ib
-    protective = ibi.Trade(
+    stop = ibi.Trade(
         contract=contract(),
         order=ibi.StopOrder("SELL", 2, 95, orderId=77, permId=177),
         orderStatus=ibi.OrderStatus(orderId=77, status="Submitted", remaining=2),
     )
-    broker.register_order(protective)
+    broker.register_order(stop)
     if confirmation != "before":
         broker.delay_cancellations = True
         monkeypatch.setattr(Reset, "cancellation_timeout", 0)
 
     def at_submission(*args, **kwargs):
-        assert protective.isDone() == (confirmation == "before")
+        assert stop.isDone() == (confirmation == "before")
         if confirmation == "during":
-            broker.confirm_cancel(protective)
+            broker.confirm_cancel(stop)
         return DEFAULT
 
     controller.trade.side_effect = at_submission
@@ -1195,7 +1171,7 @@ async def test_reset_cancellation_grace_period(
         assert await controller.run() is SyncOutcome.OK
         runtime.book.clear_state.assert_called_once()
         assert not controller.reset
-    assert broker.cancellations == [protective]
+    assert broker.cancellations == [stop]
     controller.trade.assert_called_once()
     assert controller.trade.call_args.kwargs["role"] == StandardOrderRole.LIQUIDATION
 

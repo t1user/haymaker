@@ -619,7 +619,7 @@ class Book:
                         state, protection=replace(state.protection, stop_installed=True)
                     )
                 )
-        if info.role in {"ROLL", "STOP_LOSS", "TAKE_PROFIT"}:
+        if info.role == "ROLL" or info.is_bracket:
             for roll in self.rolls.all(active_only=True):
                 updated = roll._with_order(info)
                 if updated != roll:
@@ -1538,7 +1538,7 @@ class Book:
                 )
             ):
                 raise ValueError("Review Flex ownership or previous correction")
-            if info.role in {"STOP_LOSS", "TAKE_PROFIT", "CLOSE"}:
+            if info.is_bracket or info.role == "CLOSE":
                 delta = sum_quantities(
                     fill_direction(r) * r.execution.shares for r in additions
                 )

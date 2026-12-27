@@ -388,8 +388,8 @@ class BracketExecutionModel(ExecutionModel):
     Args:
         signal_key: Required stable signal identity.
         stop: Required stop-loss leg.
-        take_profit: Optional take-profit leg. Stop-loss protection remains
-            critical even when no take-profit is configured.
+        take_profit: Optional take-profit leg. The stop-loss bracket is
+            required even when no take-profit is configured.
         which_contract: Role for a new automatic OPEN. NEXT is the default.
             Use ``ActiveNext.ACTIVE`` to open on the current expiry.
         future_roll_executor: Optional process-shared signal futures-roll
@@ -529,7 +529,9 @@ class BracketExecutionModel(ExecutionModel):
                 f"Signal {self.signal_key!r} is owned by {state.execution_model_name!r}"
             )
         inputs = (
-            self._protection_inputs(target.metadata) if target.target_quantity else {}
+            self._validated_bracket_inputs(target.metadata)
+            if target.target_quantity
+            else {}
         )
         self.book.update_signal_target(
             SignalTarget(
@@ -682,7 +684,9 @@ class BracketExecutionModel(ExecutionModel):
             "BracketExecutionModel does not support non-zero same-side resizing"
         )
 
-    def _protection_inputs(self, metadata: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _validated_bracket_inputs(
+        self, metadata: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
         """Retain only fields needed to reconstruct configured brackets."""
 
         required = {
@@ -788,7 +792,7 @@ class BracketExecutionModel(ExecutionModel):
             signal_key=self.signal_key,
             position_id=state.position_id,
             params={
-                **self._current_protection_inputs(state),
+                **self._held_bracket_inputs(state),
                 "target_created_at": accepted.target_created_at,
                 "target_quantity": accepted.target_quantity,
                 "metadata": dict(accepted.metadata),
@@ -799,7 +803,7 @@ class BracketExecutionModel(ExecutionModel):
         elif state.position_id:
             self.book.release_unfilled_entry(self.signal_key, state.position_id)
 
-    def _current_protection_inputs(self, state: SignalPosition) -> Mapping[str, Any]:
+    def _held_bracket_inputs(self, state: SignalPosition) -> Mapping[str, Any]:
         protection = self.book.protection.for_signal(state.signal_key)
         if protection is None or protection.position_id != state.position_id:
             raise RuntimeError("Position protection identity is unavailable")
@@ -825,7 +829,7 @@ class BracketExecutionModel(ExecutionModel):
             signal_key=self.signal_key,
             position_id=state.position_id,
             params={
-                **self._current_protection_inputs(state),
+                **self._held_bracket_inputs(state),
                 "target_created_at": accepted.target_created_at,
                 "target_quantity": accepted.target_quantity,
                 "metadata": dict(accepted.metadata),
@@ -904,7 +908,7 @@ class BracketExecutionModel(ExecutionModel):
         if info is None:
             raise RuntimeError("Entry order has no persisted evidence")
         if info.position_id != state.position_id:
-            return  # A delayed callback must never protect a subsequent position.
+            return  # A delayed callback must not install brackets on a later position.
         trade = self._entry_for_brackets(info, state)
         dynamic, has_take_profit = self._initial_oca_options(orders, state)
         self._install_brackets(trade, state, dynamic, has_take_profit)
@@ -1049,10 +1053,7 @@ class BracketExecutionModel(ExecutionModel):
         orders = self._position_orders(state)
         brackets = []
         for info in orders:
-            if info.role not in {
-                StandardOrderRole.STOP_LOSS,
-                StandardOrderRole.TAKE_PROFIT,
-            }:
+            if not info.is_bracket:
                 continue
             if info.rejected_take_profit_restoration:
                 self._failed_take_profit = state.position_id
@@ -1182,7 +1183,7 @@ class BracketExecutionModel(ExecutionModel):
         has_take_profit: bool,
     ) -> None:
         """Use the configured leg builders for both live and recovered entries."""
-        self._protection_inputs(self._current_protection_inputs(state))
+        self._validated_bracket_inputs(self._held_bracket_inputs(state))
         for leg, role, base_options in (
             (self.stop, StandardOrderRole.STOP_LOSS, self.stop_options),
             (

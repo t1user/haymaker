@@ -8,6 +8,8 @@ import ib_insync as ibi
 import pytest
 
 from haymaker.book import Book, OrderInfo
+from haymaker.book.rolls import BracketTerms
+from haymaker.components.execution._roll_brackets import _replacement_bracket
 from haymaker.misc import decode_tree, tree
 
 _MIGRATION = run_path(
@@ -429,6 +431,31 @@ def migration_client():
     return client
 
 
+def test_converted_trailing_stop_can_roll_without_saved_bracket_options():
+    source = migration_client()["legacy"]["orders"].documents[1]
+    trade = decode_tree(source["trade"])
+    # The recorded TRAIL had a zero limit and a literal "None" adjustment.
+    trade.order.orderType = "TRAIL"
+    trade.order.auxPrice = 125
+    trade.order.lmtPrice = 0
+    trade.order.trailStopPrice = 25924
+    trade.order.adjustedOrderType = "None"
+    source["trade"] = tree(trade)
+    info = OrderInfo.decode(convert_order(source, source_database="legacy"))
+    assert "exit_options" not in info.params
+    terms = BracketTerms.capture(info)
+    assert terms.order_id == 8 and terms.executed_quantity == 0
+    replacement = _replacement_bracket(
+        BracketTerms.decode(terms.encode()), 1, "new", 0.25
+    )
+    assert replacement.orderId == 0 and replacement.ocaGroup == "new"
+    assert replacement.action == "SELL" and replacement.totalQuantity == 1
+    assert replacement.orderType == "TRAIL"
+    assert replacement.trailStopPrice == 25925 and replacement.auxPrice == 125
+    assert replacement.lmtPrice == ibi.util.UNSET_DOUBLE
+    assert not replacement.adjustedOrderType
+
+
 def test_migration_defaults_to_non_mutating_dry_run():
     client = migration_client()
 
@@ -526,7 +553,7 @@ def test_component_order_is_refused_before_writes():
 def test_models_collection_copy_preserves_source_and_restores_existing_brackets(
     atom_runtime_factory, order_saver, state_saver, monkeypatch
 ):
-    """A protected position survives conversion and processes its next real fill."""
+    """Keep the original brackets through conversion and account for the next fill."""
     from haymaker.components import BracketExecutionModel, TrailingStop
     from haymaker.controller import Controller
 

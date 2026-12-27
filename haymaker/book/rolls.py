@@ -239,12 +239,12 @@ class BracketTerms:
         params = dict(info.params)
         local = params.pop("exit_options", None)
         order = info.trade.order
-        # Older orders have no saved placement inputs. Use only what is
-        # available. The wrapper can refresh the type and working prices.
+        # Converted brackets can lack saved placement options. The wrapper
+        # can refresh the order type and working prices in either case.
         options = dict(local) if local is not None else cls.order_options(order)
-        options.update(
-            orderType=order.orderType, totalQuantity=abs(info.signed_working_quantity)
-        )
+        executed = info.executed_quantity
+        remaining = abs(info._signed_working_quantity(executed))
+        options.update(orderType=order.orderType, totalQuantity=remaining)
         if (
             order.orderType == "FIX PEGGED"
             and order.adjustedTrailingAmount != ibi.util.UNSET_DOUBLE
@@ -254,7 +254,7 @@ class BracketTerms:
             price = getattr(order, name)
             if price != ibi.util.UNSET_DOUBLE:
                 options[name] = price
-        return cls(info.orderId, info.executed_quantity, options, params)
+        return cls(info.orderId, executed, options, params)
 
     def encode(self) -> dict[str, Any]:
         return {
@@ -266,16 +266,11 @@ class BracketTerms:
 
     @classmethod
     def decode(cls, data: Mapping[str, Any]) -> BracketTerms:
-        params = decode_tree(data["params"])
-        if "order" in data:
-            # Previous checkpoints admitted only unfilled brackets.
-            order = decode_tree(data["order"])
-            return cls(order.orderId, 0, cls.order_options(order), params)
         return cls(
             data["order_id"],
             finite_number(data["executed_quantity"], "executed_quantity"),
             decode_tree(data["options"]),
-            params,
+            decode_tree(data["params"]),
         )
 
 
@@ -352,7 +347,7 @@ class RollBrackets:
             )
         return cls(
             **{
-                **{k: v for k, v in data.items() if k != "filled"},
+                **data,
                 "participant": RollParticipant.decode(data["participant"]),
                 "terms": {
                     role: BracketTerms.decode(t) for role, t in data["terms"].items()
@@ -459,14 +454,15 @@ class RollState:
             raise ValueError("participant_index is outside participants")
         seen: set[int] = set()
         for key, brackets in self.brackets.items():
+            order_ids = brackets.order_ids()
             if (
                 key != brackets.participant.signal_key
                 or brackets.participant not in participants
                 or brackets.generation != self.generation
-                or seen & brackets.order_ids()
+                or seen & order_ids
             ):
                 raise ValueError("Signal roll bracket ownership conflict")
-            seen.update(brackets.order_ids())
+            seen.update(order_ids)
         if self.roll_order_id is not None and (
             type(self.roll_order_id) is not int
             or self.roll_order_id <= 0

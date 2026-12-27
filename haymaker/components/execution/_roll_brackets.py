@@ -15,7 +15,7 @@ def _zero_rejection(info: OrderInfo) -> bool:
     return info.rejected and not info.fills and not info.unsettled
 
 
-def _transfer_terms(term: BracketTerms) -> BracketTerms:
+def _resolve_bracket_trail(term: BracketTerms) -> BracketTerms:
     """Resolve the distance of an adjusted IB trail before cancelling it."""
     if term.options.get("orderType") != "FIX PEGGED":
         return term
@@ -33,14 +33,14 @@ def _transfer_terms(term: BracketTerms) -> BracketTerms:
     return replace(term, options=options)
 
 
-def _replacement_order(
-    info: BracketTerms,
+def _replacement_bracket(
+    term: BracketTerms,
     roll_price: float,
     oca_group: str,
     tick: float | None,
 ) -> ibi.Order:
     """Prepare a fresh bracket from the instructions frozen before cancellation."""
-    options = dict(_transfer_terms(info).options, ocaGroup=oca_group)
+    options = dict(term.options, ocaGroup=oca_group)
     _filter_bracket_prices(options)
     if tick is not None:
         _round_bracket_prices(options, tick, spread=roll_price)

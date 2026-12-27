@@ -197,7 +197,7 @@ and a newer observation during final marker confirmation.
   partial stop fill already reduced the holding. A cancelled remainder or
   shortfall requires review. The final fill sets a flat target except when
   another expiry of an automatic holding remains. In that case withdraw
-  the decision. For signals clear protection inputs and preserve the
+  the decision. For signals clear the saved bracket inputs and preserve the
   direction block. After suspension let reconciliation cancel remaining
   brackets. Keep the reservation until confirmed
   cancellations and a fresh comparison. Resume flat until a new target.
@@ -290,7 +290,7 @@ failure policy's priority over this request.
    and the [reset rules](#reset) during startup.
 4. Call `sync_brackets` for the configured missing-bracket policy. Recheck
    unsettled outcomes and changed holdings. Never treat missing evidence as
-   permission to install another stop. See [model responsibilities](runtime-and-components.md#signal-positions-and-protection).
+   permission to install another stop. See [model responsibilities](runtime-and-components.md#signal-positions-and-brackets).
 
 Verify with `tests/test_controller.py`, `tests/test_position_mismatch_policy.py`,
 `tests/test_bracket_recovery.py` and `tests/test_roll_end_to_end.py`. Check

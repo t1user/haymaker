@@ -261,7 +261,7 @@ evidence on both paths.
   interrupts registration and execution writes and verifies marker replay.
   A saved submission intent without a verified order requires review.
 - The signal and contract end-to-end tests, bracket recovery and
-  conversion tests check holdings and protection across restarts.
+  conversion tests check holdings and brackets across restarts.
   For cancelled remainders verify one actionable alert, no retry of the
   same decision and convergence on a newer decision. Distinguish a
   rejection, a local request and a sibling cancellation.

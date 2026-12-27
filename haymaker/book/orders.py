@@ -612,7 +612,7 @@ class OrderInfo(OrderAttribution):
     def is_restoration(self) -> bool:
         """Identify policy replacements independently of ordinary roll orders."""
         return (
-            self.role in {"STOP_LOSS", "TAKE_PROFIT"}
+            self.is_bracket
             and self.params.get("restored_bracket") is True
             and "roll_state_key" not in self.params
         )
@@ -703,7 +703,7 @@ class OrderInfo(OrderAttribution):
             reports=reports if len(reports) == len(required) else ()
         )
 
-    def _incomplete_reason(self) -> str | None:
+    def _incomplete_reason(self, quantity: float | None = None) -> str | None:
         """Classify normalized evidence identically during conversion and trading."""
         if self.review_reason or self.discrepancy or self.role == "UNKNOWN":
             return "review"
@@ -717,7 +717,7 @@ class OrderInfo(OrderAttribution):
             for record in self.fills
         ):
             return "execution"
-        return self.commission_status().wait
+        return self.commission_status(quantity).wait
 
     def _disconnect(self) -> None:
         for bindings in self._bindings.values():
@@ -812,11 +812,14 @@ class OrderInfo(OrderAttribution):
     @property
     def signed_working_quantity(self) -> float:
         """Return the unfilled signed quantity still working at IB."""
+        return self._signed_working_quantity()
+
+    def _signed_working_quantity(self, executed: float | None = None) -> float:
         if not self.active:
             return 0.0
-        remaining = float(
-            Decimal(str(self.working_size)) - Decimal(str(self.executed_quantity))
-        )
+        if executed is None:
+            executed = self.executed_quantity
+        remaining = float(Decimal(str(self.working_size)) - Decimal(str(executed)))
         return remaining if self.signed_total_quantity > 0 else -remaining
 
     def valid_fill(self, trade: ibi.Trade, fill: ibi.Fill | FillRecord) -> bool:

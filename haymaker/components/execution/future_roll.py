@@ -32,8 +32,8 @@ from ..messages import StandardOrderRole
 from ._bracket_prices import _bracket_price_fields
 from ._roll_brackets import (
     _check_group,
-    _transfer_terms,
-    _replacement_order,
+    _resolve_bracket_trail,
+    _replacement_bracket,
     _holding_matches,
     _zero_rejection,
 )
@@ -729,7 +729,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         )
 
     def _verify_waiting_stop(self, position: SignalPosition) -> None:
-        """Protect the completed entry before the spread can move it."""
+        """Verify the stop-loss bracket before rolling a completed entry."""
         key = position.signal_key
         protection = self.book.protection.for_signal(key)
         if protection and not protection.stop_installed:
@@ -830,7 +830,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                     self._block(current, "Unconfirmed bracket restoration")
                 else:
                     log.warning(
-                        "Roll waiting for %s, check unprotected holdings %s",
+                        "Roll waiting for %s, check brackets on holdings %s",
                         current.stage,
                         current.participants,
                     )
@@ -983,7 +983,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 return
             try:
                 terms = {
-                    info.role: _transfer_terms(BracketTerms.capture(info))
+                    info.role: _resolve_bracket_trail(BracketTerms.capture(info))
                     for info in brackets
                 }
             except ValueError as exc:
@@ -1264,7 +1264,7 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                         state, "Holding or order changed during roll bracket submission"
                     )
                     return
-                order = _replacement_order(
+                order = _replacement_bracket(
                     term,
                     state.reference_price or 0,
                     group.oca_group,

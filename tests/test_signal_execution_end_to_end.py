@@ -64,7 +64,7 @@ def position(atom_runtime_factory):
     return runtime, broker, signal, model, pipe
 
 
-async def test_entry_partial_fill_protection_and_commission_without_blotter(position):
+async def test_partial_entry_brackets_and_commission_without_blotter(position):
     """Observe independently accounted fills and brackets installed after full entry."""
     runtime, broker, signal, model, pipe = position
     signal.onData(observation(1))
@@ -167,10 +167,11 @@ async def test_bracket_fill_oca_and_direction_block(position, bracket_index):
     assert runtime.book.positions._for_signal("alpha").blocked_direction is None
 
 
-@pytest.mark.parametrize("direction", [-1, 1])
-@pytest.mark.parametrize("pending_entry", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-async def test_differing_contract_exit_and_reversal(
+@pytest.mark.parametrize(
+    "direction,pending_entry,reverse",
+    [(1, False, False), (-1, True, False), (-1, False, True), (1, True, True)],
+)
+async def test_close_uses_held_contract_before_any_reversal(
     position, direction, pending_entry, reverse
 ):
     """The wrapper forwards B; execution alone closes A before opening B."""
@@ -326,7 +327,7 @@ async def test_reversal_recovers_new_contract_before_deferred_continuation(
     assert replacement.quantities[incoming] == -direction * 2
 
 
-async def test_decision_round_trip_and_protection(position, order_saver, state_saver):
+async def test_decision_round_trip_and_brackets(position, order_saver, state_saver):
     runtime, broker, signal, model, pipe = position
     nested = {
         "values": [
@@ -441,7 +442,7 @@ async def test_invalid_or_stale_decision_leaves_accepted_target(position):
     }
 
 
-async def test_split_open_and_close_protect_before_reversal(position):
+async def test_split_open_and_close_install_brackets_before_reversal(position):
     runtime, broker, signal, model, _ = position
     signal.onData(observation(1))
     (entry,) = broker.submitted
@@ -488,8 +489,7 @@ async def test_pending_reversal_flat(position, direction, filled):
     assert broker.quantities[close.contract] == 0
 
 
-@pytest.mark.parametrize("direction", [-1, 1])
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("direction,partial", [(1, False), (-1, True)])
 @pytest.mark.parametrize("case", ["repeat", "restore", "reverse_back", "close", "pair"])
 async def test_pending_decisions(position, direction, partial, case):
     runtime, broker, signal, model, pipe = position

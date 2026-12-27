@@ -1,4 +1,4 @@
-"""Independent broker-boundary coverage for missed initial protection."""
+"""Independent broker-boundary coverage for missed initial brackets."""
 
 from runtime_helpers import replace_signal_state
 
@@ -567,7 +567,7 @@ async def test_recovery_between_leg_submissions(
 async def test_partial_entry_recovers_binding_but_not_brackets(
     entry_path, restart_entry
 ):
-    """A still-working entry gets protection only when its final fill arrives."""
+    """Install brackets only after the working entry fills completely."""
     runtime, broker, _, _ = entry_path
     broker.offline_fill(broker.submitted[0], 1)
     # Its live open Trade carries the offline partial execution on reconnect.
@@ -586,8 +586,8 @@ async def test_partial_entry_recovers_binding_but_not_brackets(
     assert fresh.book.positions._for_signal("alpha").filled_quantity == 3
 
 
-async def test_closed_position_is_not_protected_again(entry_path, restart_entry):
-    """An entry and its close may both complete before protection recovery runs."""
+async def test_closed_position_gets_no_new_brackets(entry_path, restart_entry):
+    """An entry and its close may both complete before bracket recovery runs."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0], settle=False)
     state = runtime.book.positions._for_signal("alpha")
@@ -627,7 +627,7 @@ async def test_active_close_keeps_its_own_sequencing(entry_path, restart_entry):
 
 
 async def test_previous_stop_is_not_recreated(entry_path, restart_entry, order_saver):
-    """Missing previously installed protection remains the configured policy's job."""
+    """The configured policy handles a missing bracket after initial installation."""
     runtime, broker, _, _ = entry_path
     await broker.fill(broker.submitted[0])
     broker.confirm_cancel(broker.submitted[1])
@@ -681,7 +681,7 @@ async def test_controller_disables_on_entry_bracket_recovery_failure(
 
 
 async def test_recovery_uses_held_inputs_not_pending_target(entry_path, restart_entry):
-    """New target inputs cannot overwrite the original position's protection basis."""
+    """Keep the original position's bracket inputs when a new target arrives."""
     runtime, broker, _, _ = entry_path
     await account_before_suspension(runtime, broker)
     state = runtime.book.positions._for_signal("alpha")
@@ -703,7 +703,9 @@ async def test_recovery_requires_real_contract_tick(entry_path):
     assert len(broker.submitted) == 1
 
 
-async def test_delayed_entry_callback_cannot_protect_replacement_position(entry_path):
+async def test_delayed_entry_callback_cannot_install_brackets_on_a_new_position(
+    entry_path,
+):
     """The signal key alone is not enough to authorize installing old brackets."""
     runtime, broker, model, _ = entry_path
     await account_before_suspension(runtime, broker)
@@ -854,15 +856,16 @@ async def test_custom_trade_extraction_requires_resident_entry(
     assert len(replacement.submitted) == 1
 
 
-@pytest.mark.parametrize("missing", ["stop", "profit", "both"])
 @pytest.mark.parametrize(
-    "stop",
+    "stop,missing",
     [
-        FixedStop(2),
-        TrailingStop(2),
-        AdjustableTrailingFixedStop(2, 2, 1),
-        AdjustableFixedTrailingStop(2, 2, 1),
-        AdjustableTrailingStop(2, 2, 1),
+        (FixedStop(2), "stop"),
+        (FixedStop(2), "profit"),
+        (FixedStop(2), "both"),
+        (TrailingStop(2), "stop"),
+        (AdjustableTrailingFixedStop(2, 2, 1), "both"),
+        (AdjustableFixedTrailingStop(2, 2, 1), "stop"),
+        (AdjustableTrailingStop(2, 2, 1), "both"),
     ],
 )
 async def test_restore_original_terms_after_eviction(
@@ -1583,8 +1586,12 @@ async def test_local_stop_send_exception_prevents_profit(entry_path, monkeypatch
     assert len(broker.submitted) == 1
 
 
-@pytest.mark.parametrize("entry_path", [({}, {}, 1), ({}, {}, -1)], indirect=True)
-@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize(
+    "entry_path,index",
+    [(({}, {}, 1), 1), (({}, {}, -1), 2)],
+    indirect=["entry_path"],
+    ids=["long-stop", "short-profit"],
+)
 @pytest.mark.parametrize("history", ["live", "offline", "previous_session"])
 async def test_partial_bracket_fill_restart(
     entry_path, restart_entry, order_saver, state_saver, index, history

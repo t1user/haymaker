@@ -122,7 +122,7 @@ def _legacy_timestamp(*values: Any, name: str) -> datetime:
     raise ValueError(f"legacy {name} timestamp is required")
 
 
-def _legacy_protection_inputs(params: Mapping[str, Any]) -> dict[str, Any]:
+def _legacy_bracket_inputs(params: Mapping[str, Any]) -> dict[str, Any]:
     """Recover volatility inputs recorded by legacy bracket creation."""
 
     inputs: dict[str, Any] = {}
@@ -256,9 +256,7 @@ def convert_latest_strategy_snapshot(
         blocked_direction = int(lock) if not quantity and lock in (-1, 1) else None
         if quantity:
             position_id = state.get("position_id") or None
-            protection_inputs = _legacy_protection_inputs(
-                dict(state.get("params") or {})
-            )
+            protection_inputs = _legacy_bracket_inputs(dict(state.get("params") or {}))
         else:
             # A settled flat snapshot can still describe its previous entry.
             contract = None
@@ -669,7 +667,7 @@ class _Plan:
             raise ValueError(
                 f"Missing legacy snapshot signal for orderId={info.orderId}"
             )
-        if info.active and info.role not in {"STOP_LOSS", "TAKE_PROFIT"}:
+        if info.active and not info.is_bracket:
             raise ValueError(
                 f"Finish pending {info.role} orderId={info.orderId} before migration"
             )
@@ -708,12 +706,14 @@ class _Plan:
                 r.execution.permId and info.permId and r.execution.permId != info.permId
             ):
                 raise ValueError("Ambiguous broker fill identity")
-        quantity = info.executed_quantity
+        quantity, price = info.execution_totals()
+        # Terminal classification already checks execution gaps before fees.
+        # A working bracket still needs its own execution check.
+        reason = info._incomplete_reason(quantity)
         if (
-            info.execution_gap()
-            or quantity != info.required_quantity
-            or quantity > abs(info.signed_total_quantity)
-            or info._incomplete_reason() not in {None, "commission", "working"}
+            quantity != info.required_quantity
+            or reason not in {None, "commission", "working"}
+            or (reason == "working" and info.execution_gap())
         ):
             raise ValueError(
                 f"Unproven accounted quantity or incomplete evidence on orderId={info.orderId}; review before conversion"
@@ -732,11 +732,13 @@ class _Plan:
                 if key in self.entries or info.role == "ROLL":
                     self.entries[key] = None
                 else:
-                    self.entries[key] = self._verified_entry(info, decode_tree(state))
+                    self.entries[key] = self._verified_entry(
+                        info, decode_tree(state), quantity, price
+                    )
 
     @staticmethod
     def _verified_entry(
-        info: OrderInfo, state: Mapping[str, Any]
+        info: OrderInfo, state: Mapping[str, Any], executed: float, price: float | None
     ) -> tuple[ibi.Contract, float, float] | None:
         """Cross-check the original dev stop memo against a complete attributed OPEN."""
         memo = (state.get("params") or {}).get("stop-loss")
@@ -744,7 +746,6 @@ class _Plan:
             return None
         trade = info.trade
         quantity = state["position"]
-        executed, price = info.execution_totals()
         if (
             info.signed_total_quantity != quantity
             or executed != abs(quantity)

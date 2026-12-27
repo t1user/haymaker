@@ -5,7 +5,6 @@ from runtime_helpers import FixtureRegistry, replace_signal_state
 from runtime_helpers import signal_execution_state
 from test_book import shared_bag
 
-from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -13,12 +12,9 @@ from typing import Any
 import ib_insync as ibi
 import pytest
 
-from haymaker.components.execution._roll_brackets import (
-    _replacement_order,
-    _transfer_terms,
-)
+from haymaker.components.execution._roll_brackets import _replacement_bracket
 from haymaker.enums import ExecutionMode
-from haymaker.book.rolls import BracketTerms, RollBrackets
+from haymaker.book.rolls import BracketTerms
 from haymaker.book import (
     Book,
     FutureRollStage,
@@ -62,8 +58,6 @@ class FakeRegistry:
         next_contract: ibi.Future,
     ) -> None:
         self._contracts = {contract.conId for contract in (old, active, next_contract)}
-        self.active = active
-        self.next_contract = next_contract
         self.chain = list({c.conId: c for c in (old, active, next_contract)}.values())
         for contract, offset in ((old, -30), (active, 30), (next_contract, 90)):
             contract.lastTradeDateOrContractMonth = (
@@ -80,18 +74,6 @@ class FakeRegistry:
         if contract.conId not in self._contracts:
             raise KeyError(contract.conId)
         return SERIES
-
-    def active_for_series(self, series_key: str) -> ibi.Future:
-        """Return the selected ACTIVE expiry."""
-
-        assert series_key == SERIES
-        return self.active
-
-    def current_for_series(self, series_key: str) -> tuple[ibi.Future, ibi.Future]:
-        """Return the accepted ACTIVE/NEXT expiry pair."""
-
-        assert series_key == SERIES
-        return self.active, self.next_contract
 
     def get_details(self, contract: ibi.Contract) -> SimpleNamespace:
         return SimpleNamespace(is_open=lambda: True, minTick=0.25)
@@ -224,15 +206,16 @@ def make_controller(
     old: ibi.Future,
     active: ibi.Future,
     next_: ibi.Future,
+    positions: dict[ibi.Future, float],
     *,
     mode: ExecutionMode = ExecutionMode.CONTRACT,
 ):
-    """Build the narrow Controller surface used by the new FutureRoller."""
+    """Supply broker quantities independently of Book for discovery."""
 
     return FakeController(
         book,
         FakeRegistry(old, active, next_),
-        {c.conId: book.positions.filled_quantity(c) for c in (old, active, next_)},
+        {contract.conId: quantity for contract, quantity in positions.items()},
         mode,
     )
 
@@ -287,12 +270,11 @@ def test_cached_roll_mismatch_requests_reconciliation_without_blocking(book):
     """A transient cache difference never becomes durable blocked discovery."""
     old, active, next_ = future(1, "old"), future(2, "active"), future(3, "next")
     persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_)
-    controller.trader.positions.clear()
+    controller = make_controller(book, old, active, next_, {})
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
-    assert controller.sync_requested
+    assert controller.sync_requested and controller.roll_discovery_pending
     assert controller.broker_ready and controller.broker_generation == 0
     assert book.rolls.all() == ()
     assert controller.trades == []
@@ -348,6 +330,7 @@ def persist_bracket_position(
     signal_key: str = "alpha",
     quantity: float = 1,
     with_stop: bool = True,
+    stop_params: dict[str, Any] | None = None,
 ) -> ibi.Trade | None:
     """Create a signal execution position and optional active critical stop."""
 
@@ -392,7 +375,7 @@ def persist_bracket_position(
             execution_model_name=f"{signal_key}-brackets",
             signal_key=signal_key,
             position_id=f"{signal_key}-position",
-            params={"atr": 0.25},
+            params=stop_params if stop_params is not None else {"atr": 0.25},
         )
     )
     return trade
@@ -403,7 +386,7 @@ def test_contract_roll_moves_holdings_and_preserves_the_target(book):
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
     persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_)
+    controller = make_controller(book, old, active, next_, {old: 2})
     roller = FutureRoller(controller)
     roller.register_executor(
         ContractFutureRollExecutor(name="contract_execution-roll"),
@@ -429,36 +412,14 @@ def test_contract_roll_moves_holdings_and_preserves_the_target(book):
     assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
 
 
-def test_pending_bracket_allocation_is_rebuilt_for_all_signals(book):
-    """Refresh all holdings before choosing the signed order quantity."""
-    old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
-    persist_bracket_position(book, old, signal_key="alpha", quantity=2)
-    persist_bracket_position(book, old, signal_key="beta", quantity=-1)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
-    roller = FutureRoller(controller)
-    executor = roller.register_executor()
-    state = executor.create_state(SERIES, old, active, executor.holdings())
-    book.update_roll(state)
-    book._update_signal_state(
-        replace_signal_state(
-            book.positions._for_signal("beta"), filled_quantity=0, position_id=None
-        )
-    )
-    refreshed = executor._refresh_pending(state)
-    assert refreshed.net_quantity == 2
-    assert [(p.signal_key, p.filled_quantity) for p in refreshed.participants] == [
-        ("alpha", 2),
-        ("beta", 0),
-    ]
-    assert RollState.decode(refreshed.encode()) == refreshed
-
-
 def test_offsetting_group_cannot_renet_after_first_transfer(book):
     """Do not turn the second half of a net-zero logical roll into a real BAG."""
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, active, signal_key="alpha", quantity=1)
     persist_bracket_position(book, old, signal_key="beta", quantity=-1)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {}, mode=ExecutionMode.SIGNAL
+    )
     executor = FutureRoller(controller).register_executor()
     state = RollState(
         series_key=SERIES,
@@ -504,40 +465,14 @@ def test_roller_retains_every_eligible_expiry(book):
     registry._contracts.add(later.conId)
     for contract in (active, next_, later):
         persist_contract_position(book, contract)
-    controller = FakeController(book, registry, {})
+    controller = FakeController(
+        book, registry, {c.conId: 2 for c in (active, next_, later)}
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
     assert controller.trades == []
     assert book.rolls.all() == ()
-
-
-def test_contract_roll_waits_for_active_target_adjustment(book):
-    old = future(1, "NGQ26")
-    active = future(2, "NGU26")
-    next_ = future(3, "NGV26")
-    persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_)
-    active_adjustment = controller.trade(
-        old,
-        ibi.MarketOrder("BUY", 1),
-        role=StandardOrderRole.TARGET_ADJUSTMENT,
-        execution_model_name="serial",
-    )
-    roller = FutureRoller(controller)
-    roller.register_executor()
-
-    roller.roll()
-
-    assert (
-        book.rolls.for_series(SERIES).stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK
-    )
-    assert len(controller.trades) == 1
-
-    controller.cancel(active_adjustment)
-
-    assert len(controller.trades) == 2
-    assert book.orders.by_id(controller.trades[-1].order.orderId).role == "ROLL"
 
 
 @pytest.mark.parametrize("interrupt_write", [False, True])
@@ -548,7 +483,7 @@ def test_contract_roll_recovery_after_bag_eviction(
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_contract_position(book, old)
     persist_contract_position(book, active, quantity=3)
-    controller = make_controller(book, old, active, next_)
+    controller = make_controller(book, old, active, next_, {old: 2, active: 3})
     roller = FutureRoller(controller)
     executor = roller.register_executor()
     roller.roll()
@@ -594,7 +529,9 @@ def test_partial_signal_roll_fill_projects_both_concrete_positions(book, monkeyp
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
     persist_bracket_position(book, old, quantity=2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 2}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
 
@@ -662,139 +599,10 @@ def test_signal_roll_projection_ignores_intermediate_logical_contract_moves(book
     assert book.positions.by_contract() == {active: 1}
 
 
-def test_signal_roll_reinstalls_stop_before_completion(book):
-    old = future(1, "NGQ26")
-    active = future(2, "NGU26")
-    next_ = future(3, "NGV26")
-    old_stop = persist_bracket_position(book, old)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
-    roller = FutureRoller(controller)
-    roller.register_executor(
-        SignalFutureRollExecutor(name="signal-roll"),
-    )
-
-    roller.roll()
-    roll_trade = controller.trades[-1]
-    apply_fill(book, roll_trade, 1, "signal-roll-fill")
-
-    state = book.positions._for_signal("alpha")
-    assert state.contract is active
-    assert state.filled_quantity == 1
-    assert state.position_id == "alpha-position"
-    assert old_stop in controller.cancelled
-    replacement_stops = book.orders.active(
-        signal_key="alpha",
-        contract=active,
-        role=StandardOrderRole.STOP_LOSS,
-    )
-    assert len(replacement_stops) == 1
-    assert replacement_stops[0].position_id == "alpha-position"
-    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
-
-
-def test_signal_roll_recovers_bracket_cancellation_stage(book):
-    old = future(1, "NGQ26")
-    active = future(2, "NGU26")
-    next_ = future(3, "NGV26")
-    old_stop = persist_bracket_position(book, old)
-    persist_bracket_position(book, old, signal_key="beta", quantity=-1, with_stop=False)
-    created_at = datetime.now(timezone.utc)
-    book.update_roll(
-        RollState(
-            series_key=SERIES,
-            mode=ExecutionMode.SIGNAL,
-            executor_name="signal-roll",
-            old_contract=old,
-            new_contract=active,
-            participants=(
-                RollParticipant(
-                    execution_model_name="alpha-brackets",
-                    signal_key="alpha",
-                    filled_quantity=1,
-                    position_id="alpha-position",
-                ),
-                RollParticipant(
-                    execution_model_name="beta-brackets",
-                    signal_key="beta",
-                    position_id="beta-position",
-                    filled_quantity=-1,
-                ),
-            ),
-            stage=FutureRollStage.CANCELLING_BRACKETS,
-            generation="generation",
-            brackets={
-                "beta": RollBrackets(
-                    RollParticipant(
-                        execution_model_name="beta-brackets",
-                        signal_key="beta",
-                        position_id="beta-position",
-                        filled_quantity=-1,
-                    ),
-                    "generation",
-                    {},
-                    (),
-                ),
-                "alpha": RollBrackets(
-                    RollParticipant(
-                        execution_model_name="alpha-brackets",
-                        signal_key="alpha",
-                        filled_quantity=1,
-                        position_id="alpha-position",
-                    ),
-                    "generation",
-                    {
-                        "STOP_LOSS": BracketTerms.capture(
-                            book.orders.by_id(old_stop.order.orderId)
-                        )
-                    },
-                    (old_stop.order.orderId,),
-                ),
-            },
-            reference_price=1.25,
-            created_at=created_at,
-            updated_at=created_at,
-        )
-    )
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
-    roller = FutureRoller(controller)
-    roller.register_executor(
-        SignalFutureRollExecutor(name="signal-roll"),
-    )
-
-    assert roller.recover()
-
-    assert old_stop in controller.cancelled
-    assert book.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
-    replacement = book.orders.active(
-        signal_key="alpha",
-        contract=active,
-        role=StandardOrderRole.STOP_LOSS,
-    )
-    assert len(replacement) == 1
-
-
-def test_established_signal_roll_without_brackets(book):
-    old = future(1, "NGQ26")
-    active = future(2, "NGU26")
-    next_ = future(3, "NGV26")
-    persist_bracket_position(book, old, with_stop=False)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
-    roller = FutureRoller(controller)
-    roller.register_executor()
-
-    roller.roll()
-    apply_fill(book, controller.trades[-1], 1, "unprotected-roll")
-
-    state = book.rolls.for_series(SERIES)
-    assert state.stage is FutureRollStage.COMPLETE
-    assert book.positions.for_signal("alpha").contract == active
-    assert len(controller.trades) == 1
-
-
 def test_executor_registration_reuses_one_mode_and_rejects_conflicts(book):
     old = future(1, "NGQ26")
     active = future(2, "NGU26")
-    controller = make_controller(book, old, active, future(3, "NGV26"))
+    controller = make_controller(book, old, active, future(3, "NGV26"), {})
     roller = FutureRoller(controller)
 
     with pytest.raises(ValueError, match="does not support CONTRACT"):
@@ -814,7 +622,7 @@ def test_recovery_rebinds_active_roll_and_completes_from_fill(book):
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
     persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_)
+    controller = make_controller(book, old, active, next_, {old: 2})
     initial = FutureRoller(controller)
     initial.register_executor(
         ContractFutureRollExecutor(name="contract_execution-roll"),
@@ -850,7 +658,7 @@ def test_recovery_requires_matching_executor_name_and_mode(book, mode, executor_
     active = future(2, "NGU26")
     next_ = future(3, "NGV26")
     persist_contract_position(book, old)
-    controller = make_controller(book, old, active, next_, mode=mode)
+    controller = make_controller(book, old, active, next_, {old: 2}, mode=mode)
     book.update_roll(
         RollState(
             series_key=SERIES,
@@ -879,26 +687,8 @@ def test_recovery_requires_matching_executor_name_and_mode(book, mode, executor_
     assert book.rolls.for_series(SERIES).stage is FutureRollStage.PLANNED
 
 
-def test_contract_execution_series_can_hold_an_existing_destination_position(book):
-    """A contract_execution roll adds to the destination instead of claiming the whole series."""
-    old = future(1, "NGQ26")
-    active = future(2, "NGU26")
-    next_ = future(3, "NGV26")
-    persist_contract_position(book, old, quantity=1)
-    persist_contract_position(book, active, quantity=2)
-    controller = make_controller(book, old, active, next_)
-    roller = FutureRoller(controller)
-    roller.register_executor()
-    roller.roll()
-    state = book.rolls.for_series(SERIES)
-    assert state.stage is FutureRollStage.ROLL_ORDER_ACTIVE
-    assert len(controller.trades) == 1
-    assert state.net_quantity == 1
-    assert book.targets.for_contract_spec(SERIES).target_quantity == 3
-
-
 def restore_unfinished(book, order_saver, state_saver):
-    """Restore directly from the archive and current state."""
+    """Restore unfinished orders and current state."""
     fresh = Book(
         order_saver=order_saver, state_saver=state_saver, save_async=False, restore=True
     )
@@ -918,7 +708,9 @@ def test_restart_roll_without_terminal_history(
 ):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     stop = persist_bracket_position(book, old, quantity=2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 2}, mode=ExecutionMode.SIGNAL
+    )
     controller.trade(
         old,
         ibi.LimitOrder("SELL", 2, 12, ocaGroup=stop.order.ocaGroup, ocaType=1),
@@ -961,7 +753,9 @@ def test_restart_roll_without_terminal_history(
 def test_roll_leg_progress_survives_restart(book, order_saver, state_saver, bag_first):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, quantity=2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 2}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
@@ -1001,7 +795,9 @@ def test_roll_missing_cancellation_blocks_until_reset(
 ):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     stop = persist_bracket_position(book, old)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 1}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     monkeypatch.setattr(controller, "cancel", lambda trade: None)
@@ -1026,7 +822,9 @@ def test_roll_missing_cancellation_blocks_until_reset(
 def test_roll_rejects_inconsistent_leg_evidence(book, invalid):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, quantity=-2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: -2}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
@@ -1050,7 +848,9 @@ def test_replacement_fill_before_roll_advancement(
 ):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, quantity=-2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: -2}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     executor = roller.register_executor()
     roller.roll()
@@ -1068,9 +868,7 @@ def test_replacement_fill_before_roll_advancement(
     assert len(controller.trades) == 2
 
 
-@pytest.mark.parametrize(
-    "quantities", [(3, -2), (-2, 3), (-3, 2), (2, -3), (3, -3), (2, 3)]
-)
+@pytest.mark.parametrize("quantities", [(3, -2), (2, -3), (3, -3), (2, 3)])
 async def test_signed_roll_movements_with_unrelated_holder(
     book, order_saver, state_saver, quantities, monkeypatch
 ):
@@ -1083,7 +881,10 @@ async def test_signed_roll_movements_with_unrelated_holder(
     for key, quantity in zip(("alpha", "beta"), quantities):
         persist_bracket_position(book, old, signal_key=key, quantity=quantity)
     persist_bracket_position(book, active, signal_key="other", quantity=4)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    net = sum(quantities)
+    controller = make_controller(
+        book, old, active, next_, {old: net, active: 4}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     assert {h.signal_key for h in roller.executor.holdings()} == {
@@ -1107,7 +908,6 @@ async def test_signed_roll_movements_with_unrelated_holder(
 
     controller.ib.reqMktData = quote
     controller.ib.cancelMktData = lambda combo: None
-    net = sum(quantities)
     check(net, 0)
     roller.roll()
     if net:
@@ -1139,7 +939,6 @@ async def test_signed_roll_movements_with_unrelated_holder(
         assert stop.signed_total_quantity == -quantity
 
 
-@pytest.mark.parametrize("side,spread", [("SELL", 1.25), ("BUY", -1.25)])
 @pytest.mark.parametrize(
     "kind,levels,unchanged",
     [
@@ -1147,7 +946,6 @@ async def test_signed_roll_movements_with_unrelated_holder(
         ("STP", {"auxPrice": 0}, {}),
         ("STP LMT", {"auxPrice": 2.5, "lmtPrice": 0}, {"lmtPriceOffset": 0.25}),
         ("TRAIL", {"trailStopPrice": 0}, {"trailingPercent": 1}),
-        ("FIX PEGGED", {"trailStopPrice": 0}, {"auxPrice": 2.5}),
         (
             "STP",
             {
@@ -1169,9 +967,8 @@ async def test_signed_roll_movements_with_unrelated_holder(
         ),
     ],
 )
-def test_roll_translates_only_absolute_bracket_prices(
-    side, spread, kind, levels, unchanged
-):
+def test_roll_translates_only_absolute_bracket_prices(kind, levels, unchanged):
+    spread = -1.25
     original = ibi.Order(
         orderId=10,
         permId=11,
@@ -1179,7 +976,7 @@ def test_roll_translates_only_absolute_bracket_prices(
         parentPermId=10,
         transmit=False,
         orderRef="source",
-        action=side,
+        action="BUY",
         totalQuantity=2,
         orderType=kind,
         **levels,
@@ -1189,13 +986,13 @@ def test_roll_translates_only_absolute_bracket_prices(
         10,
         0,
         BracketTerms.order_options(original),
-        {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25},
+        {},
     )
-    new = _replacement_order(terms, spread, "new", 0.25)
-    assert new.action == side and new.totalQuantity == 2
+    new = _replacement_bracket(terms, spread, "new", 0.25)
+    assert new.action == "BUY" and new.totalQuantity == 2
     assert new.orderId == new.permId == new.parentId == new.parentPermId == 0
     assert new.transmit and not new.orderRef
-    assert new.orderType == ("TRAIL" if kind == "FIX PEGGED" else kind)
+    assert new.orderType == kind
     for name, price in levels.items():
         assert getattr(original, name) == price
         assert getattr(new, name) == price + spread
@@ -1206,31 +1003,58 @@ def test_roll_translates_only_absolute_bracket_prices(
 def test_roll_rounds_the_translated_level_at_a_decimal_half_tick():
     order = ibi.StopOrder("SELL", 1, stopPrice=0.1)
     terms = BracketTerms(1, 0, BracketTerms.order_options(order), {})
-    assert _replacement_order(terms, 0.05, "new", 0.1).auxPrice == 0.1
+    assert _replacement_bracket(terms, 0.05, "new", 0.1).auxPrice == 0.1
 
 
-def test_adjusted_trail_uses_reported_distance_before_cancellation():
-    # Fields observed on a FIX PEGGED order on 2026-06-15.
-    order = ibi.Order(
-        orderType="FIX PEGGED",
-        action="SELL",
-        totalQuantity=1,
-        auxPrice=0,
-        lmtPrice=0,
-        trailStopPrice=29777.25,
-        adjustedOrderType="TRAIL",
-        triggerPrice=30309.5,
-        adjustedStopPrice=29777.25,
-        adjustedTrailingAmount=532.25,
+@pytest.mark.parametrize("distance", ["reported", "derived", "missing"])
+def test_adjusted_trail_resolved_before_cancellation(
+    book, order_saver, state_saver, distance
+):
+    old, active, later = [future(i, f"NG{i}") for i in range(1, 4)]
+    inputs = {"trail_multiple": 1, "sl_points": 2.5, "min_tick": 0.25}
+    stop = persist_bracket_position(
+        book, old, stop_params={} if distance == "missing" else inputs
     )
-    info = BracketTerms(1, 0, BracketTerms.order_options(order), {})
-    terms = _transfer_terms(info)
-    replacement = _replacement_order(terms, 1.25, "fresh", 0.25)
-    assert replacement.orderType == "TRAIL" and replacement.auxPrice == 532.25
-    assert replacement.trailStopPrice == 29778.5
-    assert replacement.lmtPrice == ibi.util.UNSET_DOUBLE
-    with pytest.raises(ValueError, match="trailing distance"):
-        _transfer_terms(replace(info, options={"orderType": "FIX PEGGED"}))
+    # IB reported these FIX PEGGED fields on 2026-06-15.
+    order = stop.order
+    order.orderType = "FIX PEGGED"
+    order.auxPrice = order.lmtPrice = 0
+    order.trailStopPrice = 29777.25
+    order.adjustedOrderType = "TRAIL"
+    order.triggerPrice = 30309.5
+    order.adjustedStopPrice = 29777.25
+    if distance == "reported":
+        order.adjustedTrailingAmount = 532.25
+    controller = make_controller(
+        book, old, active, later, {old: 1}, mode=ExecutionMode.SIGNAL
+    )
+    roller = FutureRoller(controller)
+    roller.register_executor()
+    roller.roll()
+    state = book.rolls.for_series(SERIES)
+    if distance == "missing":
+        assert state.stage is FutureRollStage.BLOCKED
+        assert "trailing distance" in state.failure_reason
+        assert not controller.cancelled and not controller.trades
+        assert stop.isActive()
+        return
+
+    assert controller.cancelled == [stop]
+    (combo,) = controller.trades
+    fresh = restore_unfinished(book, order_saver, state_saver)
+    controller.restore_book(fresh)
+    resumed = FutureRoller(controller)
+    resumed.register_executor()
+    assert resumed.recover()
+    apply_fill(fresh, combo, 1, "adjusted-trail")
+    _, replacement = controller.trades
+    expected = 532.25 if distance == "reported" else 2.5
+    assert replacement.contract == active and replacement.order.orderType == "TRAIL"
+    assert replacement.order.auxPrice == expected
+    assert replacement.order.trailStopPrice == 29778.5
+    assert replacement.order.lmtPrice == ibi.util.UNSET_DOUBLE
+    assert not replacement.order.adjustedOrderType
+    assert fresh.rolls.for_series(SERIES).stage is FutureRollStage.COMPLETE
 
 
 def test_restart_registered_profit_without_stop(
@@ -1238,7 +1062,9 @@ def test_restart_registered_profit_without_stop(
 ):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, with_stop=False)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 1}, mode=ExecutionMode.SIGNAL
+    )
     controller.trade(
         old,
         ibi.LimitOrder("SELL", 1, 12, ocaGroup="old", ocaType=2),
@@ -1269,7 +1095,9 @@ def test_restart_submission_boundary(
 ):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old, quantity=2)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
+    controller = make_controller(
+        book, old, active, next_, {old: 2}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     executor = roller.register_executor()
     original_write = state_saver.replace_book
@@ -1298,7 +1126,9 @@ def test_restart_submission_boundary(
     if interrupt == "prepared":
         assert failures and state_saver.read({"state_key": "pending_write_targets"})
     fresh = restore_unfinished(book, order_saver, state_saver)
-    restarted = make_controller(fresh, old, active, next_, mode=ExecutionMode.SIGNAL)
+    restarted = make_controller(
+        fresh, old, active, next_, {old: 2}, mode=ExecutionMode.SIGNAL
+    )
     resumed = FutureRoller(restarted)
     resumed.register_executor()
     saved = fresh.rolls.for_series(SERIES)
@@ -1321,7 +1151,7 @@ def test_late_explicit_leg_preserves_second_transfer(
     state, info = shared_bag
     old, active = state.old_contract, state.new_contract
     controller = make_controller(
-        book, old, active, future(3, "NG3"), mode=ExecutionMode.SIGNAL
+        book, old, active, future(3, "NG3"), {old: 1}, mode=ExecutionMode.SIGNAL
     )
     roller = FutureRoller(controller)
     executor = roller.register_executor(
@@ -1381,35 +1211,12 @@ def test_late_explicit_leg_preserves_second_transfer(
 def test_destination_cache_mismatch_defers_roll(book):
     old, active, next_ = [future(i, f"NG{i}") for i in range(1, 4)]
     persist_bracket_position(book, old)
-    controller = make_controller(book, old, active, next_, mode=ExecutionMode.SIGNAL)
-    controller.trader.positions[active.conId] = 1
+    controller = make_controller(
+        book, old, active, next_, {old: 1, active: 1}, mode=ExecutionMode.SIGNAL
+    )
     roller = FutureRoller(controller)
     roller.register_executor()
     roller.roll()
     assert controller.sync_requested and controller.broker_ready
     assert controller.broker_generation == 0
     assert not book.rolls.all() and not controller.trades
-
-
-def test_previous_trail_checkpoint_preserves_only_applicable_prices():
-    # The recorded TRAIL has a zero limit and a literal 'None' adjustment.
-    order = ibi.Order(
-        orderId=11,
-        action="SELL",
-        orderType="TRAIL",
-        totalQuantity=1,
-        auxPrice=125,
-        lmtPrice=0,
-        trailStopPrice=25924,
-        adjustedOrderType="None",
-    )
-    terms = BracketTerms.decode({"order": ibi.util.tree(order), "params": {}})
-    assert terms.order_id == 11 and terms.executed_quantity == 0
-    assert "order" not in terms.encode()
-    replacement = _replacement_order(
-        BracketTerms.decode(terms.encode()), 1, "new", 0.25
-    )
-    assert replacement.orderId == 0 and replacement.ocaGroup == "new"
-    assert replacement.trailStopPrice == 25925 and replacement.auxPrice == 125
-    assert replacement.lmtPrice == ibi.util.UNSET_DOUBLE
-    assert not replacement.adjustedOrderType

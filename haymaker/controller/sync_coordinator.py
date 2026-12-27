@@ -20,7 +20,7 @@ retaining that one broker-position snapshot. The ordered flow is:
 5. Recover initial brackets using reconciled entry fills and initialized
    Contract details, then resume persisted rolls. Repeat the comparison if
    roll recovery changed Book.
-6. Delegate remaining bracket-record and broker stop-loss protection handling to
+6. Delegate remaining bracket and broker stop-loss coverage checks to
    :mod:`haymaker.controller.sync_brackets`.
 
 The coordinator does not disable trading and does not retry.  Any recovery
@@ -51,7 +51,6 @@ from haymaker.book.manual import ManualClose
 from haymaker.book.positions import compatible_brackets, sum_quantities
 from haymaker.book.rolls import roll_movements
 from haymaker.book.orders import EMERGENCY_CLOSE, OrderInfo, cancellation_confirmed
-from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncError, sync_brackets
 from .sync_routines import OrderSync, PositionSync
@@ -230,7 +229,7 @@ class SyncCoordinator:
             if position_sync.errors:
                 raise SyncBrokenStateError("Position mismatch after Flex recovery")
             for info in book.orders.active():
-                if info.signal_key and info.role in {"STOP_LOSS", "TAKE_PROFIT"}:
+                if info.signal_key and info.is_bracket:
                     state = book.positions.for_signal(info.signal_key)
                     if (
                         state is None
@@ -507,10 +506,7 @@ class SyncCoordinator:
         bracket_ids: dict[int, list[int]] = {}
         for key in sorted(orders.open_ids):
             survivor = book.orders.by_id(key)
-            if survivor and survivor.role in {
-                StandardOrderRole.STOP_LOSS,
-                StandardOrderRole.TAKE_PROFIT,
-            }:
+            if survivor and survivor.is_bracket:
                 bracket_ids.setdefault(survivor.trade.contract.conId, []).append(key)
         logical = book.positions.by_contract()
         for trade in orders.unresolved:

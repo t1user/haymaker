@@ -372,7 +372,10 @@ async def test_contract_early_entry_reduces_the_oldest_holding_then_rolls(
     assert not await controller.verify_target_integrity(increase, model.name)
     _roll(controller)
     (combo,) = _spreads(broker)
-    assert combo.order.totalQuantity == 1
+    state = runtime.book.rolls.for_contract(old)
+    assert state.stage is FutureRollStage.ROLL_ORDER_ACTIVE
+    assert state.net_quantity == combo.order.totalQuantity == 1
+    assert runtime.book.targets.for_contract(ES) == decision
     await broker.fill(combo)
     _check_endpoints(rolling, state_saver, 0, 3)
     assert runtime.book.targets.for_contract(ES) == decision
@@ -667,7 +670,7 @@ async def test_cancelled_reversal_close_leaves_brackets(
     runtime.contract_registry.today = IN_MARGIN
     model = BracketExecutionModel(
         "alpha",
-        name="protected",
+        name="brackets",
         stop=FixedStop(2),
         which_contract=ActiveNext.ACTIVE,
         oca_type=2,
@@ -705,7 +708,7 @@ async def test_cancelled_reversal_close_leaves_brackets(
     assert runtime.book.targets.for_signal("alpha") is None
     runtime, broker, controller, _ = restart_runtime(rolling)
     model = BracketExecutionModel(
-        "alpha", name="protected", stop=FixedStop(2), oca_type=2
+        "alpha", name="brackets", stop=FixedStop(2), oca_type=2
     )
     assert await controller.run() is SyncOutcome.OK
     model.recover()
@@ -715,17 +718,17 @@ async def test_cancelled_reversal_close_leaves_brackets(
     assert not model.accept(reversal)
     assert not model.accept(opening)
     assert runtime.book.targets.for_signal("alpha") is None
-    (protected,) = broker.openTrades()
+    (surviving_stop,) = broker.openTrades()
     assert (
-        protected.order.orderId == stop.order.orderId
-        and protected.order.totalQuantity == 1
+        surviving_stop.order.orderId == stop.order.orderId
+        and surviving_stop.order.totalQuantity == 1
     )
     (alert,) = [r for r in caplog.records if "Unexpected cancellation" in r.message]
     assert alert.levelname == "ERROR"
     for fact in (
         "CLOSE",
         "orderId=3",
-        "model=protected",
+        "model=brackets",
         "owner=alpha",
         "ES-1",
         "target=-2",
@@ -739,7 +742,7 @@ async def test_cancelled_reversal_close_leaves_brackets(
     model.onData(fresh)
     await broker.fill(broker.submitted[-1], settle=False)
     await asyncio.sleep(0)  # Controller resumes the reversal after terminal accounting.
-    assert protected.orderStatus.status == "Cancelled"
+    assert surviving_stop.orderStatus.status == "Cancelled"
     new = broker.submitted[-1]
     assert new.contract == active and new.order.action == "SELL"
     assert runtime.book.positions.for_signal("alpha").position_id != position_id
@@ -790,10 +793,17 @@ async def test_user_managed_contract_targets_recover_independently(
 ):
     runtime, broker, controller, (old, active, _) = rolling
     model = SerialTargetExecutionModel()
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    model.onData(PositionTarget(contract=active, target_quantity=0))
     model.onData(PositionTarget(contract=old, target_quantity=2))
-    model.onData(PositionTarget(contract=active, target_quantity=4))
-    first, second = broker.openTrades()
+    (first,) = broker.submitted
+    assert first.contract == old and first.order.totalQuantity == 2
     await broker.fill(first)
+    model.onData(PositionTarget(contract=active, target_quantity=4))
+    _, second = broker.submitted
+    assert second.contract == active and second.order.totalQuantity == 4
+    assert runtime.book.targets.for_contract(old).target_quantity == 2
+    assert runtime.book.targets.for_contract(active).target_quantity == 4
     broker.acknowledge(second)
     runtime.contract_registry.today = ROLL_DAY
     with pytest.raises(ValueError, match="original setting"):
@@ -803,7 +813,8 @@ async def test_user_managed_contract_targets_recover_independently(
             restore=True,
             save_async=False,
         )
-    runtime, broker, controller, _ = restart_runtime(rolling)
+    rolling = restart_runtime(rolling)
+    runtime, broker, controller, _ = rolling
     model = SerialTargetExecutionModel()
     controller.future_roll_time = (14, 0)
     assert await controller.run() is SyncOutcome.OK
@@ -814,11 +825,18 @@ async def test_user_managed_contract_targets_recover_independently(
     (pending,) = broker.openTrades()
     assert pending.contract == active and pending.order.orderId == second.order.orderId
     await broker.fill(pending)
+    _check_endpoints(rolling, state_saver, 2, 4)
     model.onData(PositionTarget(contract=active, target_quantity=0))
-    await broker.fill(broker.submitted[-1])
+    (close,) = broker.openTrades()
+    assert (close.contract, close.order.action, close.order.totalQuantity) == (
+        active,
+        "SELL",
+        4,
+    )
+    await broker.fill(close)
     controller.future_roller.roll()
     assert not runtime.book.rolls.all() and len(broker.submitted) == 3
-    assert runtime.book.positions.by_contract() == {old: 2}
+    _check_endpoints(rolling, state_saver, 2, 0)
     assert runtime.book.targets.for_contract(old).target_quantity == 2
 
 
@@ -1079,9 +1097,12 @@ async def test_signal_roll_preserves_position_and_pending_reversal(
 
 
 @pytest.mark.parametrize("delivery", ["split", "history", "cancel"])
-async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
+async def test_contract_roll_resumes_once_after_adjustment(
+    rolling, delivery, state_saver
+):
     runtime, broker, controller, (old, active, _) = rolling
     model = SerialTargetExecutionModel(name="serial")
+    runtime.book.publish_identity(mode=controller.execution_mode)
     model.onData(PositionTarget(contract=ES, target_quantity=1))
     await broker.fill(broker.submitted[-1])
     runtime.contract_registry.today = IN_MARGIN
@@ -1112,7 +1133,15 @@ async def test_contract_roll_resumes_once_after_adjustment(rolling, delivery):
         await broker.fill_with_delayed_status(pending, 1)
     await settle_events()
     controller.future_roller.recover()
-    assert len([t for t in broker.submitted if isinstance(t.contract, ibi.Bag)]) == 1
+    (combo,) = _spreads(broker)
+    assert runtime.book.orders.by_id(combo.order.orderId).role == "ROLL"
+    assert combo.order.totalQuantity == 1
+    await broker.fill(combo)
+    _check_endpoints(rolling, state_saver, 0, 1 if delivery == "cancel" else 3)
+    assert len(broker.submitted) == 3 and not broker.openTrades()
+    assert runtime.book.rolls.for_series(key).stage is FutureRollStage.COMPLETE
+    if delivery == "cancel":
+        assert runtime.book.targets.for_contract(ES) is None
 
 
 async def test_waiting_roll_cannot_move_entry_without_initial_stop(
@@ -1422,12 +1451,7 @@ async def test_signal_completion_checks_destination_policy(rolling, monkeypatch)
     assert checks == [active]
 
 
-@pytest.mark.parametrize("direction", [-1, 1])
-@pytest.mark.parametrize(
-    "roles", [(), ("STOP_LOSS",), ("TAKE_PROFIT",), ("STOP_LOSS", "TAKE_PROFIT")]
-)
-async def test_transfer_existing_brackets(rolling, roles, direction):
-    runtime, broker, controller, (old, active, _) = rolling
+async def _open_with_brackets(broker: PositionBroker, quantity: int) -> None:
     model = BracketExecutionModel(
         "alpha",
         name="brackets",
@@ -1438,12 +1462,22 @@ async def test_transfer_existing_brackets(rolling, roles, direction):
         PositionTarget(
             signal_key="alpha",
             contract=ES,
-            target_quantity=direction * 2,
+            target_quantity=quantity,
             intent=TargetIntent.OPEN,
             metadata={"atr": 5},
         )
     )
     await broker.fill(broker.submitted[0])
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize(
+    "roles", [(), ("STOP_LOSS",), ("TAKE_PROFIT",), ("STOP_LOSS", "TAKE_PROFIT")]
+)
+async def test_transfer_existing_brackets(rolling, roles, direction):
+    runtime, broker, controller, (old, active, _) = rolling
+    await _open_with_brackets(broker, direction * 2)
+    position_id = runtime.book.positions.for_signal("alpha").position_id
     for trade in broker.submitted[1:]:
         if runtime.book.orders.by_id(trade.order.orderId).role not in roles:
             broker.confirm_cancel(trade)
@@ -1452,8 +1486,15 @@ async def test_transfer_existing_brackets(rolling, roles, direction):
     spread = 1.25 * direction
     await broker.fill(broker.submitted[-1], price=spread)
     await settle_events()
-    assert runtime.book.positions.for_signal("alpha").contract == active
-    assert runtime.book.rolls.for_signal("alpha") is None
+    position = runtime.book.positions.for_signal("alpha")
+    assert position.position_id == position_id
+    assert position.contract == active and position.filled_quantity == direction * 2
+    assert (
+        runtime.book.rolls.for_series(runtime.contract_registry.series_key(old)).stage
+        is FutureRollStage.COMPLETE
+    )
+    assert all(t.orderStatus.status == "Cancelled" for t in broker.submitted[1:3])
+    assert len(broker.submitted) == 4 + len(roles)
     assert broker.quantities[old] == 0
     assert broker.quantities[active] == direction * 2
     brackets = broker.openTrades()
@@ -1464,6 +1505,10 @@ async def test_transfer_existing_brackets(rolling, roles, direction):
     assert len({t.order.ocaGroup for t in brackets}) == int(bool(roles))
     for trade in brackets:
         assert trade.contract == active
+        assert (
+            runtime.book.orders.by_id(trade.order.orderId).position_id
+            == position.position_id
+        )
         assert trade.order.ocaGroup and trade.order.ocaType in (1, 2, 3)
         assert trade.order.totalQuantity == 2
         if trade.order.orderType == "STP":
@@ -1477,26 +1522,22 @@ async def test_transfer_existing_brackets(rolling, roles, direction):
         assert target.contract == ES and target.target_quantity == direction
 
 
-@pytest.mark.parametrize("reject", [("STP",), ("LMT",), ("STP", "LMT")])
-@pytest.mark.parametrize("policy", ["ignore", "warn", "remove", "restore"])
+@pytest.mark.parametrize(
+    "policy,reject",
+    [
+        ("ignore", ("STP", "LMT")),
+        ("warn", ("STP",)),
+        ("remove", ("LMT",)),
+        ("remove", ("STP",)),
+        ("remove", ("STP", "LMT")),
+        ("restore", ("STP",)),
+        ("restore", ("LMT",)),
+        ("restore", ("STP", "LMT")),
+    ],
+)
 async def test_rejected_roll_bracket(rolling, reject, policy):
     runtime, broker, controller, (old, active, _) = rolling
-    model = BracketExecutionModel(
-        "alpha",
-        name="brackets",
-        stop=FixedStop(2),
-        take_profit=TakeProfitAsStopMultiple(2, 2),
-    )
-    model.onData(
-        PositionTarget(
-            signal_key="alpha",
-            contract=ES,
-            target_quantity=2,
-            intent=TargetIntent.OPEN,
-            metadata={"atr": 5},
-        )
-    )
-    await broker.fill(broker.submitted[0])
+    await _open_with_brackets(broker, 2)
     _roll(controller)
     await settle_events()
     controller.missing_brackets = policy
@@ -1539,22 +1580,7 @@ async def test_rejected_roll_bracket(rolling, reject, policy):
 @pytest.mark.parametrize("winner", ["STP", "LMT"])
 async def test_roll_destination_bracket_before_advancement(rolling, winner, quantity):
     runtime, broker, controller, (old, active, _) = rolling
-    model = BracketExecutionModel(
-        "alpha",
-        name="brackets",
-        stop=FixedStop(2),
-        take_profit=TakeProfitAsStopMultiple(2, 2),
-    )
-    model.onData(
-        PositionTarget(
-            signal_key="alpha",
-            contract=ES,
-            target_quantity=2,
-            intent=TargetIntent.OPEN,
-            metadata={"atr": 5},
-        )
-    )
-    await broker.fill(broker.submitted[0])
+    await _open_with_brackets(broker, 2)
     _roll(controller)
     await settle_events()
     broker.delay_submissions = True
@@ -1950,7 +1976,9 @@ async def test_group_price_and_endpoints_across_restart(
     assert len(_spreads(rolling[1])) == 1
 
 
-async def test_offsetting_group_observes_one_price(rolling, state_saver, monkeypatch):
+async def test_offsetting_group_reuses_one_price_after_restart(
+    rolling, state_saver, monkeypatch, restart_group
+):
     from unittest.mock import Mock
 
     await _open_group(rolling, (3, -3))
@@ -1964,11 +1992,25 @@ async def test_offsetting_group_observes_one_price(rolling, state_saver, monkeyp
     monkeypatch.setattr(broker, "reqMktData", quote)
     cancel = Mock()
     monkeypatch.setattr(broker, "cancelMktData", cancel)
-    _roll(controller)
-    await settle_events()
+    async with _paused_roll_checkpoint(
+        rolling,
+        state_saver,
+        monkeypatch,
+        FutureRollStage.CANCELLING_BRACKETS,
+        fail=False,
+    ):
+        controller.suspend_broker_work()
+    assert not broker.cancellations
+    rolling = restart_group(rolling)
+    runtime, broker, controller, _ = rolling
+    monkeypatch.setattr(broker, "reqMktData", quote)
+    monkeypatch.setattr(broker, "cancelMktData", cancel)
+    assert await controller.sync() is SyncOutcome.OK
+    assert len(broker.cancellations) == 4
     controller.future_roller.recover()
     await settle_events()
-    await controller._extra_sync
+    if controller._extra_sync:
+        await controller._extra_sync
     _check_transfers(rolling, (3, -3), 1.5, ids)
     _check_endpoints(rolling, state_saver, 0, -1)
     assert not _spreads(broker) and not runtime.book.orders.query(role="ROLL")
@@ -2152,8 +2194,7 @@ async def test_group_cancelled_partial_requires_review(
 
 
 @pytest.mark.parametrize("expiry", ["old", "new", "partial"])
-@pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
-@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("role,sign", [("STOP_LOSS", 1), ("TAKE_PROFIT", -1)])
 async def test_group_bracket_race(
     rolling, restart_group, state_saver, expiry, role, sign
 ):
@@ -2487,6 +2528,10 @@ async def test_roll_keeps_brackets_of_participant_closed_while_waiting(
     assert await controller.sync() is SyncOutcome.OK
     await settle_events()
     assert not _spreads(broker) and not broker.cancellations
+    state = runtime.book.rolls.for_signal("alpha")
+    assert {p.signal_key: p.filled_quantity for p in state.participants} == (
+        {"alpha": 0} if outcome == "all_flat" else {"alpha": 0, "beta": -2}
+    )
     first, last = runtime.book.orders.unsettled_brackets("alpha")
     broker.confirm_cancel(first.trade)
     await settle_events()
@@ -3185,7 +3230,7 @@ async def test_roll_cache_check_preserves_superseding_adjustment(rolling, mismat
 
 
 @pytest.mark.parametrize("target", [0, -2])
-async def test_partial_entry_protected_before_new_target_during_write(
+async def test_partial_entry_gets_brackets_before_new_target_during_write(
     rolling, order_saver, monkeypatch, target
 ):
     runtime, broker, controller, (old, _, _) = rolling

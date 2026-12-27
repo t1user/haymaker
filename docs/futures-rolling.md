@@ -110,8 +110,13 @@ Keep unrelated holdings on both expiries.
   and offsets unchanged, including TRAIL `auxPrice`.
   Use only applicable prices. Zero and negative levels are valid. A TRAIL
   can expose a distance without its moving level. Preserve an explicit
-  level when available. Derive a FIX PEGGED trail from the saved adjusted
-  amount or its original inputs before cancelling.
+  level when available.
+- Capture the bracket's submitted options and refresh its working prices.
+  A converted bracket can lack those options. In that case use the available
+  order fields. Resolve a FIX PEGGED trail from the adjusted amount or its
+  original inputs before cancellation. Save the resulting TRAIL instructions
+  in `BracketTerms`. Both replacement and restoration use those saved terms
+  after restart.
 - Book transfers the position and adds the signed spread to
   `ProtectionState.price_adjustment` once. Preserve the original entry facts.
   Preserve the signal's position ID and accepted decision.

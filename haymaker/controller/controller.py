@@ -519,7 +519,7 @@ class Controller(Atom):
             or any(
                 (info.role == "ROLL" and not info.terminal)
                 or (
-                    info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+                    info.is_bracket
                     and info.trade.orderStatus.status == ibi.OrderStatus.PendingSubmit
                 )
                 for info in self.book.orders.query()
@@ -876,7 +876,7 @@ class Controller(Atom):
             )
             return None
         if not self.accepts_targets and role != StandardOrderRole.LIQUIDATION:
-            # Sync may need to protect a recovered holding or finish a roll.
+            # Sync may need to install brackets on a recovered holding or finish a roll.
             if (
                 not self._sync_lock.locked()
                 or self.sync_interrupted() is not None
@@ -1301,7 +1301,7 @@ class Controller(Atom):
                 self.register_position(trade, fill)
                 if (
                     info.signal_key
-                    and info.role in {"STOP_LOSS", "TAKE_PROFIT"}
+                    and info.is_bracket
                     and self.book.rolls.for_signal(info.signal_key)
                     and self.broker_ready
                 ):
@@ -1619,8 +1619,7 @@ class Controller(Atom):
                 or active.position_id != position_id
                 or active.execution_model_name != model
                 or active.trade.contract != contract
-                or active.role
-                not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
+                or not active.is_bracket
             ):
                 raise ValueError("Manual close conflicts with working orders")
             bracket_ids.append(active.orderId)
@@ -1685,8 +1684,7 @@ class Controller(Atom):
                 or bracket.position_id != close.position_id
                 or bracket.signal_key != close.signal_key
                 or bracket.trade.contract.conId != close.conId
-                or bracket.role
-                not in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT}
+                or not bracket.is_bracket
             ):
                 raise SyncBrokenStateError(
                     f"Cannot verify manual close bracket {order_id}"

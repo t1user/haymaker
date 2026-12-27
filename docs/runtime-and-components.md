@@ -22,8 +22,8 @@ handles. Rebind handles before reusing them across workloads.
 - After suspension or an abort, refuse strategy targets before changing Book
   or placing an order. Keep accounting active. An explicit successful sync
   for the current connection resumes submissions. Allow reconciliation to
-  protect existing holdings and complete pending rolls, and keep the reset
-  liquidation path available.
+  restore brackets on existing holdings and complete pending rolls. Keep
+  the reset liquidation path available.
 - `ConnectionSupervisor` owns IB socket recovery for live and dataloader runs,
   not gateway process management. Route restart requests through it. An outage
   alone is not unsafe trading state. Disable trading for failed recovery or
@@ -173,8 +173,8 @@ even if a completion event was missed.
   waiting roll callbacks through Controller by order ID. Controller checks
   settlement once after terminal status accounting and again after sync.
   Keep adjustment callbacks independent of Trade event subscriptions. Resume a
-  roll only for the same waiting generation and participant. Protect a
-  completed OPEN before acting on a pending reversal.
+  roll only for the same waiting generation and participant. Install brackets
+  for a completed OPEN before acting on a pending reversal.
 - Preserve recovery semantics when reusing a model name.
   Apply fixed Router rules in order. With no match or default, fail closed.
   The same model instance may serve several rules and the default, but distinct
@@ -202,7 +202,7 @@ even if a completion event was missed.
 Exercise `tests/test_execution_models.py` and both execution end-to-end
 suites. Verify the next order after supersession, rebind or recovery.
 
-## Signal positions and protection
+## Signal positions and brackets
 
 Controller calls the registered model after [position comparison](order-recovery.md#sync-order).
 A target expresses a new decision. Using its inputs to replace an older
@@ -226,7 +226,7 @@ position's stop could change risk before a reversal has even closed.
   working entries and retain their identity through partial fills.
 - Snapshot decision metadata at signal target acceptance. Keep it in
   `target_metadata` and copy it to OPEN and CLOSE `params["metadata"]`.
-  CLOSE uses the held position's validated protection inputs even when the
+  CLOSE uses the held position's validated bracket inputs even when the
   accepted decision requests a reversal. Preserve its timestamp and metadata
   through the flat interval. Brackets and manual closes use their own roles.
 - Check `book.safety` before accepting targets, converging, installing entry
@@ -250,9 +250,9 @@ A saved basis survives entry retirement. The registration write distinguishes
 a missed first installation from a later loss of a bracket. Neither the
 write nor a local submission confirms broker acceptance.
 
-- Protect a full OPEN after broker completion and accounting. For a cancelled
-  partial OPEN, wait for reconciliation and the saved entry basis before
-  installing the entry brackets.
+- Install brackets for a full OPEN after broker completion and accounting.
+  For a cancelled partial OPEN, wait for reconciliation and the saved entry
+  basis before installing the brackets.
   Accept newer targets while the entry write is pending. Check
   `book.signal_deferred(signal_key)` before convergence, even after OPEN
   eviction. Install brackets for the actual holding before resuming a newer target or
@@ -269,7 +269,7 @@ write nor a local submission confirms broker acceptance.
   Keep registration evidence and distinguish later loss of a working stop.
   Clear entry facts on flat, reversal and reset. Never infer first installation
   from missing orders.
-- Built-in legs use the saved entry, held size and validated protection inputs
+- Built-in legs use the saved entry, held size and validated bracket inputs
   for live completion and recovery. Require real Contract ticks for recovery.
   Custom legs that override Trade extraction or calling receive the
   resident IB Trade.
@@ -305,7 +305,7 @@ write nor a local submission confirms broker acceptance.
   qualified at startup.
   An uncertain cancellation or rejected required stop still blocks work.
 - An emergency close under `remove` reserves the holding until flat. Its
-  final fill clears the target and protection without blocking a direction.
+  final fill clears the target and saved bracket inputs without blocking a direction.
   A winning bracket retains its direction block. An incomplete
   emergency close fails reconciliation and requires review.
 - Order options follow built-in fallback < global defaults < model constructor.

@@ -41,7 +41,7 @@ class BracketIssue:
 
 @dataclass(frozen=True)
 class StopCoverageIssue:
-    """Describe a broker position lacking enough stop protection."""
+    """Describe a broker position with insufficient stop-loss coverage."""
 
     contract: ibi.Contract
     broker_position: float
@@ -49,7 +49,7 @@ class StopCoverageIssue:
 
 @dataclass
 class BracketSync:
-    """Collect critical stop-loss attribution and broker-protection issues.
+    """Check bracket attribution and stop-loss coverage at the broker.
 
     A configured stop-loss is required for an established bracket-managed
     position. Take-profit orders are optional execution conveniences: their
@@ -63,7 +63,7 @@ class BracketSync:
 
     def __post_init__(self) -> None:
         self.compare_bracket_records()
-        self.check_stop_protection()
+        self.check_stop_coverage()
 
     @property
     def local_records_issue(self) -> bool:
@@ -78,15 +78,7 @@ class BracketSync:
             orders = self.controller.book.orders.active(signal_key=signal_key)
             entry_active = any(info.role == StandardOrderRole.OPEN for info in orders)
             close_active = any(info.role == StandardOrderRole.CLOSE for info in orders)
-            brackets = tuple(
-                info
-                for info in orders
-                if info.role
-                in {
-                    StandardOrderRole.STOP_LOSS,
-                    StandardOrderRole.TAKE_PROFIT,
-                }
-            )
+            brackets = tuple(info for info in orders if info.is_bracket)
             if not state.filled_quantity and not close_active:
                 self.obsolete_brackets.extend((signal_key, info) for info in brackets)
             elif (
@@ -98,14 +90,14 @@ class BracketSync:
                 and not entry_active
                 and not close_active
                 and self.controller.book.rolls.for_signal(signal_key) is None
-                and not self._signal_position_is_protected(state, brackets)
+                and not self._stop_covers_signal(state, brackets)
             ):
                 self.missing_brackets.append(
                     BracketIssue(state=state, existing_orders=brackets)
                 )
 
     @staticmethod
-    def _signal_position_is_protected(
+    def _stop_covers_signal(
         state: SignalPosition, brackets: tuple[OrderInfo, ...]
     ) -> bool:
         """Require a stop covering this position's concrete exposure."""
@@ -116,7 +108,7 @@ class BracketSync:
             for info in brackets
         )
 
-    def check_stop_protection(self) -> None:
+    def check_stop_coverage(self) -> None:
         """Find broker positions without enough opposite-side stop quantity."""
 
         self.exposed_positions = [
@@ -124,11 +116,15 @@ class BracketSync:
             for position in self.controller.ib.positions()
             if position.position
             and not self.controller.book.safety.for_contract(position.contract)
-            and not self._position_is_protected(position.contract, position.position)
+            and not self._stops_cover_broker_position(
+                position.contract, position.position
+            )
         ]
 
-    def _position_is_protected(self, contract: ibi.Contract, quantity: float) -> bool:
-        protected = sum_quantities(
+    def _stops_cover_broker_position(
+        self, contract: ibi.Contract, quantity: float
+    ) -> bool:
+        coverage = sum_quantities(
             abs(info.signed_working_quantity)
             for info in self.controller.book.orders.active(contract=contract)
             if info.role == StandardOrderRole.STOP_LOSS
@@ -137,7 +133,7 @@ class BracketSync:
             and info.signed_total_quantity * quantity < 0
             and not (info.discrepancy or info.review_reason or info.execution_gap())
         )
-        return protected >= abs(quantity)
+        return coverage >= abs(quantity)
 
     def report(self) -> None:
         for signal_key, info in self.obsolete_brackets:
@@ -153,11 +149,11 @@ class BracketSync:
                 issue.state.signal_key,
                 issue.state.filled_quantity,
             )
-        for protection in self.exposed_positions:
+        for exposure in self.exposed_positions:
             log.error(
-                "Broker position lacks stop protection: %s %s",
-                protection.contract.localSymbol,
-                protection.broker_position,
+                "Insufficient stop-loss coverage for broker position: %s %s",
+                exposure.contract.localSymbol,
+                exposure.broker_position,
             )
 
 
