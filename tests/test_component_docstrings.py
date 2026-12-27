@@ -208,14 +208,22 @@ async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_f
     assert broker.quantities == {member: 0}
 
     if not auto_roll_futures:
+        run_snippet("example", "class FollowingExpiryTrend", strategy)
+        following = strategy["FollowingExpiryTrend"](
+            "following", strategy["contract_spec"], components.SignalType.STATE
+        )
+        with pytest.raises(IndexError):
+            following.select_signal_contract()
+
         # The next OPEN follows the selector while data and audit stay on September.
         signals = strategy["signals"]
         seen = []
         signals.dataEvent += seen.append
-        rising = pd.DataFrame(
-            {"close": range(100), "high": 100, "low": 99.75},
+        prices = pd.Series(
+            [bar.close for bar in bars[:100]],
             index=pd.date_range(start, periods=100, freq="h"),
         )
+        rising = pd.DataFrame({"close": prices, "high": prices, "low": prices - 0.25})
         signals.onData(rising)
         opening = broker.submitted[-1]
         assert opening.contract == seen[-1].contract == december
@@ -225,7 +233,8 @@ async def test_signal_strategy_example(example_runtime, monkeypatch, auto_roll_f
         stop = broker.submitted[-1]
         assert stop.order.auxPrice == 99
         await broker.fill(stop, price=99)
-        signals.onData(rising.assign(close=range(100, 0, -1)))
+        falling = rising.iloc[::-1].set_axis(rising.index)
+        signals.onData(falling)
         signals.onData(rising)
         assert [s.value for s in seen] == [1, 0, 1]
         assert broker.submitted[-1] is stop

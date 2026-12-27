@@ -1,9 +1,11 @@
 """Independent real-Controller roll scenarios, driven only at the IB boundary."""
 
 import asyncio
+import runpy
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from threading import Event
 
 import ib_insync as ibi
@@ -25,6 +27,8 @@ from haymaker.components import (
     TargetIntent,
     PositionTarget,
     SerialTargetExecutionModel,
+    Signal,
+    SignalType,
     StandardOrderRole,
     TakeProfitAsStopMultiple,
 )
@@ -35,6 +39,7 @@ from haymaker.controller.reset import Reset
 from haymaker.details_processor import Details
 from haymaker.enums import ActiveNext
 
+EXAMPLES = Path(__file__).parents[1] / "docs/examples"
 ES = ibi.Future("ES", exchange="CME")
 BEFORE_MARGIN = datetime(2026, 9, 1)
 IN_MARGIN = datetime(2026, 9, 11)
@@ -816,6 +821,172 @@ async def test_rejected_close_keeps_manual_owner(
     assert not model.accept(close)
     assert not runtime.book.positions.by_contract() and not broker.positions()
     assert len(broker.submitted) == 3 and not controller._trading_disabled
+
+
+async def test_shared_allocation_example(rolling, restart_runtime):
+    runtime, broker, controller, (old, _, _) = rolling
+    cls = runpy.run_path(str(EXAMPLES / "shared_allocation.py"))["SharedAllocation"]
+
+    def compose():
+        portfolio = cls()
+        model = SerialTargetExecutionModel(name="es")
+        router = ExecutionRouter(
+            [ExecutionRule(predicate=contract_is(ES), model=model)]
+        )
+        portfolio.connect(router)
+        model.dataEvent += lambda target, name: accepted.append(target.target_quantity)
+        return portfolio
+
+    def send(key, value):
+        portfolio.onData(
+            Signal(
+                signal_key=key, contract=ES, value=value, signal_type=SignalType.STATE
+            )
+        )
+
+    accepted = []
+    portfolio = compose()
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    portfolio.onStart({})
+    send("fast", 2)
+    send("slow", -1)
+    (entry,) = broker.submitted
+    assert (entry.order.action, entry.order.totalQuantity) == ("BUY", 2)
+    broker.acknowledge(entry)
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    portfolio = compose()
+    assert await controller.run() is SyncOutcome.OK
+    portfolio.onStart({})
+    send("fast", 1)
+    assert accepted == [2, 1, 0]
+    (working,) = broker.openTrades()
+    await broker.fill(working)
+    (close,) = broker.openTrades()
+    assert (close.contract, close.order.action, close.order.totalQuantity) == (
+        old,
+        "SELL",
+        2,
+    )
+    await broker.fill(close)
+    assert not runtime.book.positions.by_contract() and broker.quantities[old] == 0
+
+
+@pytest.mark.parametrize("auto_roll_futures", [False])
+@pytest.mark.parametrize("offline", [False, True])
+async def test_two_expiries_example(
+    rolling, restart_runtime, auto_roll_futures, offline
+):
+    runtime, broker, controller, (old, current, following) = rolling
+    cls = runpy.run_path(str(EXAMPLES / "two_expiries.py"))["TwoExpiries"]
+
+    def compose(*, with_feedback=True):
+        portfolio = cls()
+        model = SerialTargetExecutionModel(name="pair")
+        router = ExecutionRouter([], default_model=model)
+        portfolio.connect(router)
+        if not with_feedback:
+            router.feedbackEvent.disconnect(portfolio.onFeedback)
+        return portfolio
+
+    def rebalance(contract):
+        portfolio.onData(
+            Signal(
+                signal_key="pair",
+                contract=contract,
+                value=1,
+                signal_type=SignalType.EVENT,
+            )
+        )
+
+    runtime.contract_registry.today = IN_MARGIN
+    portfolio = compose()
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    portfolio.onStart({})
+    rebalance(old)
+    for trade in broker.openTrades():
+        await broker.fill(trade)
+    assert runtime.book.positions.by_contract() == {old: 2, current: 4}
+
+    runtime.contract_registry.today = ROLL_DAY
+    rebalance(current)
+    (close,) = broker.openTrades()
+    assert (close.contract, close.order.action, close.order.totalQuantity) == (
+        old,
+        "SELL",
+        2,
+    )
+    pending = runtime.book.targets.for_contract(old)
+    await broker.fill(close, 1)
+    rebalance(current)
+    assert runtime.book.positions.filled_quantity(old) == 1
+    assert runtime.book.targets.for_contract(old) == pending
+    assert len(broker.submitted) == 3
+    if offline:
+        controller.suspend_broker_work()
+        broker.offline_fill(close)
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    portfolio = compose(with_feedback=not offline)
+    released = []
+    portfolio.dataEvent += released.append
+    assert await controller.run() is SyncOutcome.OK
+    portfolio.onStart({})
+    if not offline:
+        assert not released
+        (close,) = broker.openTrades()
+        await broker.fill(close)
+
+    assert runtime.book.positions.filled_quantity(old) == 0
+    portfolio.onFeedback(
+        PositionTarget(
+            contract=old, target_quantity=0, created_at=pending.target_created_at
+        )
+    )
+    assert [t.contract for t in released] == [current, following]
+    assert [
+        (t.contract, t.order.action, t.order.totalQuantity) for t in broker.openTrades()
+    ] == [
+        (current, "SELL", 2),
+        (following, "BUY", 4),
+    ]
+    for trade in broker.openTrades():
+        await broker.fill(trade)
+    assert runtime.book.positions.by_contract() == {current: 2, following: 4}
+    assert broker.quantities == {old: 0, current: 2, following: 4}
+
+
+@pytest.mark.parametrize("auto_roll_futures", [False])
+async def test_sliced_execution_example(rolling, restart_runtime, auto_roll_futures):
+    runtime, broker, controller, (old, _, _) = rolling
+    cls = runpy.run_path(str(EXAMPLES / "sliced_execution.py"))["OneAtATime"]
+    model = cls()
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    accepted, reached = [], []
+    model.dataEvent += lambda target, name: accepted.append(target)
+    model.targetReachedEvent += reached.append
+    model.onStart({})
+    decision = PositionTarget(contract=old, target_quantity=2)
+    model.onData(decision)
+    assert accepted == [decision] and not reached
+    (first,) = broker.submitted
+    assert first.order.totalQuantity == 1
+    broker.acknowledge(first)
+    controller.suspend_broker_work()
+    model.onData(PositionTarget(contract=old, target_quantity=4))
+    assert accepted == [decision]
+
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    model = cls()
+    model.targetReachedEvent += reached.append
+    assert await controller.run() is SyncOutcome.OK
+    model.onStart({})
+    (working,) = broker.openTrades()
+    assert working.order.orderId == first.order.orderId
+    await broker.fill(working)
+    (second,) = broker.openTrades()
+    assert not reached and second.order.totalQuantity == 1
+    await broker.fill(second)
+    assert reached == [decision]
+    assert runtime.book.positions.by_contract() == broker.quantities == {old: 2}
 
 
 @pytest.mark.parametrize("auto_roll_futures", [False])

@@ -5,7 +5,10 @@ Use these names in strategy APIs, framework code and operational diagnostics.
 A new synonym requires an explicit terminology decision and coordinated updates
 here, in the interfaces and in the terminology test.
 
-.. list-table:: Filled and desired exposure
+Filled and desired exposure
+---------------------------
+
+.. list-table::
    :header-rows: 1
 
    * - Scope

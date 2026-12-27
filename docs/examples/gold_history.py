@@ -28,7 +28,11 @@ selector = FutureSelector.from_details(
 )
 print(selector.active_contract.localSymbol, selector.next_contract.localSymbol)
 
-history = FuturesStitcher(frames, **offsets)
+history = FuturesStitcher(
+    frames,
+    roll_bdays=selector.roll_bdays,
+    roll_margin_bdays=selector.roll_margin_bdays,
+)
 prices = history.data
 early = FuturesStitcher(frames, selector=selector, which_contract=ActiveNext.NEXT)
 for series in (history, early):

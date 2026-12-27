@@ -162,6 +162,46 @@ so a new observation can replace that stock's target independently.
   previously accepted targets under the same model name. The model waits
   for a working adjustment before acting on a newer target for that stock.
 
+Several signals for one instrument
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In automatic contract execution, connect both ES signal models to one
+:download:`SharedAllocation <../examples/shared_allocation.py>`. Each scalar
+STATE gives that signal's desired number of contracts. This example uses
+arrival order and replaces only that signal's previous contribution.
+
+.. literalinclude:: ../examples/shared_allocation.py
+   :language: python
+
+Route the total to one model. Use the same registered declaration as the
+two signal models.
+
+.. code-block:: python
+
+   import ib_insync as ibi
+   from haymaker.components import (
+       ExecutionRouter, ExecutionRule, SerialTargetExecutionModel, contract_is,
+   )
+   from shared_allocation import SharedAllocation
+
+   es = ibi.Future("ES", exchange="CME")
+   portfolio = SharedAllocation()
+   model = SerialTargetExecutionModel(name="es")
+   router = ExecutionRouter([ExecutionRule(predicate=contract_is(es), model=model)])
+   portfolio.connect(router)
+
+With ``fast=2``, ``slow=-1``, then ``fast=1``, the accepted targets are 2, 1
+and 0. If BUY 2 is still working, the model waits. After the fill it
+submits SELL 2 to reach the latest target. Yielding nothing retains the
+previous decision. Zero requests flatness. A withdrawn target leaves no
+current decision.
+
+``load_state()`` reads the contributions from Book, including after a
+restart. The net holding alone cannot tell you the values of fast and
+slow. The Portfolio saves its mapping before yielding the target. If
+interrupted between those writes, compare the saved sum with Book's
+latest decision before resuming. See :ref:`storage:Custom Portfolio recovery`.
+
 .. _managed-expiries:
 
 Managing expiries yourself
@@ -195,26 +235,51 @@ Use this subclass only with a chain that has a successor.
 The hook leaves the held contract unchanged. To move a signal position,
 close it, wait for the fill and issue a new OPEN.
 
-In a user-managed contract Portfolio each expiry needs its own decision.
-For example, after qualification the following targets request two
-contracts on the current expiry and four on the following expiry.
+Contract execution
+~~~~~~~~~~~~~~~~~~
+
+Each qualified expiry needs its own decision. Suppose the initial
+allocation on September 11 requests two September contracts and four
+December contracts. On September 15 index zero already points to
+December. Targeting two December and four March contracts leaves the
+September target and holding intact. After all fills you would hold
+eight contracts.
+
+Retain the qualified September contract as ``old`` during the initial
+allocation. To trade all three independently, yield a zero target for
+``old`` alongside the new pair. Those orders can work concurrently.
+To close September **before** opening March, connect the Portfolio in
+:download:`two_expiries.py <../examples/two_expiries.py>` to a Router
+with one serial model. Send a ``pair`` EVENT with value 1 each time
+you want to allocate the current pair.
 
 .. code-block:: python
 
-   from collections.abc import Iterable
-   from haymaker.components import Portfolio, PositionTarget, Signal
+   from haymaker.components import ExecutionRouter, SerialTargetExecutionModel
+   from two_expiries import TwoExpiries
 
-   class TwoExpiries(Portfolio):
-       def process(self, signal: Signal) -> Iterable[PositionTarget]:
-           selector = self.contract_registry.get_selector(signal.contract)
-           current = selector.nth_contract(0).contract
-           following = selector.nth_contract(1).contract
-           yield PositionTarget(contract=current, target_quantity=2)
-           yield PositionTarget(contract=following, target_quantity=4)
+   portfolio = TwoExpiries()
+   execution = SerialTargetExecutionModel(name="pair")
+   portfolio.connect(ExecutionRouter([], default_model=execution))
 
-A later zero target for ``following`` leaves the two contracts on
-``current`` untouched. The orders can work independently. For a required
-close before an opening, wait for completion feedback and check Book.
+.. literalinclude:: ../examples/two_expiries.py
+   :language: python
+
+The Portfolio saves the old contract, zero quantity, creation time and
+next pair before yielding the close. A repeated request leaves the pending
+allocation alone. The execution model's ``dataEvent`` reports acceptance.
+After one September fill, one contract remains. Only after the second
+fill settles does ``targetReachedEvent`` reach ``onFeedback`` through the Router.
+The Portfolio then requests two December and four March contracts.
+The final holdings are zero, two and four.
+
+On restart, the Portfolio rechecks Book even if no feedback arrives.
+It reuses the saved decision time and skips targets already accepted
+for that allocation. A missing or superseded close, an unavailable or
+changed pair, or a conflicting allocation needs review. Keep the old expiry
+qualified until the transition finishes. Portfolio state and target writes
+are separate. See :ref:`execution:Execution completion feedback` and
+:ref:`storage:Custom Portfolio recovery`.
 
 .. _wrapper-example:
 
@@ -277,3 +342,20 @@ target and actual fills on recovery. Emit ``targetReachedEvent`` only after
 convergence. Never depend on replay of an old callback. For futures, keep
 the executor compatible with the selected mode and unfinished rolls.
 See :ref:`execution:Execution and routing` and :ref:`execution:Futures rolling`.
+
+For user-managed futures only, :download:`sliced_execution.py
+<../examples/sliced_execution.py>` submits at most one contract per
+market order on each expiry. Use ``OneAtATime()`` as the Router's default
+model in place of the serial model above. Keep its name stable across
+restarts. Use it with whole contract quantities and no automatic rolls.
+
+.. literalinclude:: ../examples/sliced_execution.py
+   :language: python
+
+Suppose Book starts flat and accepts a target of two. The model submits
+BUY 1. If the process restarts with that order working, ``recover()`` binds
+the existing order to Controller's settlement callback. After its fill
+the model reads the latest decision and the holding again. It submits
+another BUY 1 if the target is still two. Completion feedback follows
+the second fill. A newer target of one would instead complete after the
+first fill. Suspension prevents both new acceptance and further submissions.
