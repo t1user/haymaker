@@ -116,6 +116,34 @@ class Blotter:
         return f"Blotter(save_immediately={self.save_immediately}, saver={self.saver})"
 
 
+def blotter_destination(
+    settings: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any]]:
+    """Read the selected backend without creating files, collections or indexes."""
+    config = dict(settings)
+    enabled = config.pop("enabled", True)
+    saver_config = config.pop("saver", None)
+    if config:
+        names = ", ".join(sorted(config))
+        raise TypeError(f"Unknown blotter configuration: {names}")
+    if not enabled:
+        return None, {}
+    if not isinstance(saver_config, Mapping):
+        raise ValueError("Enabled blotter requires saver settings")
+
+    saver_settings = dict(saver_config)
+    saver_type = saver_settings.pop("type", None)
+    saver_options = saver_settings.pop("options", {})
+    if saver_settings:
+        names = ", ".join(sorted(saver_settings))
+        raise TypeError(f"Unknown blotter saver configuration: {names}")
+    if not isinstance(saver_options, Mapping):
+        raise TypeError("blotter.saver.options must be a mapping")
+    if saver_type not in ("csv", "mongo"):
+        raise ValueError("blotter.saver.type must be csv or mongo")
+    return saver_type, dict(saver_options)
+
+
 def blotter_factory(
     settings: Mapping[str, Any],
     *,
@@ -135,30 +163,12 @@ def blotter_factory(
         Configured blotter, or ``None`` when disabled.
     """
 
-    config = dict(settings)
-    enabled = config.pop("enabled", True)
-    saver_config = config.pop("saver", None)
-    if config:
-        names = ", ".join(sorted(config))
-        raise TypeError(f"Unknown blotter configuration: {names}")
-    if not enabled:
+    saver_type, options = blotter_destination(settings)
+    if saver_type is None:
         return None
-    if not isinstance(saver_config, Mapping):
-        raise ValueError("Enabled blotter requires saver settings")
-
-    saver_settings = dict(saver_config)
-    saver_type = saver_settings.pop("type", None)
-    saver_options = saver_settings.pop("options", {})
-    if saver_settings:
-        names = ", ".join(sorted(saver_settings))
-        raise TypeError(f"Unknown blotter saver configuration: {names}")
-    if not isinstance(saver_options, Mapping):
-        raise TypeError("blotter.saver.options must be a mapping")
-    options = dict(saver_options)
-
     if saver_type == "csv":
         saver: AbstractBaseSaver = CsvSaver(**options, base_directory=base_directory)
-    elif saver_type == "mongo":
+    else:
         if not database:
             raise ValueError("storage.mongodb.database is required for Mongo savers")
         saver = MongoSaver(
@@ -166,6 +176,4 @@ def blotter_factory(
             client=mongo_client(),
             database=database,
         )
-    else:
-        raise ValueError("blotter.saver.type must be csv or mongo")
     return Blotter(saver=saver)

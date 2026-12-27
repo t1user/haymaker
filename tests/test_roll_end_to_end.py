@@ -31,6 +31,7 @@ from haymaker.components import (
 from haymaker.contract_registry import ContractRegistry
 from haymaker.controller import Controller
 from haymaker.controller.controller import SyncOutcome
+from haymaker.controller.reset import Reset
 from haymaker.details_processor import Details
 from haymaker.enums import ActiveNext
 
@@ -555,11 +556,9 @@ async def test_roll_after_rejected_contract_decision(
     assert not broker.openTrades()
 
 
-@pytest.mark.parametrize("reset", [True, False])
-async def test_startup_with_adjustment_filled_offline_and_waiting_roll(
-    rolling, restart_runtime, reset
-):
-    runtime, broker, controller, (old, active, _) = rolling
+@pytest.fixture
+async def waiting_roll(rolling):
+    runtime, broker, controller, (old, _, _) = rolling
     model = SerialTargetExecutionModel()
     model.onData(PositionTarget(contract=ES, target_quantity=2))
     await broker.fill(broker.submitted[-1])
@@ -572,32 +571,64 @@ async def test_startup_with_adjustment_filled_offline_and_waiting_roll(
         is FutureRollStage.WAITING_FOR_ACTIVE_WORK
     )
     broker.offline_fill(pending)
-    runtime, broker, controller, _ = restart_runtime(rolling)
-    controller.reset = reset
+    return rolling
+
+
+async def test_reset_liquidates_without_resuming_a_waiting_roll(
+    waiting_roll, order_saver, state_saver, monkeypatch
+):
+    _, previous, _, (old, _, _) = waiting_roll
+    broker = previous.restarted()
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    reset = Reset(broker, 1)
+    run = asyncio.create_task(reset.run())
+    assert await wait_for_condition(lambda: len(broker.submitted) == 3)
+    close = broker.submitted[-1]
+    assert (close.contract, close.order.action, close.order.totalQuantity) == (
+        old,
+        "SELL",
+        3,
+    )
+    await broker.fill(close)
+    await run
+    assert not _spreads(broker) and not broker.positions() and not broker.openTrades()
+
+    def restore():
+        return Book(
+            order_saver=order_saver,
+            state_saver=state_saver,
+            restore=True,
+            save_async=False,
+        )
+
+    await reset.reconcile(restore())
+    book = restore()
+    assert not book.positions.by_contract() and not book.targets.all()
+    assert not book.rolls.all(active_only=True)
+    info = book.orders.match_trade(close)
+    assert info.role == "LIQUIDATION" and info.contract_spec_key
+    assert info.execution_model_name == SerialTargetExecutionModel.__name__
+    assert info.executed_quantity == 3
+
+
+async def test_startup_with_adjustment_filled_offline_and_waiting_roll(
+    waiting_roll, restart_runtime
+):
+    runtime, broker, controller, (old, active, _) = restart_runtime(waiting_roll)
     model = SerialTargetExecutionModel()
     run = asyncio.create_task(controller.run())
     assert await wait_for_condition(lambda: len(broker.submitted) == 3)
     entry, increase, trade = broker.submitted
     assert entry.isDone() and increase.isDone()
     assert runtime.book.positions.by_contract() == {old: 3}
-    if reset:
-        assert (trade.contract, trade.order.action, trade.order.totalQuantity) == (
-            old,
-            "SELL",
-            3,
-        )
-        assert runtime.book.orders.by_id(trade.order.orderId).role == "LIQUIDATION"
-    else:
-        assert isinstance(trade.contract, ibi.Bag) and trade.order.totalQuantity == 3
+    assert isinstance(trade.contract, ibi.Bag) and trade.order.totalQuantity == 3
     await broker.fill(trade)
     assert await run is SyncOutcome.OK
     model.recover()
     await settle_events()
-    assert runtime.book.positions.by_contract() == ({} if reset else {active: 3})
+    assert runtime.book.positions.by_contract() == {active: 3}
     assert not runtime.book.rolls.all(active_only=True)
     assert not broker.openTrades() and len(broker.submitted) == 3
-    if reset:
-        assert not broker.positions() and not runtime.book.targets.all()
 
 
 @pytest.mark.parametrize("auto_roll_futures", [True, False])
@@ -1688,9 +1719,7 @@ async def _paused_roll_checkpoint(rolling, state_saver, monkeypatch, stage, *, f
             await book.close()
 
 
-@pytest.mark.parametrize(
-    "change", ["none", "suspend", "flat", "failure", "generation", "reset"]
-)
+@pytest.mark.parametrize("change", ["none", "suspend", "flat", "failure", "generation"])
 @pytest.mark.parametrize(
     "stage", [FutureRollStage.CANCELLING_BRACKETS, FutureRollStage.SUBMITTING_ROLL]
 )
@@ -1740,8 +1769,6 @@ async def test_roll_waits_for_confirmed_intent(
                     brackets={},
                 )
             )
-        if change == "reset":
-            controller.reset = True
         release.set()
         if change == "failure":
             assert await wait_for_condition(lambda: controller._trading_disabled)

@@ -113,7 +113,6 @@ class FakeController:
         self.broker_ready = True
         self.broker_generation = 0
         self.broker_request_timeout = 10
-        self.reset = self.nuke = self.zero = False
         self.roll_discovery_pending = False
         self.sync_requested = False
 

@@ -111,6 +111,11 @@ class CsvSaver(AbstractBaseFileSaver):
         super().__init__(name, folder, use_timestamp, base_directory)
         self._fieldnames: list[str] | None = None
 
+    @property
+    def file_path(self) -> Path:
+        """Return the CSV path for rows saved without a per-row suffix."""
+        return Path(self._file())
+
     def _path_exists(self, *args: str) -> bool:
         return Path(self._file(*args)).exists()
 

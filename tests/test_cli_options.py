@@ -37,32 +37,30 @@ def test_set_option_is_repeatable_and_typed() -> None:
     )
 
 
-def test_live_dedicated_options_are_appended_after_generic_options() -> None:
-    command = parse_live_args(
-        [
-            "strategy.py",
-            "--set-option",
-            "controller.startup.reset",
-            "false",
-            "--reset",
-        ]
-    )
-
-    assert command.overrides[-1] == ("controller.startup.reset", True)
+def test_only_reset_can_run_without_importing_a_strategy() -> None:
+    reset = parse_live_args(["--reset", "-f", "live.yaml"])
+    assert reset.module_path is None
+    assert reset.config_file == Path("live.yaml")
+    assert reset.action == "reset"
+    assert reset.overrides == ()
+    assert parse_live_args(["strategy.py", "--reset"]).action == "reset"
+    assert parse_live_args(["strategy.py", "--zero"]).action == "zero"
 
 
-def test_cold_start_disables_book_restoration() -> None:
-    command = parse_live_args(
-        [
-            "strategy.py",
-            "--set-option",
-            "book.restore",
-            "true",
-            "--cold-start",
-        ]
-    )
-
-    assert command.overrides[-1] == ("book.restore", False)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--zero"],
+        ["strategy.py", "--reset", "--zero"],
+        ["strategy.py", "--cold-start"],
+        ["strategy.py", "--nuke"],
+        ["strategy.py", "--res"],
+    ],
+)
+def test_account_actions_must_be_explicit_and_exclusive(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        parse_live_args(argv)
 
 
 def test_dataloader_positional_and_gap_options_are_explicit_overrides() -> None:
@@ -80,11 +78,6 @@ def test_config_file_path_expands_home(monkeypatch: pytest.MonkeyPatch) -> None:
     command = parse_live_args(["strategy.py", "--file", "~/live.yaml"])
 
     assert command.config_file == Path("/tmp/example-home/live.yaml")
-
-
-def test_old_cli_alias_is_rejected() -> None:
-    with pytest.raises(SystemExit):
-        parse_live_args(["strategy.py", "--coldstart"])
 
 
 def test_dataloader_help_uses_normalized_option_name() -> None:

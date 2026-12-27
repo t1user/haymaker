@@ -664,16 +664,16 @@ def test_archive_requires_current_schema_marker(book, order_saver, state_saver, 
         restore(order_saver, state_saver)
 
 
-def test_cold_start_cannot_change_target_identity(book, order_saver, state_saver):
+def test_injected_book_cannot_change_target_identity(book, order_saver, state_saver):
     book.publish_identity(account="test")
-    cold = Book(
+    injected = Book(
         order_saver=order_saver,
         state_saver=state_saver,
         auto_roll_futures=False,
         save_async=False,
     )
     with pytest.raises(ValueError, match="original setting"):
-        cold.prepare_live_writes()
+        injected.prepare_live_writes()
 
 
 @pytest.mark.parametrize("fields", [{}, {"terminated": 0}, {"terminated": "false"}])

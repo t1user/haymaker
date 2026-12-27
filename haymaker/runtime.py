@@ -3,21 +3,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Self
+from typing import Self
 
 import ib_insync as ibi
 
 from .base import Atom
-from .blotter import blotter_factory
-from .book import (
-    DEFAULT_ORDER_COLLECTION_NAME,
-    DEFAULT_STATE_COLLECTION_NAME,
-    Book,
-)
+from .book import Book
+from .book.live import LiveBookStorage
 from .config.settings import (
     LiveConfig,
     MarketDataStoreSettings,
@@ -36,7 +32,6 @@ from .datastore import (
 )
 from .handlers import IBHandlers
 from .order_defaults import OrderDefaults
-from .saver import MongoSaver
 from .components.messages import StandardOrderRole
 from .components.streamers import Streamer
 from .components.timeouts import MarketDataTimeout
@@ -239,16 +234,8 @@ class LiveRuntime:
         auto_roll_futures = futures.pop("auto_roll_futures", True)
         if self.contract_registry is None:
             self.contract_registry = ContractRegistry(**futures)
-        blotter = blotter_factory(
-            self.config.blotter,
-            base_directory=self.config.storage.base_directory,
-            mongo_client=self.mongo_service.mongo_client,
-            database=self.config.storage.mongodb.database,
-        )
         if self.book is None:
-            self.book = self._create_book(
-                self.config.book, blotter=blotter, auto_roll_futures=auto_roll_futures
-            )
+            self.book = LiveBookStorage(self.config, self.mongo_service).open()
         elif self.book.auto_roll_futures is not auto_roll_futures:
             raise ValueError("Injected Book conflicts with futures.auto_roll_futures")
         self.book.contract_registry = self.contract_registry
@@ -290,62 +277,6 @@ class LiveRuntime:
         )
         if self.config.logging.get("log_broker", False):
             self._broker_logger = IBHandlers(self.ib)
-
-    def _create_book(
-        self, settings: Mapping[str, Any], *, blotter, auto_roll_futures: bool
-    ) -> Book:
-        """Construct Book persistence from configuration and runtime storage.
-
-        Args:
-            settings: Merged ``book`` configuration section.
-            blotter: Runtime blotter owned by the constructed Book.
-            auto_roll_futures: Target interpretation for both execution modes.
-
-        Returns:
-            Book using runtime-owned Mongo savers.
-        """
-
-        assert self.mongo_service is not None
-        options = dict(settings)
-        # Only an explicit cold start may skip the filtered startup read.
-        options.setdefault("restore", True)
-        if options.get("save_async", True) is not True:
-            raise ValueError("Live book.save_async must be true")
-        order_collection_name = options.pop(
-            "order_collection_name", DEFAULT_ORDER_COLLECTION_NAME
-        )
-        state_collection_name = options.pop(
-            "state_collection_name", DEFAULT_STATE_COLLECTION_NAME
-        )
-        mongo_client = self.mongo_service.mongo_client()
-        database = self._framework_database()
-        return Book(
-            order_saver=MongoSaver(
-                order_collection_name,
-                query_key="orderId",
-                client=mongo_client,
-                database=database,
-                tz_aware=True,
-            ),
-            state_saver=MongoSaver(
-                state_collection_name,
-                query_key="state_key",
-                client=mongo_client,
-                database=database,
-                tz_aware=True,
-            ),
-            blotter=blotter,
-            auto_roll_futures=auto_roll_futures,
-            **options,
-        )
-
-    def _framework_database(self) -> str:
-        """Return the configured database required by framework Mongo savers."""
-
-        database = self.config.storage.mongodb.database
-        if not database:
-            raise ValueError("storage.mongodb.database is required for Mongo savers")
-        return database
 
     def bind_supervisor(
         self,

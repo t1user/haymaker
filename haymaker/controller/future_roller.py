@@ -116,9 +116,6 @@ class FutureRoller:
         if (
             self._checking
             or not self.book.auto_roll_futures
-            or self.controller.reset
-            or self.controller.zero
-            or self.controller.nuke
             or not self.controller.broker_ready
             or self.controller.roll_discovery_pending
         ):

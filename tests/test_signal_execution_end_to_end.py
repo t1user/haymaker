@@ -34,7 +34,6 @@ from haymaker.components import (
     TakeProfitAsStopMultiple,
 )
 from haymaker.controller import Controller
-from haymaker.controller.controller import SyncOutcome
 
 
 @pytest.fixture
@@ -94,54 +93,6 @@ async def test_partial_entry_brackets_and_commission_without_blotter(position):
     info = runtime.book.orders.by_id(entry.order.orderId)
     assert info.fills[0].commission_report.commission == 1.25
     assert runtime.book.blotter is None
-
-
-@pytest.mark.parametrize("liquidation", ["cancelled", "suppressed"])
-async def test_failed_reset_preserves_non_flat_broker_and_durable_book(
-    position, order_saver, state_saver, monkeypatch, liquidation
-):
-    """A failed close cannot erase holdings from independent broker or Book state."""
-    runtime, broker, signal, model, pipe = position
-    signal.onData(observation(1))
-    entry = broker.submitted[0]
-    await broker.fill(entry)
-    before = runtime.book.positions._for_signal("alpha")
-    controller = runtime.controller
-    controller.reset = True
-    monkeypatch.setattr(broker, "isConnected", lambda: True)
-    if liquidation == "cancelled":
-        place_order = broker.placeOrder
-
-        def cancel_liquidation(contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
-            """Accept the market close, then deliver a broker cancellation."""
-            trade = place_order(contract, order)
-            asyncio.get_running_loop().call_soon(broker.cancelOrder, order)
-            return trade
-
-        monkeypatch.setattr(broker, "placeOrder", cancel_liquidation)
-    else:
-        monkeypatch.setattr(controller, "verify_market_open", lambda contract: False)
-
-    assert await controller.run() is SyncOutcome.FAILED
-
-    assert controller.reset is True
-    assert controller._trading_disabled is True
-    assert broker.quantities[entry.contract] == 2
-    assert runtime.book.positions._for_signal("alpha") == before
-    assert len(broker.submitted) == (4 if liquidation == "cancelled" else 3)
-    recovered = Book(
-        auto_roll_futures=False,
-        order_saver=order_saver,
-        state_saver=state_saver,
-        save_async=False,
-        restore=True,
-    )
-    assert recovered.positions._for_signal("alpha") == before
-    assert (
-        recovered.positions.filled_quantity(entry.contract)
-        == broker.quantities[entry.contract]
-    )
-    assert recovered.orders.by_id(entry.order.orderId).fills
 
 
 @pytest.mark.parametrize("bracket_index", [1, 2])

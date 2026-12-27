@@ -1,9 +1,10 @@
-"""Interpret order failures before cancellation can release other work."""
+"""Interpret broker outcomes and offer completed orders for reporting."""
 
 import logging
 
 import ib_insync as ibi
 
+from haymaker.book import Book
 from haymaker.book.orders import OrderFailure, OrderInfo, cancellation_error
 
 log = logging.getLogger(__name__)
@@ -58,3 +59,20 @@ def order_failure(
         review_reason=reason,
         unsafe=unsafe,
     )
+
+
+def report_completed_order(book: Book, info: OrderInfo) -> None:
+    """Offer a completed order to the blotter once, including after a restart."""
+    blotter = book.blotter
+    if (
+        not info.terminal
+        or blotter is None
+        or info.report_offered
+        or info.report_ready_at is None
+    ):
+        return
+    info.report_offered = True
+    try:
+        blotter.log_trade(info)
+    except Exception:
+        log.exception("Blotter write failed for orderId=%s", info.orderId)

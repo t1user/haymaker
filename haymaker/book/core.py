@@ -191,7 +191,7 @@ class Book:
         return self._writer.sequence
 
     def prepare_live_writes(self) -> None:
-        """Require queued writes and prevent cold-start bypass of interrupted work."""
+        """Require queued writes and check injected Books for interrupted work."""
         if not self._restored:
             self._writer.recover(replay=False)
         self._writer.enable_async()
@@ -247,15 +247,108 @@ class Book:
             loaders[kind](document)
             self._writer.remember("state", document)
 
-    def clear_state(self) -> None:
-        """Persist reset tombstones without deleting order or execution evidence."""
+    def account_reset(
+        self,
+        liquidations: Sequence[tuple[ibi.Trade, datetime]],
+        marks: Mapping[int, float],
+    ) -> None:
+        """Account verified broker closes and retire decisions in one Book operation.
+
+        Args:
+            liquidations: Actual market Trades and submission times after reset.
+            marks: Available market prices by conId for offsetting signals.
+
+        Raises:
+            ValueError: If the broker closes cannot be attributed to this Book.
+        """
+        if self.safety.review_reason or self.safety.pending():
+            raise ValueError("Unresolved execution review or manual close")
+        if any(
+            info.unsettled or info.role == "UNKNOWN" for info in self.orders.query()
+        ):
+            raise ValueError("Outstanding order evidence prevents reset accounting")
+        if (
+            any(
+                roll.stage in (FutureRollStage.SUBMITTING_ROLL, FutureRollStage.BLOCKED)
+                for roll in self.rolls.all(active_only=True)
+            )
+            or self.rolls.active_signal()
+        ):
+            raise ValueError("Unresolved roll attribution prevents reset accounting")
+
+        remaining = self.positions.by_contract()
+        prices = {key: (price, "market") for key, price in marks.items()}
+        with self._writer.operation(reset=True):
+            for trade, submitted in liquidations:
+                contract = trade.contract
+                if remaining.pop(contract, None) != -submitted_quantity(trade.order):
+                    raise ValueError(
+                        f"Reset quantity differs from Book for conId={contract.conId}"
+                    )
+                price = self._account_liquidation(trade, submitted)
+                prices[contract.conId] = (price, "execution")
+            if remaining:
+                raise ValueError(
+                    "Book contains positions without corresponding broker closes"
+                )
+            self.clear_state(prices=prices)
+
+    def _account_liquidation(self, trade: ibi.Trade, submitted: datetime) -> float:
+        """Bind each real fill once, retaining the shares of a net liquidation."""
+        if any(fill.execution.acctNumber != self.account for fill in trade.fills):
+            raise ValueError("Reset execution account differs from Book")
+        signals = self.positions.signal_positions_for_contract(trade.contract)
+        signal = signals[0] if len(signals) == 1 else None
+        target = self.targets.for_holding(trade.contract)
+        model = target.execution_model_name if target else "reset_liquidation"
+        params = {}
+        if len(signals) > 1:
+            params["reset_allocations"] = [
+                dict(
+                    signal_key=p.signal_key,
+                    position_id=p.position_id,
+                    execution_model_name=p.execution_model_name,
+                    quantity=-p.filled_quantity,
+                )
+                for p in signals
+            ]
+        info = OrderInfo(
+            role="LIQUIDATION",
+            trade=trade,
+            submitted_at=submitted,
+            generated_reference=True,
+            execution_model_name=signal.execution_model_name if signal else model,
+            signal_key=signal.signal_key if signal else None,
+            position_id=signal.position_id if signal else None,
+            params=params,
+        )
+        self.recover_terminal_executions(info)
+        quantity, price = info.execution_totals()
+        if (
+            info.unsettled
+            or quantity != abs(info.signed_total_quantity)
+            or price is None
+        ):
+            raise ValueError(
+                f"Incomplete reset execution evidence for orderId={info.orderId}"
+            )
+        return price
+
+    def clear_state(
+        self, *, prices: Mapping[int, tuple[float, str]] | None = None
+    ) -> None:
+        """Persist reset tombstones without deleting order or execution evidence.
+
+        Args:
+            prices: Common prices and their sources by conId for shared closes.
+        """
         with self._writer.operation(reset=True):
             cleared_at = utc_now()
             # An accepted order may have no signal state yet at reset.
             if self.orders.query():
                 self._reset_at = cleared_at
                 self._save_metadata()
-            self.positions._clear(cleared_at)
+            self.positions._clear(cleared_at, prices)
             self.targets._clear(cleared_at)
             self.rolls._clear(cleared_at)
             self.portfolios._clear(cleared_at)

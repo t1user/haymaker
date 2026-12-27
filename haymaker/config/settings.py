@@ -184,7 +184,7 @@ class LiveConfig:
     Attributes:
         connection: Broker connection and recovery options.
         logging: Logging setup and broker-log options.
-        controller: Controller startup, reconciliation, and scheduling options.
+        controller: Controller reconciliation and scheduling options.
         flex: Optional execution report settings.
         book: Typed state, order persistence, and rejection options.
         storage: Filesystem and framework Mongo infrastructure settings.

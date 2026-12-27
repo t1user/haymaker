@@ -277,6 +277,14 @@ def load_live_config(
     }
     _reject_unknown(config, allowed, "root")
     book = _section(config, "book")
+    controller = _section(config, "controller")
+    for key in ("startup", "zero", "reset", "nuke"):
+        if key in controller:
+            raise ConfigError(f"Remove controller.{key}. Account actions are CLI-only.")
+    if "restore" in book:
+        raise ConfigError(
+            "Remove book.restore. Use --zero only after clearing the account offline."
+        )
     if book.get("save_async", True) is not True:
         raise ConfigError("Live book.save_async must be true")
     futures = _section(config, "futures")
@@ -285,8 +293,12 @@ def load_live_config(
     return LiveConfig(
         connection=_section(config, "connection"),
         logging=_section(config, "logging"),
-        controller=_section(config, "controller"),
-        flex=_parse_flex(_section(config, "flex"), environ),
+        controller=controller,
+        flex=(
+            FlexSettings()
+            if command.action == "reset"
+            else _parse_flex(_section(config, "flex"), environ)
+        ),
         book=book,
         storage=_parse_storage(_section(config, "storage")),
         market_data_store=_section(config, "market_data_store"),

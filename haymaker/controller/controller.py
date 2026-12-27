@@ -39,8 +39,7 @@ from haymaker.supervisor.codes import SUPERVISOR_OWNED_BROKER_CODES
 from haymaker.trader import Trader
 
 from .future_roller import FutureRoller
-from .order_events import order_failure, submission_rejected
-from .reset import EmergencyReset, Reset
+from .order_events import order_failure, report_completed_order, submission_rejected
 from .sync_brackets import MissingBracketsPolicy
 from ..flex import FlexClient
 from .sync_coordinator import (
@@ -92,9 +91,6 @@ class Controller(Atom):
     """
 
     trader: Trader
-    reset: bool = False
-    zero: bool = False
-    nuke: bool = False
     log_order_events: bool = False
     sync_frequency: int = 900
     health_check_frequency: int = 0
@@ -181,10 +177,6 @@ class Controller(Atom):
         """Construct a Controller from merged runtime configuration."""
 
         options = dict(values)
-        startup = options.pop("startup", {})
-        if not isinstance(startup, Mapping):
-            raise TypeError("controller.startup must be a mapping")
-        options.update(startup)
         roll_time = options.get("future_roll_time")
         if isinstance(roll_time, list):
             options["future_roll_time"] = tuple(roll_time)
@@ -382,13 +374,10 @@ class Controller(Atom):
 
     @property
     def accepts_targets(self) -> bool:
-        """Keep ordinary strategy work separate from broker recovery and reset."""
+        """Keep ordinary strategy work separate from broker recovery."""
         return not (
             self._suspended
             or self._trading_disabled
-            or self.reset
-            or self.zero
-            or self.nuke
             or (self._sync_abort_event is not None and self._sync_abort_event.is_set())
         )
 
@@ -423,7 +412,7 @@ class Controller(Atom):
 
     def recover_brackets(self, *, only: str | None = None) -> None:
         """Give models a repair opportunity before missing-bracket remediation."""
-        if self.reset or self.zero or self.nuke or self._trading_disabled:
+        if self._trading_disabled:
             return
         for signal_key, (callback, _) in self._bracket_recovery.items():
             if only is not None and signal_key != only:
@@ -440,7 +429,7 @@ class Controller(Atom):
 
         Return False if a broker event requires a fresh position comparison.
         """
-        if self.reset or self.zero or self.nuke or self._trading_disabled:
+        if self._trading_disabled:
             return True
         for key, state in self.book.positions.by_signal().items():
             if (
@@ -469,8 +458,6 @@ class Controller(Atom):
 
         self._ensure_runtime_timers_started()
         self.suspend_broker_work()
-        if self.nuke:
-            self.execute_emergency_reset()
         outcome = await self.sync()
         if not outcome:
             if outcome is SyncOutcome.ABORTED:
@@ -478,15 +465,6 @@ class Controller(Atom):
             else:
                 log.critical("Controller startup sync failed. Trading disabled.")
             return outcome
-        if self.zero:
-            self.clear_records()
-            self.zero = False
-        if self.reset:
-            if not await self.execute_reset():
-                self.disable_trading("account reset did not complete")
-                return SyncOutcome.FAILED
-            self.book.clear_state()
-            self.reset = False
         self._restart_before_correction = True
         return SyncOutcome.OK
 
@@ -546,7 +524,7 @@ class Controller(Atom):
         # startup enters reconciliation, which can itself defer a comparison.
         if self._suspended and not self._sync_lock.locked():
             return
-        if self.sync_interrupted() is not None or self.reset or self.zero or self.nuke:
+        if self.sync_interrupted() is not None:
             return
         self._scheduled = True
         self.execution_changed()
@@ -586,9 +564,7 @@ class Controller(Atom):
 
     async def _run_extra_sync(self) -> None:
         try:
-            while (self._sync_requested or self._scheduled) and not (
-                self.reset or self.zero or self.nuke
-            ):
+            while self._sync_requested or self._scheduled:
                 forced = self._sync_requested
                 if not forced and self.execution_in_progress:
                     self.execution_changed()
@@ -875,7 +851,7 @@ class Controller(Atom):
                 contract.localSymbol or contract.symbol,
             )
             return None
-        if not self.accepts_targets and role != StandardOrderRole.LIQUIDATION:
+        if not self.accepts_targets:
             # Sync may need to install brackets on a recovered holding or finish a roll.
             if (
                 not self._sync_lock.locked()
@@ -889,9 +865,8 @@ class Controller(Atom):
                 }
             ):
                 return None
-        if role != StandardOrderRole.LIQUIDATION and (
-            self.book.safety.for_contract(contract)
-            or (signal_key and self.book.safety.for_signal(signal_key))
+        if self.book.safety.for_contract(contract) or (
+            signal_key and self.book.safety.for_signal(signal_key)
         ):
             return None
         if role in {StandardOrderRole.STOP_LOSS, StandardOrderRole.TAKE_PROFIT} and any(
@@ -1440,19 +1415,7 @@ class Controller(Atom):
         if timer is not None:
             timer.cancel()
         self._missing_fees.pop(key, None)
-        blotter = self.book.blotter
-        if (
-            not terminal
-            or blotter is None
-            or info.report_offered
-            or info.report_ready_at is None
-        ):
-            return
-        info.report_offered = True
-        try:
-            blotter.log_trade(info)
-        except Exception:
-            log.exception("Blotter write failed for orderId=%s", info.orderId)
+        report_completed_order(self.book, info)
 
     def outstanding_commissions(self) -> tuple[int, float]:
         """Return the number of fee-only waits and the oldest age in seconds."""
@@ -1827,27 +1790,6 @@ class Controller(Atom):
             log.error("Broker message %s: %s %s", errorCode, errorString, context)
         else:
             log.debug("Broker message %s: %s %s", errorCode, errorString, context)
-
-    async def execute_reset(self) -> bool:
-        """Execute a reset and return whether broker completion is confirmed.
-
-        A reset closes all open positions and cancels pending orders.
-        :meth:`run` clears Book state only after this method succeeds.
-        """
-
-        return await Reset(self).run()
-
-    def execute_emergency_reset(self) -> None:
-        """Request an emergency reset, disabling trading before broker operations.
-
-        This bypasses normal submission policies but retains persistence checks.
-        Completion is not verified and Book state is not cleared. Broker and
-        persistence failures propagate with trading left disabled.
-        """
-        EmergencyReset(self).run()
-
-    def clear_records(self) -> None:
-        self.book.clear_state()
 
 
 class OrderLoggers:

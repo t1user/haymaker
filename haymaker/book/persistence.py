@@ -175,7 +175,8 @@ class PersistenceWriter:
         state = self._stores["state"]
         if state.read({"state_key": _RESET}):
             raise RuntimeError(
-                "Interrupted Book reset requires offline completion and fresh broker flatness verification"
+                "Incomplete reset. Verify broker flatness and no open orders offline, "
+                "then use --zero before trading."
             )
         slots = state.read({"state_key": _PENDING})
         if not slots and replay:
@@ -189,9 +190,7 @@ class PersistenceWriter:
         if not slots:
             return
         if not replay:
-            raise RuntimeError(
-                "A pending Book write requires startup with restoration enabled"
-            )
+            raise RuntimeError("A pending Book write requires normal Book restoration")
         if len(slots) != 1:
             raise ValueError("Ambiguous pending Book write")
         slot = dict(slots[0])

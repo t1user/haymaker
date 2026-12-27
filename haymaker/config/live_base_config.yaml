@@ -22,12 +22,7 @@ logging: # Framework logging setup and broker audit logging.
   level: null # Optional Haymaker package log-level override.
   log_broker: false # Enable the separate raw broker audit logger.
 
-controller: # Trading reconciliation, startup actions, and scheduling.
-  startup: # One-run actions applied by Controller.run().
-    # Reset: close all open positions and cancel pending orders.
-    reset: false # Clear Book only after reset completion is confirmed.
-    zero: false # Clear local Book projections after startup sync.
-    nuke: false # Emergency reset without completion verification; disable trading.
+controller: # Trading reconciliation and scheduling.
   ignore_errors: [2107, 2108, 2109, 202, 321] # Suppress routine broker codes in controller logs.
   log_order_events: false # Enable detailed order-event logging.
   future_roll_time: [14, 0] # UTC hour and minute for the daily futures roll.
@@ -51,7 +46,6 @@ flex: # Optional execution-level Trade Confirmation CSV query.
   deadline: 60 # Total seconds including pacing, polling and parsing.
 
 book: # Typed persistent execution and accounting state.
-  restore: true # Load persisted Book state before the first broker connection.
   save_async: true # Required for live execution. Queue Book writes in order.
   state_collection_name: state # Mongo collection for typed recovery state.
   order_collection_name: orders # Mongo collection for Trade and Fill evidence.

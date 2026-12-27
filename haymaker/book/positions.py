@@ -626,12 +626,35 @@ class PositionStore:
         self._signals[state.signal_key] = state
         return state
 
-    def _clear(self, cleared_at: datetime) -> None:
-        """Clear exposure and preserve the time of the reset."""
+    def _clear(
+        self, cleared_at: datetime, prices: Mapping[int, tuple[float, str]] | None
+    ) -> None:
+        """Retain the allocation for signals sharing a net close, without fake fills."""
+        values = dict(prices or {})
         for state in self._signals.values():
-            self._put_signal(
-                replace(state.corrected(0, cleared_at), blocked_direction=None)
-            )
+            if (
+                state.contract
+                and state.filled_quantity
+                and state.protection.entry_price is not None
+            ):
+                values.setdefault(
+                    state.contract.conId, (state.protection.entry_price, "entry")
+                )
+        for state in self._signals.values():
+            cleared = replace(state.corrected(0, cleared_at), blocked_direction=None)
+            document = cleared.encode()
+            if prices is not None and state.contract and state.filled_quantity:
+                # Single-owner fills already moved their holding. Shared and
+                # fully offset signals use one price for the whole Contract.
+                price, source = values.get(state.contract.conId, (None, "unavailable"))
+                document["reset_close"] = dict(
+                    position_id=state.position_id,
+                    conId=state.contract.conId,
+                    quantity=-state.filled_quantity,
+                    price=price,
+                    price_source=source,
+                )
+            self._writer.save(self._saver, document)
         self._signals.clear()
 
     def _for_signal(self, signal_key: str) -> SignalExecutionState | None:

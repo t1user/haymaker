@@ -98,11 +98,14 @@ class App:
                     finally:
                         loop.remove_signal_handler(signal.SIGTERM)
 
-    def run(self) -> None:
-        # this is the main entry point into strategy
+    def run(self, *, runner: asyncio.Runner | None = None) -> None:
+        """Run the workload, reusing the verified --zero connection's loop if supplied."""
         log.debug("Initializing connection supervisor.")
         try:
-            asyncio.run(self._run())
+            if runner is None:
+                asyncio.run(self._run())
+            else:
+                runner.run(self._run())
         except KeyboardInterrupt:
             log.info("Keyboard interrupt received; stopping application.")
 

@@ -8,13 +8,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Event
 from typing import Any, cast
-from unittest.mock import DEFAULT, AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import ib_insync as ibi
 import pytest
 from helpers import wait_for_condition
-from signal_execution_harness import PositionBroker
 
 from haymaker.async_wrappers import QueueProcessingError
 from haymaker.book import Book, OrderInfo
@@ -26,7 +25,6 @@ from haymaker.components import (
 )
 from haymaker.controller import Controller
 from haymaker.controller.controller import ControllerError, SyncOutcome
-from haymaker.controller.reset import Reset
 from haymaker.controller.sync_brackets import (
     BracketSync,
     sync_brackets,
@@ -60,22 +58,21 @@ from haymaker.trader import Trader
     ],
 )
 def test_invalid_submission_metadata_never_reaches_broker(controller_runtime, metadata):
-    """Both ordinary and emergency registered submissions validate before sending."""
     runtime, controller, trader = controller_runtime
     options = {"role": "OPEN", "execution_model_name": "brackets", **metadata}
-    for submit in (controller.trade, controller._submit_registered_trade):
-        with pytest.raises((TypeError, ValueError)):
-            submit(contract(), ibi.MarketOrder("BUY", 1), **options)
+    with pytest.raises((TypeError, ValueError)):
+        controller.trade(contract(), ibi.MarketOrder("BUY", 1), **options)
     assert trader.trades == []
     assert runtime.book.orders.query() == ()
 
 
 def test_invalid_order_evidence_never_reaches_broker(controller_runtime):
     _, controller, trader = controller_runtime
-    for submit in (controller.trade, controller._submit_registered_trade):
-        order = ibi.MarketOrder("BUY", 1, filledQuantity=2)
-        with pytest.raises(ValueError, match="Invalid filled quantity"):
-            submit(contract(), order, role="OPEN", execution_model_name="brackets")
+    order = ibi.MarketOrder("BUY", 1, filledQuantity=2)
+    with pytest.raises(ValueError, match="Invalid filled quantity"):
+        controller.trade(
+            contract(), order, role="OPEN", execution_model_name="brackets"
+        )
     assert not trader.trades
 
 
@@ -419,31 +416,10 @@ def save_active_order(
     )
 
 
-def test_from_mapping_constructs_nested_startup_config(atom_runtime):
-    controller = Controller.from_mapping(
-        {
-            "startup": {"zero": True},
-            "sync_frequency": 10,
-        },
-        trader=FakeTrader(),
-    )
-
-    assert controller.zero is True
-    assert controller.sync_frequency == 10
-
-
 def test_from_mapping_rejects_unknown_controller_key(atom_runtime):
     with pytest.raises(TypeError, match="unknown"):
         Controller.from_mapping(
             {"unknown": True},
-            trader=Trader(atom_runtime.ib),
-        )
-
-
-def test_from_mapping_rejects_non_mapping_startup(atom_runtime):
-    with pytest.raises(TypeError, match="controller.startup"):
-        Controller.from_mapping(
-            {"startup": True},
             trader=Trader(atom_runtime.ib),
         )
 
@@ -1087,319 +1063,6 @@ async def test_remove_bracket_policy_defers_obsolete_bracket_during_active_close
     controller.cancel.assert_not_called()
 
 
-@pytest.fixture
-def reset_runtime(atom_runtime_factory):
-    """Run actual registered liquidations after an isolated startup sync."""
-    broker = PositionBroker()
-    broker.delay_submissions = True
-    runtime = atom_runtime_factory(ib=broker)
-    controller = runtime.bind_controller(
-        Controller(trader=runtime.trader, missing_brackets="ignore")
-    )
-    broker.quantities[contract()] = 2
-    runtime.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=contract(),
-            filled_quantity=2,
-            position_id="position",
-            target_contract=contract(),
-            target_quantity=2,
-            protection_inputs={"atr": 5},
-            blocked_direction=-1,
-        )
-    )
-    controller.reset = True
-    controller.sync = AsyncMock(return_value=SyncOutcome.OK)
-    runtime.book.clear_state = Mock(wraps=runtime.book.clear_state)
-    controller.trade = Mock(wraps=controller.trade)
-    broker.positions = Mock(wraps=broker.positions)
-    broker.reqPositionsAsync = AsyncMock(wraps=broker.reqPositionsAsync)
-
-    def settle(trade):
-        broker.execute(trade)
-        broker.report_status(trade)
-
-    response = Mock(wraps=settle)
-
-    def deliver(trade):
-        broker.acknowledge(trade)
-        response(trade)
-
-    broker.newOrderEvent += lambda t: asyncio.get_running_loop().call_soon(deliver, t)
-    return runtime, controller, response
-
-
-async def assert_reset_fails(controller: Controller) -> None:
-    """Retain the reset flag and recovery state, including actual executions."""
-    assert await controller.run() is SyncOutcome.FAILED
-    assert controller._trading_disabled
-    assert controller.reset
-    cast(Mock, controller.book.clear_state).assert_not_called()
-    assert controller.book.positions.for_signal("alpha") is not None
-
-
-@pytest.mark.parametrize("confirmation", ["before", "during", "missing"])
-async def test_reset_cancellation_grace_period(
-    reset_runtime, monkeypatch, confirmation, caplog
-):
-    runtime, controller, _ = reset_runtime
-    broker = runtime.ib
-    stop = ibi.Trade(
-        contract=contract(),
-        order=ibi.StopOrder("SELL", 2, 95, orderId=77, permId=177),
-        orderStatus=ibi.OrderStatus(orderId=77, status="Submitted", remaining=2),
-    )
-    broker.register_order(stop)
-    if confirmation != "before":
-        broker.delay_cancellations = True
-        monkeypatch.setattr(Reset, "cancellation_timeout", 0)
-
-    def at_submission(*args, **kwargs):
-        assert stop.isDone() == (confirmation == "before")
-        if confirmation == "during":
-            broker.confirm_cancel(stop)
-        return DEFAULT
-
-    controller.trade.side_effect = at_submission
-    if confirmation == "missing":
-        await assert_reset_fails(controller)
-        assert "Reset pre-existing order remains unresolved" in caplog.text
-        assert runtime.book.positions.filled_quantity(contract()) == 0
-    else:
-        assert await controller.run() is SyncOutcome.OK
-        runtime.book.clear_state.assert_called_once()
-        assert not controller.reset
-    assert broker.cancellations == [stop]
-    controller.trade.assert_called_once()
-    assert controller.trade.call_args.kwargs["role"] == StandardOrderRole.LIQUIDATION
-
-
-@pytest.mark.parametrize("outcome", ["cancelled", "partial", "working", "rejected"])
-async def test_reset_requires_full_liquidation_fill(
-    reset_runtime, monkeypatch, caplog, outcome
-):
-    runtime, controller, response = reset_runtime
-    broker = runtime.ib
-    if outcome == "working":
-        monkeypatch.setattr(Reset, "liquidation_timeout", 0)
-    # Even apparent broker flatness cannot establish that this order filled.
-    broker.reqPositionsAsync.return_value = []
-
-    def incomplete(trade):
-        if outcome == "rejected":
-            broker.reject(trade)
-        elif outcome != "working":
-            if outcome == "partial":
-                broker.execute(trade, 1)
-                broker.report_status(trade)
-            broker.confirm_cancel(trade)
-
-    response.side_effect = incomplete
-    await assert_reset_fails(controller)
-    controller.trade.assert_called_once()
-    assert "Reset liquidation not fully filled" in caplog.text
-    assert runtime.book.positions.filled_quantity(contract()) == (
-        1 if outcome == "partial" else 2
-    )
-
-
-async def test_reset_fails_on_suppressed_residual(reset_runtime, caplog):
-    """Apparent broker flatness cannot establish acceptance of a required close."""
-    runtime, controller, _ = reset_runtime
-    controller.trade.return_value = None
-    state = runtime.book.positions._for_signal("alpha")
-    runtime.book._update_signal_state(replace_signal_state(state, filled_quantity=0))
-    controller.ib.reqPositionsAsync.side_effect = [
-        [ibi.Position("test", contract(), 2, 100)],
-        [],
-    ]
-
-    await assert_reset_fails(controller)
-    controller.trade.assert_called_once()
-    assert "Reset residual liquidation suppressed" in caplog.text
-    assert "ESM6" in caplog.text
-
-
-@pytest.mark.parametrize("logical_filled", [False, True])
-async def test_reset_discovers_residuals_from_requested_positions(
-    reset_runtime, logical_filled
-):
-    """Fresh broker-only holdings are closed even when the cache is empty."""
-    runtime, controller, response = reset_runtime
-    residual_contract = ibi.Future(conId=2, symbol="NQ", localSymbol="NQM6")
-    controller.ib.reqPositionsAsync.side_effect = [
-        [ibi.Position("test", residual_contract, -3, 100)],
-        [],
-    ]
-    if not logical_filled:
-
-        def cancel_logical(trade):
-            if trade.contract == contract():
-                return runtime.ib.confirm_cancel(trade)
-            return DEFAULT
-
-        response.side_effect = cancel_logical
-
-    if logical_filled:
-        assert await controller.run() is SyncOutcome.OK
-        runtime.book.clear_state.assert_called_once()
-        assert runtime.book.positions._signal_states() == {}
-        assert controller.reset is False
-        assert controller._trading_disabled is False
-    else:
-        await assert_reset_fails(controller)
-
-    assert controller.trade.call_count == 2
-    args, kwargs = controller.trade.call_args
-    assert args[0] == residual_contract
-    assert args[1].action == "BUY"
-    assert args[1].totalQuantity == 3
-    assert kwargs["role"] == StandardOrderRole.LIQUIDATION
-    controller.ib.reqPositionsAsync.assert_awaited()
-    assert controller.ib.reqPositionsAsync.await_count == 2
-
-
-async def test_reset_ignores_stale_cached_residuals_when_request_succeeds(
-    reset_runtime,
-):
-    """Successful empty discovery prevents a stale cache from opening new exposure."""
-    runtime, controller, response = reset_runtime
-    broker = runtime.ib
-    broker.positions.return_value = [
-        ibi.Position("test", ibi.Future(conId=2, symbol="NQ"), 3, 100)
-    ]
-    broker.reqPositionsAsync.return_value = []
-
-    def settle_and_pay(trade):
-        item = broker.execute(trade)
-        broker.report_status(trade)
-        broker.wrapper.commissionReport(
-            ibi.CommissionReport(execId=item.execution.execId, commission=1.25)
-        )
-
-    response.side_effect = settle_and_pay
-
-    assert await controller.run() is SyncOutcome.OK
-
-    controller.trade.assert_called_once()
-    assert not runtime.book.orders.query()
-    runtime.book.clear_state.assert_called_once()
-    assert controller.reset is False
-
-
-@pytest.mark.parametrize("final_flat", [False, True])
-async def test_reset_uses_fresh_snapshot_without_double_liquidation(
-    reset_runtime, final_flat, caplog
-):
-    """An accepted logical close owns its contract even if a snapshot is non-flat."""
-    runtime, controller, _ = reset_runtime
-    positions = [ibi.Position("test", contract(), 2, 100)]
-    controller.ib.reqPositionsAsync.side_effect = [
-        positions,
-        [ibi.Position("test", contract(), 0, 100)] if final_flat else positions,
-    ]
-    # Exercise both disagreement directions: stale non-flat and stale empty caches.
-    controller.ib.positions.return_value = positions if final_flat else []
-
-    if final_flat:
-        assert await controller.run() is SyncOutcome.OK
-        runtime.book.clear_state.assert_called_once()
-        assert controller.reset is False
-    else:
-        await assert_reset_fails(controller)
-        assert "broker positions remain non-flat" in caplog.text
-        assert "position=2" in caplog.text
-    controller.trade.assert_called_once()
-
-
-@pytest.mark.parametrize("failure", ["timeout", "exception"])
-async def test_reset_fails_when_final_position_request_is_unavailable(
-    reset_runtime, failure, caplog
-):
-    """Even full fills and an empty cache need successful final broker authority."""
-    _, controller, _ = reset_runtime
-    controller.broker_request_timeout = 0.01
-    calls = 0
-
-    async def positions():
-        """Allow discovery, then fail or stall the verification request."""
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return []
-        if failure == "exception":
-            raise ConnectionError("positions unavailable")
-        await asyncio.Future()
-
-    controller.ib.reqPositionsAsync = positions
-
-    await assert_reset_fails(controller)
-
-    assert calls == 2
-    assert "Reset position request" in caplog.text
-    assert "final flat verification" in caplog.text
-
-
-@pytest.mark.parametrize("final_available", [False, True])
-async def test_reset_uses_cache_only_for_best_effort_residual_close(
-    reset_runtime, final_available
-):
-    """Cached residuals can be attempted, but only a later request proves flatness."""
-    runtime, controller, _ = reset_runtime
-    state = runtime.book.positions._for_signal("alpha")
-    runtime.book._update_signal_state(replace_signal_state(state, filled_quantity=0))
-    controller.ib.positions.return_value = [ibi.Position("test", contract(), 2, 100)]
-    controller.ib.reqPositionsAsync.side_effect = [
-        ConnectionError("discovery unavailable"),
-        [] if final_available else ConnectionError("verification unavailable"),
-    ]
-
-    if final_available:
-        assert await controller.run() is SyncOutcome.OK
-        runtime.book.clear_state.assert_called_once()
-        assert controller.reset is False
-    else:
-        await assert_reset_fails(controller)
-    controller.trade.assert_called_once()
-
-
-async def test_reset_keeps_suppression_failure_after_residual_fills(
-    reset_runtime, caplog
-):
-    """A best-effort residual fill does not erase a failed logical submission."""
-    _, controller, _ = reset_runtime
-    controller.trade.side_effect = [None, DEFAULT]
-    controller.ib.reqPositionsAsync.side_effect = [
-        [ibi.Position("test", contract(), 2, 100)],
-        [],
-    ]
-
-    await assert_reset_fails(controller)
-
-    assert controller.trade.call_count == 2
-    assert (
-        "Reset liquidation suppressed" in caplog.text and "signal=alpha" in caplog.text
-    )
-    assert not controller.ib.positions()
-
-
-@pytest.mark.parametrize("exception", [ConnectionError, QueueProcessingError])
-async def test_reset_does_not_swallow_submission_failure(reset_runtime, exception):
-    """Broker and persistence submission exceptions remain fail-stop exceptions."""
-    runtime, controller, _ = reset_runtime
-    before = dict(runtime.book.positions._signal_states())
-    controller.trade.side_effect = exception("submission unavailable")
-
-    with pytest.raises(exception, match="submission unavailable"):
-        await controller.run()
-
-    runtime.book.clear_state.assert_not_called()
-    assert runtime.book.positions._signal_states() == before
-    assert controller.reset is True
-
-
 @pytest.mark.asyncio
 async def test_target_verification_uses_absolute_quantity(controller_runtime, caplog):
     runtime, controller, _ = controller_runtime
@@ -1493,111 +1156,6 @@ async def test_superseded_target_is_not_verified_or_compared_with_broker(
 
     controller.verify_position_with_broker.assert_not_called()
     assert "Target not achieved" not in caplog.text
-
-
-@pytest.mark.parametrize("quantity", [-2, 2])
-@pytest.mark.parametrize(
-    "policy", ["normal", "disabled", "closed_market", "rejections"]
-)
-def test_emergency_reset_liquidation_is_registered_with_position_attribution(
-    controller_runtime, monkeypatch, quantity, policy
-):
-    """Emergency reset bypasses submission policy but retains Book attribution."""
-    runtime, controller, trader = controller_runtime
-    runtime.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=contract(),
-            filled_quantity=quantity,
-            position_id="position",
-        )
-    )
-    position = ibi.Position("account", contract(), quantity, 100)
-    monkeypatch.setattr(runtime.ib, "positions", lambda: [position])
-    if policy == "disabled":
-        controller.disable_trading("already disabled")
-    elif policy == "closed_market":
-        monkeypatch.setattr(controller, "verify_market_open", lambda contract: False)
-    elif policy == "rejections":
-        for _ in range(runtime.book.max_rejected_orders):
-            runtime.book.orders.register_rejection("brackets")
-
-    def cancel_orders():
-        """Confirm trading is disabled before the first broker request."""
-        assert controller._trading_disabled is True
-
-    cancel = Mock(side_effect=cancel_orders)
-    monkeypatch.setattr(runtime.ib, "reqGlobalCancel", cancel)
-    clear_state = Mock(wraps=runtime.book.clear_state)
-    monkeypatch.setattr(runtime.book, "clear_state", clear_state)
-
-    controller.execute_emergency_reset()
-
-    cancel.assert_called_once_with()
-    clear_state.assert_not_called()
-    assert controller._trading_disabled is True
-    assert len(trader.trades) == 1
-    trade = trader.trades[0]
-    info = runtime.book.orders.by_id(trade.order.orderId)
-    assert trade.order.tif == "DAY"
-    assert trade.order.action == ("BUY" if quantity < 0 else "SELL")
-    assert trade.order.totalQuantity == abs(quantity)
-    assert info.role == StandardOrderRole.LIQUIDATION
-    assert info.orderRef == trade.order.orderRef != ""
-    assert info.execution_model_name == "brackets"
-    assert info.signal_key == "alpha"
-    assert info.position_id == "position"
-
-
-@pytest.mark.parametrize("entrypoint", ["direct", "startup"])
-@pytest.mark.parametrize("failure", ["cancel", "submission", "persistence"])
-async def test_emergency_reset_failure_leaves_trading_disabled(
-    controller_runtime, monkeypatch, entrypoint, failure
-):
-    """Every entry point disables trading even when broker or persistence work fails."""
-    runtime, controller, trader = controller_runtime
-    runtime.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=contract(),
-            filled_quantity=2,
-            position_id="position",
-        )
-    )
-    before = dict(runtime.book.positions._signal_states())
-    monkeypatch.setattr(
-        runtime.ib, "positions", lambda: [ibi.Position("test", contract(), 2, 100)]
-    )
-    cancel = Mock()
-    monkeypatch.setattr(runtime.ib, "reqGlobalCancel", cancel)
-    clear_state = Mock(wraps=runtime.book.clear_state)
-    monkeypatch.setattr(runtime.book, "clear_state", clear_state)
-    if failure == "cancel":
-        cancel.side_effect = RuntimeError("reset request failed")
-    elif failure == "submission":
-        monkeypatch.setattr(
-            trader, "trade", Mock(side_effect=RuntimeError("reset request failed"))
-        )
-    else:
-        monkeypatch.setattr(
-            runtime.book,
-            "check_writable",
-            Mock(side_effect=QueueProcessingError("reset request failed")),
-        )
-
-    with pytest.raises(RuntimeError, match="reset request failed"):
-        if entrypoint == "startup":
-            controller.nuke = True
-            await controller.run()
-        else:
-            controller.execute_emergency_reset()
-
-    assert controller._trading_disabled is True
-    assert trader.trades == []
-    clear_state.assert_not_called()
-    assert runtime.book.positions._signal_states() == before
 
 
 @pytest.mark.asyncio
@@ -2646,19 +2204,6 @@ def test_rejected_send_leaves_no_registration(controller_runtime, monkeypatch):
     assert not runtime.book.orders.query()
 
 
-async def test_reset_tags_residual_liquidation(reset_runtime):
-    runtime, controller, _ = reset_runtime
-    state = runtime.book.positions._for_signal("alpha")
-    runtime.book._update_signal_state(replace_signal_state(state, filled_quantity=0))
-    assert await controller.execute_reset()
-    (liquidation,) = runtime.ib.submitted
-    assert liquidation.order.tif == "DAY" and liquidation.order.outsideRth
-    info = runtime.book.orders.match_trade(liquidation)
-    assert info.role == StandardOrderRole.LIQUIDATION
-    assert info.orderRef and info.orderRef == liquidation.order.orderRef
-    assert info.executed_quantity == 2 and not runtime.ib.positions()
-
-
 @pytest.mark.parametrize("order_id", [0, 987])
 async def test_orphan_cache_vs_live_execution(
     controller_runtime, monkeypatch, order_saver, state_saver, order_id
@@ -2702,28 +2247,6 @@ async def test_orphan_cache_vs_live_execution(
     runtime.book = restored
     restarted = Controller(trader=trader, position_mismatch_policy="correct")
     assert await restarted.sync() is SyncOutcome.FAILED
-
-
-def test_emergency_residual_does_not_guess_signal(controller_runtime, monkeypatch):
-    runtime, controller, trader = controller_runtime
-    runtime.book._update_signal_state(
-        signal_execution_state(
-            signal_key="alpha",
-            execution_model_name="brackets",
-            contract=contract(),
-            filled_quantity=1,
-            position_id="position",
-        )
-    )
-    monkeypatch.setattr(
-        runtime.ib, "positions", lambda: [ibi.Position("account", contract(), 3, 100)]
-    )
-    monkeypatch.setattr(runtime.ib, "reqGlobalCancel", Mock())
-    controller.execute_emergency_reset()
-    [liquidation] = trader.trades
-    assert liquidation.order.totalQuantity == 3
-    info = runtime.book.orders.by_id(liquidation.order.orderId)
-    assert info.signal_key is info.position_id is info.contract_spec_key is None
 
 
 async def test_reconciliation_requested_during_discovery(

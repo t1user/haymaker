@@ -94,6 +94,7 @@ class PositionBroker(ibi.IB):
         self.execution_history: list[ibi.Fill] | None = None
         self._order_number = 0
         self._execution_number = 0
+        self.global_cancels = 0
         self.position_requests = 0
         self.history_requests = 0
         self.contracts: dict[int, ibi.Contract] = {}
@@ -316,6 +317,16 @@ class PositionBroker(ibi.IB):
                 self.wrapper.commissionReport(replace(row.commissionReport))
         self.wrapper.execDetailsEnd(request)
         return await result
+
+    def reqGlobalCancel(self) -> None:
+        """Request cancellation of all visible working orders, retaining pending ones."""
+        self.global_cancels += 1
+        for trade in self.openTrades():
+            self.cancelOrder(trade.order)
+
+    async def reqAllOpenOrdersAsync(self) -> list[ibi.Trade]:
+        """Report working orders from the synthetic session."""
+        return self.openTrades()
 
     async def reqPositionsAsync(self) -> list[ibi.Position]:
         """Provide the authoritative broker snapshot without a network request."""

@@ -182,8 +182,7 @@ class FutureRollExecutor(ABC):
             reason = "Unverified roll submission requires broker review"
             self._block(state, reason)
             raise RuntimeError(reason)
-        c = self.controller
-        return not (c.reset or c.zero or c.nuke)
+        return True
 
     def _waiting(self, state: RollState) -> RollState:
         if state.stage is FutureRollStage.WAITING_FOR_ACTIVE_WORK:
@@ -215,9 +214,6 @@ class FutureRollExecutor(ABC):
             if (
                 self.book.rolls.for_series(state.series_key) is not pending
                 or generation != c.broker_generation
-                or c.reset
-                or c.zero
-                or c.nuke
                 or c.sync_interrupted() is not None
             ):
                 return
@@ -785,9 +781,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
                 self.book.rolls.for_series(series_key) is not state
                 or generation != self.controller.broker_generation
                 or self.controller.sync_interrupted() is not None
-                or self.controller.reset
-                or self.controller.zero
-                or self.controller.nuke
             ):
                 return
             refreshed = self._refresh_pending(state)
@@ -880,9 +873,6 @@ class SignalFutureRollExecutor(FutureRollExecutor):
         c = self.controller
         return not (
             c.sync_interrupted() is not None
-            or c.reset
-            or c.zero
-            or c.nuke
             or self.book.safety.review_reason
             or any(
                 self.book.safety.for_contract(endpoint)

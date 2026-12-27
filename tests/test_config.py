@@ -59,12 +59,6 @@ def test_live_defaults_are_composed_by_target_objects() -> None:
 
     assert connection.client_id == 0
     assert connection.probe_contract == ibi.Forex("EURUSD")
-    assert controller["startup"] == {
-        "reset": False,
-        "zero": False,
-        "nuke": False,
-    }
-    assert config.book["restore"] is True
     assert controller["sync_frequency"] == 900
     assert controller["position_mismatch_policy"] == "fail"
     assert controller["missing_brackets"] == "ignore"
@@ -448,37 +442,18 @@ def test_direct_environment_values_are_ignored() -> None:
     assert config.logging["config_file"] == "logging_config.yaml"
 
 
-def test_dedicated_cli_option_wins_over_generic_override() -> None:
-    command = parse_live_args(
-        [
-            "strategy.py",
-            "--set-option",
-            "controller.startup.reset",
-            "false",
-            "--reset",
-        ]
-    )
-
-    config = load_live_config(command, environ={})
-
-    assert config.controller["startup"]["reset"] is True
+@pytest.mark.parametrize(
+    "path", ["controller.startup.reset", "controller.zero", "book.restore"]
+)
+def test_account_actions_cannot_be_persisted_in_config(path: str) -> None:
+    command = parse_live_args(["strategy.py", "-s", path, "true"])
+    with pytest.raises(ConfigError, match=path.rsplit(".", 1)[0]):
+        load_live_config(command, environ={})
 
 
-def test_cold_start_cli_disables_book_restoration() -> None:
-    config = load_live_config(
-        parse_live_args(
-            [
-                "strategy.py",
-                "--set-option",
-                "book.restore",
-                "true",
-                "--cold-start",
-            ]
-        ),
-        environ={},
-    )
-
-    assert config.book["restore"] is False
+def test_reset_does_not_require_flex_credentials() -> None:
+    command = parse_live_args(["--reset", "-s", "flex.enabled", "true"])
+    assert not load_live_config(command, environ={}).flex.enabled
 
 
 def test_old_top_level_startup_section_is_rejected(tmp_path: Path) -> None:

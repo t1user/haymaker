@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import yaml
 
@@ -38,11 +38,12 @@ class SetOption(argparse.Action):
 
 @dataclass(frozen=True)
 class LiveCommand:
-    """CLI inputs required to load and run one live strategy."""
+    """Live command with an optional one-shot account action."""
 
-    module_path: Path
+    module_path: Path | None
     config_file: Path | None
     overrides: tuple[tuple[str, Any], ...]
+    action: Literal["zero", "reset"] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,26 +78,32 @@ def live_parser() -> argparse.ArgumentParser:
     """Return the parser used by the live entrypoint."""
 
     parser = argparse.ArgumentParser(
-        description="Run a Haymaker strategy under connection supervision."
+        description="Run a Haymaker strategy or liquidate the account and exit.",
+        allow_abbrev=False,
     )
-    parser.add_argument("module_path", type=Path, help="Python strategy module.")
+    parser.add_argument(
+        "module_path",
+        nargs="?",
+        type=Path,
+        help="Python strategy module. Required except with --reset, which never imports it.",
+    )
     _add_common_options(parser)
-    parser.add_argument(
-        "--reset",
-        action="store_true",
-        default=None,
-        help="Reset the account: close all open positions and cancel pending orders.",
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--zero",
+        dest="action",
+        action="store_const",
+        const="zero",
+        help="After clearing the account offline, verify no positions or open orders, "
+        "archive Book and blotter, then start the strategy with a fresh Book.",
     )
-    parser.add_argument("--zero", action="store_true", default=None)
-    parser.add_argument("--cold-start", action="store_true", default=None)
-    parser.add_argument(
-        "--nuke",
-        action="store_true",
-        default=None,
-        help=(
-            "Request an emergency reset without completion verification; "
-            "disable trading."
-        ),
+    actions.add_argument(
+        "--reset",
+        dest="action",
+        action="store_const",
+        const="reset",
+        help="Cancel all orders, close net broker positions, verify the account is "
+        "flat with no open orders and exit without starting a strategy.",
     )
     return parser
 
@@ -127,21 +134,17 @@ def _config_file(value: Path | None) -> Path | None:
 def parse_live_args(argv: list[str]) -> LiveCommand:
     """Parse live CLI arguments into a settings-loader command."""
 
-    namespace = live_parser().parse_args(argv)
-    overrides = list(namespace.set_option)
-    for option, path in (
-        (namespace.reset, "controller.startup.reset"),
-        (namespace.zero, "controller.startup.zero"),
-        (namespace.nuke, "controller.startup.nuke"),
-    ):
-        if option is not None:
-            overrides.append((path, option))
-    if namespace.cold_start is not None:
-        overrides.append(("book.restore", not namespace.cold_start))
+    parser = live_parser()
+    namespace = parser.parse_args(argv)
+    if namespace.module_path is None and namespace.action != "reset":
+        parser.error("module_path is required unless using --reset")
     return LiveCommand(
-        module_path=namespace.module_path.expanduser(),
+        module_path=(
+            namespace.module_path.expanduser() if namespace.module_path else None
+        ),
         config_file=_config_file(namespace.file),
-        overrides=tuple(overrides),
+        overrides=tuple(namespace.set_option),
+        action=namespace.action,
     )
 
 
