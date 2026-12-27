@@ -79,6 +79,7 @@ class PositionBroker(ibi.IB):
         super().__init__()
         self.wrapper.clientId = 0
         self.client.cancelOrder = lambda *args: None
+        self.client.placeOrder = lambda *args: None
         self.submitted: list[ibi.Trade] = []
         self.delay_submissions = False
         self.acknowledgements: list[ibi.Trade] = []
@@ -152,7 +153,20 @@ class PositionBroker(ibi.IB):
         trade.orderStatus.remaining = order.remaining
 
     def placeOrder(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
-        """Register a local pending order before any broker callback."""
+        """Register a submission or acknowledge a resize on the original Trade."""
+        if order.orderId:
+            facts = self._orders[order.orderId]
+            if (
+                facts.cancelled
+                or not facts.remaining
+                or order.totalQuantity <= facts.filled
+            ):
+                raise ValueError("Expected a working remainder")
+            trade = super().placeOrder(contract, order)
+            facts.quantity = order.totalQuantity
+            if not self.delay_submissions:
+                asyncio.get_running_loop().call_soon(self.acknowledge, trade)
+            return trade
         self.references.append(order.orderRef)
         order.orderId = self._order_number + 1
         order.permId = 0

@@ -227,7 +227,12 @@ class ContractRegistry:
         return active, next_contract
 
     def active_contracts_for_logs(self) -> list[str]:
-        return [selector.active_contract.localSymbol for selector in self.selectors]
+        # A user-managed expiry can remain qualified after its roll day.
+        return [
+            selector.active_contract.localSymbol
+            for selector in self.selectors
+            if not isinstance(selector, FutureSelector) or selector.contracts
+        ]
 
     @property
     def current_contracts(self) -> set[ibi.Contract]:

@@ -34,9 +34,11 @@ normal trading and recovery.
   defines their field changes and Book persists their accounting effects.
 - `SignalPosition`, `SignalTarget` and `ProtectionState` share one internal
   `SignalExecutionState` and one flat write. `ContractExecutionState` groups
-  positions and targets by declaration. Preserve the execution model for
-  automatic holdings after withdrawing a decision. A target can disappear
-  before the order retires. Roll discovery must still find its holding.
+  positions and targets by declaration. On withdrawal, retain the exact
+  decision time per signal or contract target address. Reject a replay at
+  or before that time before interpreting intent against a changed holding.
+  Keep the owning model for a manual close after order retirement. Roll
+  discovery must still find an automatic holding without a target.
 - Use the `orders`, `state` and `blotter` collections. Key state records by
   `signal_execution:{signal_key}`, `contract_execution:{contract_spec_key}`,
   `book:current`, `roll:{series_key}`, `portfolio:{portfolio_key}` or
@@ -109,15 +111,19 @@ can duplicate work.
   The wrapper can emit Cancelled for an order error before
   `errorEvent`. A failed cancellation requires review. A preset notice can
   precede a working order. Rejection ends the submitting decision only.
-  Preserve newer targets. A local Modify event records a request. Reject
-  changes to side or quantity before sending.
+  Preserve newer targets. A local Modify event records a request.
+  `Controller.modify()` rejects changes to side or quantity before sending.
 - For OPEN, CLOSE and TARGET_ADJUSTMENT record the target quantity and
   creation time with the order. Mark local cancellation requests before the
   broker call. For a confirmed cancellation compare cached executions on
   recovery and account all known fills before withdrawing the matching
   decision. Persist settlement with that withdrawal so duplicate callbacks
   and reconciliation cannot repeat the alert. Keep a partial OPEN reserved
-  through reconciliation and protection. See the [operator checks](source/recovery.rst#unexpected-cancellations-and-rejections).
+  through reconciliation and protection.
+- When a protective fill closes a position, record the OCA outcome on a
+  pending zero-target CLOSE for that signal, position ID and group in the
+  same Book operation. The winner can retire before the cancellation arrives.
+  A reversal still requires the [cancellation alert](source/recovery.rst#unexpected-cancellations-and-rejections).
 - Ignore absent orders' fees. Keep early reports in
   `OrderInfo.pending_commissions` until the execution arrives. A fee never moves
   quantity. Use `OrderInfo.commission_status()` for waits, reporting and retirement.
@@ -189,9 +195,11 @@ and a newer observation during final marker confirmation.
 - Save MANUAL ownership, size and exit IDs at admission. Suspend convergence.
   Book flags a new competing execution while the close is pending. An earlier
   partial stop fill already reduced the holding. A cancelled remainder or
-  shortfall requires review. The final fill clears the affected target and
-  protection inputs, preserving the direction block. After suspension let
-  reconciliation cancel remaining exits. Keep the reservation until confirmed
+  shortfall requires review. The final fill sets a flat target except when
+  another expiry of an automatic holding remains. In that case withdraw
+  the decision. For signals clear protection inputs and preserve the
+  direction block. After suspension let reconciliation cancel remaining
+  exits. Keep the reservation until confirmed
   cancellations and a fresh comparison. Resume flat until a new target.
   Require cancellation confirmation for unknown orders too.
 
@@ -255,7 +263,13 @@ fail even under `correct`.
   and persists across reconnects. Keep genuine fill/commission accounting active.
   See [position mismatches and offline repair](source/recovery.rst#position-mismatches-and-offline-repair).
 
-An allowed correction aligns the signal target and holding. Flattening
+Validate the entire comparison before correcting. For an increase, Book
+records the new signed bracket total before Controller sends the amendment.
+Include prior executions in the total. Require the working remainder to
+cover the corrected holding, including after reconnect. For a flat
+correction, require explicit cancellation of each working exit. If a fill
+changes the holding while Controller waits, discard the comparison.
+Only after confirmation align the signal target and holding. Flattening
 clears position recovery inputs and retains the direction block. Never
 infer a correction through unresolved history. Before cancellation or
 correction honor a requested supervised restart. Preserve the default

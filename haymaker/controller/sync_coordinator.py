@@ -48,9 +48,9 @@ from haymaker.flex import FlexServiceError
 from haymaker.flex_csv import FlexExecution, FlexInputError
 from haymaker import misc
 from haymaker.book.manual import ManualClose
-from haymaker.book.positions import sum_quantities
+from haymaker.book.positions import compatible_exits, sum_quantities
 from haymaker.book.rolls import roll_movements
-from haymaker.book.orders import EMERGENCY_CLOSE, cancellation_confirmed
+from haymaker.book.orders import EMERGENCY_CLOSE, OrderInfo, cancellation_confirmed
 from haymaker.components.messages import StandardOrderRole
 
 from .sync_brackets import BracketSyncError, sync_brackets
@@ -290,7 +290,7 @@ class SyncCoordinator:
         # position fixes
         if position_errors:
             try:
-                self.handle_error_positions(
+                await self.handle_error_positions(
                     position_errors,
                     position_sync.broker_positions,
                 )
@@ -631,7 +631,7 @@ class SyncCoordinator:
                 (roll.series_key, roll.stage) if roll is not None else None,
             )
 
-    def handle_error_positions(
+    async def handle_error_positions(
         self,
         errors: dict[ibi.Contract, float],
         broker_positions: dict[ibi.Contract, float],
@@ -641,11 +641,11 @@ class SyncCoordinator:
         if self.controller.position_mismatch_policy != "correct":
             raise PositionsOutOfSync("Automatic position correction is disabled")
         # Check the whole comparison before applying any inferred correction.
-        corrections = {}
+        book = self.controller.book
+        corrections = []
+        brackets: list[tuple[OrderInfo, float]] = []
         for contract in errors:
-            states = self.controller.book.positions.signal_positions_for_contract(
-                contract
-            )
+            states = book.positions.signal_positions_for_contract(contract)
             if len(states) != 1:
                 raise PositionsOutOfSync(
                     f"Ambiguous signal attribution for conId={contract.conId}"
@@ -659,14 +659,35 @@ class SyncCoordinator:
                 raise PositionsOutOfSync(
                     "Partial reduction or reversal requires review"
                 )
-            corrections[state.signal_key] = quantity
+            exits = book.orders.unsettled_exits(state.signal_key)
+            if (
+                book.rolls.for_signal(state.signal_key)
+                or book.orders.outstanding_adjustments(signal_key=state.signal_key)
+                or not compatible_exits(state, exits, correcting_to=quantity)
+                or any(info.quantity_conflict(info.trade) for info in exits)
+            ):
+                raise PositionsOutOfSync(
+                    f"Cannot correct unresolved work for {state.signal_key!r}"
+                )
+            corrections.append((state, quantity))
+            brackets.extend((info, quantity) for info in exits)
 
+        if brackets:
+            await self.controller._correct_brackets(brackets)
+        if self.controller.comparison_interrupted() is not None:
+            return
+        # A fill while awaiting broker confirmation invalidates the comparison.
+        if any(
+            book.positions.for_signal(state.signal_key) is not state
+            for state, _ in corrections
+        ):
+            raise PositionsOutOfSync("Position changed during correction")
         corrected_at = datetime.now(timezone.utc)
-        for signal_key, quantity in corrections.items():
-            self.controller.book.correct_signal_position(
-                signal_key, quantity, corrected_at
+        for state, quantity in corrections:
+            book.correct_signal_position(state.signal_key, quantity, corrected_at)
+            log.error(
+                "Corrected position for signal %s to %s", state.signal_key, quantity
             )
-            log.error("Corrected position for signal %s to %s", signal_key, quantity)
 
 
 async def verify_broker_position_source(

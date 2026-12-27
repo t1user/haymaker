@@ -148,15 +148,24 @@ def exit_covers_position(state: SignalPosition, info: OrderInfo) -> bool:
     )
 
 
-def compatible_exits(state: SignalPosition, exits: tuple[OrderInfo, ...]) -> bool:
-    """Check that the remaining exits share an OCA group and cover the holding."""
+def compatible_exits(
+    state: SignalPosition,
+    exits: tuple[OrderInfo, ...],
+    *,
+    correcting_to: float | None = None,
+) -> bool:
+    """Check coverage and OCA membership, including confirmed resizes on reconnect."""
     groups = {(info.trade.order.ocaGroup, info.trade.order.ocaType) for info in exits}
     if len({info.role for info in exits}) != len(exits):
         return False
+    corrected = replace(state, filled_quantity=correcting_to) if correcting_to else None
     return len(groups) <= 1 and all(
         info.trade.order.ocaGroup.strip()
         and info.trade.order.ocaType in {1, 2, 3}
-        and exit_covers_position(state, info)
+        and (
+            exit_covers_position(state, info)
+            or (corrected is not None and exit_covers_position(corrected, info))
+        )
         for info in exits
     )
 
@@ -305,10 +314,15 @@ class SignalExecutionState:
     position: SignalPosition
     protection: ProtectionState
     target: SignalTarget | None = None
+    withdrawn_target_created_at: datetime | None = None
     blocked_direction: Literal[-1, 1] | None = None
     fill_recovery_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
+        if self.withdrawn_target_created_at is not None:
+            aware_datetime(
+                self.withdrawn_target_created_at, "withdrawn_target_created_at"
+            )
         if self.fill_recovery_cutoff is not None:
             aware_datetime(self.fill_recovery_cutoff, "fill_recovery_cutoff")
         if isinstance(self.blocked_direction, bool) or self.blocked_direction not in (
@@ -409,12 +423,15 @@ class SignalExecutionState:
             blocked = None
         closed = clear_target or (quantity == 0 and info.role == "CLOSE")
         target = self.target
+        withdrawn = self.withdrawn_target_created_at
         if clear_target:
+            # A winning bracket also ends a pending reversal at this decision time.
+            withdrawn = self.target_created_at or withdrawn
             target = SignalTarget(
                 signal_key=self.signal_key,
                 execution_model_name=self.execution_model_name,
                 target_quantity=0,
-                target_created_at=self.target_created_at,
+                target_created_at=withdrawn,
             )
         elif (
             protective
@@ -444,6 +461,7 @@ class SignalExecutionState:
             self,
             position=position,
             target=target,
+            withdrawn_target_created_at=withdrawn,
             protection=protection,
             blocked_direction=blocked,
         )
@@ -480,6 +498,7 @@ class SignalExecutionState:
             self,
             position=position,
             target=target,
+            withdrawn_target_created_at=None,
             protection=protection,
             fill_recovery_cutoff=corrected_at,
         )
@@ -504,6 +523,11 @@ class SignalExecutionState:
             # Match the OPEN params exactly. BSON dates discard submillisecond digits.
             "target_created_at": (
                 self.target_created_at.isoformat() if self.target_created_at else None
+            ),
+            "withdrawn_target_created_at": (
+                self.withdrawn_target_created_at.isoformat()
+                if self.withdrawn_target_created_at
+                else None
             ),
             "target_metadata": (
                 encode_metadata(self.target.metadata) if self.target else {}
@@ -560,6 +584,9 @@ class SignalExecutionState:
         return cls(
             position=position,
             target=target,
+            withdrawn_target_created_at=decode_tree(
+                data.get("withdrawn_target_created_at")
+            ),
             protection=ProtectionState(
                 signal_key=position.signal_key,
                 position_id=position.position_id,

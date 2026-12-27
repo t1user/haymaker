@@ -58,7 +58,9 @@ Verify with `tests/test_supervisor.py` and `tests/test_controller.py`.
 - ACTIVE is the market-data/roll reference, NEXT an early-entry candidate.
   `which_contract` does not redefine ACTIVE. Full-chain membership is public.
   Explicit `nth_contract(n)` raises out of range, while NEXT retains its
-  intentional last-available fallback.
+  intentional last-available fallback. A qualified user-managed expiry can
+  outlive its eligibility. Startup logging skips selectors with no ACTIVE
+  member. Exact contract lookup still works.
 
 Check `tests/test_contract_registry.py`, `tests/test_contract_selector.py`,
 `tests/test_stitcher.py` and `tests/test_dataframe_aggregators.py`.
@@ -297,6 +299,8 @@ write nor a local submission confirms broker acceptance.
   record resident. Restoration uses it to suppress retries on that position
   across restarts and rolls. `unsettled_exits()` excludes it while the
   evidence remains clear, so a close or roll uses only the surviving exits.
+  The retained rejection alone does not require the old expiry to remain
+  qualified at startup.
   An uncertain cancellation or rejected required stop still blocks work.
 - An emergency close under `remove` reserves the holding until flat. Its
   final fill clears the target and protection without blocking a direction.

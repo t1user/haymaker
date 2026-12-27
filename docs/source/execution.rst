@@ -59,6 +59,10 @@ at ACTIVE until the configured margin. Explicit nth requests raise when the
 requested maturity is unavailable; NEXT retains its last-available fallback.
 Wrappers also expose ``roll_day`` and expiry information.
 
+A user-managed expiry can remain qualified after its roll day. If it is the
+only member, you can still target that exact contract. No ACTIVE or NEXT
+contract is available in that case.
+
 The registry's ``contract_spec_for(contract)``, ``get_selector(contract)`` and
 ``contracts_for(contract)`` accept a declaration or qualified member. Membership
 comes from qualification, not symbol guessing. Identical declarations share

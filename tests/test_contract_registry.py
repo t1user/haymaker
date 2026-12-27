@@ -1,5 +1,6 @@
 from datetime import datetime
 from itertools import chain
+from unittest.mock import AsyncMock, Mock
 
 import ib_insync as ibi
 import pytest
@@ -11,6 +12,7 @@ from haymaker.contract_registry import ContractRegistry
 from haymaker.contract_selector import FutureSelector
 from haymaker.details_processor import Details
 from haymaker.misc import general_to_specific_contract_class
+from haymaker.runtime import InitData
 
 # contract_specs are for [es, dax, gc]
 # details are for corresponding contracts
@@ -58,6 +60,24 @@ def test_reset_data(registry):
 
     registry.reset_data(details)
     assert len(registry.selectors) == len(contract_specs)
+
+
+async def test_init_data_keeps_an_explicit_expiry_after_its_roll_date():
+    registry = ContractRegistry(today=datetime(2026, 9, 15))
+    spec = ibi.Future("ES", "20260918", exchange="CME")
+    member = ibi.Future("ES", "20260918", exchange="CME", conId=1)
+    registry.register_contract_spec(spec)
+    broker = Mock(spec=ibi.IB)
+    broker.isConnected.return_value = True
+    broker.reqContractDetailsAsync = AsyncMock(
+        return_value=[ibi.ContractDetails(contract=member, timeZoneId="UTC")]
+    )
+    await InitData(broker, registry)()
+    assert registry.contracts_for(spec) == (member,)
+    assert registry.get_details(member) is not None
+    assert not registry.active_contracts_for_logs()
+    with pytest.raises(IndexError):
+        registry.get_contract(spec)
 
 
 def test_reset_data_refreshes_selector_date_from_utc_clock(monkeypatch):

@@ -2361,7 +2361,7 @@ async def test_sync_coordinator_requests_restart_before_position_correction(
     controller, monkeypatch
 ):
     controller.position_mismatch_policy = "correct"
-    corrected = []
+    corrected = AsyncMock()
     controller.book._update_signal_state(
         signal_execution_state(
             signal_key="alpha",
@@ -2372,18 +2372,14 @@ async def test_sync_coordinator_requests_restart_before_position_correction(
     )
     set_broker_state(controller, monkeypatch)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        SyncCoordinator,
-        "handle_error_positions",
-        lambda self, errors, broker_positions: corrected.append(errors),
-    )
+    monkeypatch.setattr(SyncCoordinator, "handle_error_positions", corrected)
 
     coordinator = SyncCoordinator(controller, restart_before_correction=True)
     result = await coordinator.run()
 
     assert not result
     assert coordinator.request_restart
-    assert corrected == []
+    corrected.assert_not_awaited()
     assert controller.book.positions._for_signal("alpha").filled_quantity == 1
 
 
@@ -2392,7 +2388,7 @@ async def test_sync_coordinator_allows_position_correction_after_restart(
     controller, monkeypatch
 ):
     controller.position_mismatch_policy = "correct"
-    corrected = []
+    corrected = AsyncMock()
     controller.book._update_signal_state(
         signal_execution_state(
             signal_key="alpha",
@@ -2403,18 +2399,14 @@ async def test_sync_coordinator_allows_position_correction_after_restart(
     )
     set_broker_state(controller, monkeypatch)
     monkeypatch.setattr(controller.ib, "reqPositionsAsync", AsyncMock(return_value=[]))
-    monkeypatch.setattr(
-        SyncCoordinator,
-        "handle_error_positions",
-        lambda self, errors, broker_positions: corrected.append(errors),
-    )
+    monkeypatch.setattr(SyncCoordinator, "handle_error_positions", corrected)
 
     coordinator = SyncCoordinator(controller, restart_before_correction=False)
     result = await coordinator.run()
 
     assert not result
     assert not coordinator.request_restart
-    assert corrected == [{contract(): 1.0}]
+    corrected.assert_awaited_once_with({contract(): 1.0}, {})
 
 
 @pytest.mark.asyncio

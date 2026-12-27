@@ -415,7 +415,25 @@ async def test_new_entry_role_waits_for_the_original_adjustment(
     assert len(broker.submitted) == 2
 
 
-async def test_manual_close_of_one_expiry_leaves_the_other_holding_alone(rolling):
+def _manual_sale(
+    broker: PositionBroker, contract: ibi.Contract, quantity: int, order_id: int = -1
+) -> ibi.Trade:
+    trade = ibi.Trade(
+        contract=contract,
+        order=ibi.MarketOrder(
+            "SELL", quantity, orderId=order_id, permId=10000 + order_id
+        ),
+        orderStatus=ibi.OrderStatus(
+            status=ibi.OrderStatus.Submitted, remaining=quantity
+        ),
+    )
+    broker.register_order(trade)
+    return trade
+
+
+async def test_manual_close_of_one_expiry_leaves_the_other_holding_alone(
+    rolling, restart_runtime
+):
     runtime, broker, controller, (old, active, _) = rolling
     model = SerialTargetExecutionModel(name="serial")
     model.onData(PositionTarget(contract=ES, target_quantity=4))
@@ -425,12 +443,7 @@ async def test_manual_close_of_one_expiry_leaves_the_other_holding_alone(rolling
     model.onData(target)
     await broker.fill(broker.submitted[-1])
     controller.verify_broker_account(tuple(broker.positions()))
-    manual = ibi.Trade(
-        contract=old,
-        order=ibi.MarketOrder("SELL", 4, orderId=-1, permId=9999),
-        orderStatus=ibi.OrderStatus(status=ibi.OrderStatus.Submitted, remaining=4),
-    )
-    broker.register_order(manual)
+    manual = _manual_sale(broker, old, 4)
     await broker.fill(manual, 2)
     assert not model.accept(target)
     model.recover()
@@ -441,6 +454,20 @@ async def test_manual_close_of_one_expiry_leaves_the_other_holding_alone(rolling
     assert not runtime.book.targets.all()
     assert runtime.book.positions.by_contract() == {active: 2}
     assert len(broker.submitted) == 3 and not broker.openTrades()
+
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    model = SerialTargetExecutionModel(name="serial")
+    assert await controller.run() is SyncOutcome.OK
+    model.recover()
+    final = _manual_sale(broker, active, 2, order_id=-2)
+    await broker.fill(final, 1)
+    assert runtime.book.positions.by_contract() == {active: 1}
+    assert not runtime.book.targets.all()
+    await broker.fill(final, 1)
+    assert await controller.sync() is SyncOutcome.OK
+    assert runtime.book.targets.for_contract(ES).target_quantity == 0
+    assert not runtime.book.positions.by_contract() and not broker.positions()
+    assert len(broker.submitted) == 4 and not controller._trading_disabled
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -598,6 +625,15 @@ async def test_cancelled_adjustment_ends_the_decision(
     assert not broker.openTrades() and len(broker.submitted) == 1
     assert runtime.book.orders.rejection_count(model.name) == 0
     assert not await controller.verify_target_integrity(decision, model.name)
+    assert not model.accept(decision)
+    assert not model.accept(
+        replace(
+            decision,
+            target_quantity=-1,
+            created_at=decision.created_at - timedelta(seconds=1),
+        )
+    )
+    assert not runtime.book.targets.all() and len(broker.submitted) == 1
     (alert,) = [r for r in caplog.records if "Unexpected cancellation" in r.message]
     assert alert.levelname == "ERROR"
     for fact in (
@@ -676,6 +712,9 @@ async def test_cancelled_reversal_close_leaves_protection(
     assert runtime.book.positions.by_contract() == {old: 1}
     assert runtime.book.positions.for_signal("alpha").position_id == position_id
     assert len(broker.submitted) == 3
+    assert not model.accept(reversal)
+    assert not model.accept(opening)
+    assert runtime.book.targets.for_signal("alpha") is None
     (protected,) = broker.openTrades()
     assert (
         protected.order.orderId == stop.order.orderId
@@ -708,6 +747,41 @@ async def test_cancelled_reversal_close_leaves_protection(
     assert runtime.book.positions.by_contract() == {active: -2}
     assert await controller.verify_target_integrity(fresh, model.name)
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("auto_roll_futures", [True, False])
+async def test_rejected_close_keeps_manual_owner(
+    rolling, restart_runtime, auto_roll_futures, state_saver, order_saver
+):
+    runtime, broker, controller, (old, _, _) = rolling
+    model = SerialTargetExecutionModel(name="serial")
+    runtime.book.publish_identity(mode=controller.execution_mode)
+    address = ES if auto_roll_futures else old
+    opening = PositionTarget(contract=address, target_quantity=2)
+    model.onData(opening)
+    await broker.commission(await broker.fill(broker.submitted[0]))
+    close = replace(
+        opening, target_quantity=0, created_at=opening.created_at + timedelta(seconds=1)
+    )
+    model.onData(close)
+    await settle_events()
+    broker.reject(broker.submitted[-1])
+    await settle_events()
+    order_saver.round_trip_bson()
+    state_saver.round_trip_bson()
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    model = SerialTargetExecutionModel(name="serial")
+    assert await controller.run() is SyncOutcome.OK
+    assert not runtime.book.orders.query()
+    assert not model.accept(close) and not model.accept(opening)
+    assert not runtime.book.targets.all()
+    await broker.fill(_manual_sale(broker, old, 2))
+    assert await controller.sync() is SyncOutcome.OK
+    target = runtime.book.targets.for_contract(address)
+    assert target.target_quantity == 0 and target.execution_model_name == "serial"
+    assert not model.accept(close)
+    assert not runtime.book.positions.by_contract() and not broker.positions()
+    assert len(broker.submitted) == 3 and not controller._trading_disabled
 
 
 @pytest.mark.parametrize("auto_roll_futures", [False])
@@ -1076,7 +1150,7 @@ async def test_roll_after_rejected_take_profit_restoration(
             "alpha", stop=FixedStop(2), take_profit=TakeProfitAsStopMultiple(2, 2)
         )
 
-    runtime, broker, controller, (old, active, _) = rolling
+    runtime, broker, controller, (old, active, following) = rolling
     model = compose()
     runtime.book.publish_identity(mode=controller.execution_mode)
     controller.sync_resync_delay = 0
@@ -1089,7 +1163,7 @@ async def test_roll_after_rejected_take_profit_restoration(
             metadata={"atr": 5},
         )
     )
-    await broker.fill(broker.submitted[0])
+    await broker.commission(await broker.fill(broker.submitted[0]))
     position_id = runtime.book.positions.for_signal("alpha").position_id
     broker.confirm_cancel(broker.submitted[2])
     controller.missing_brackets = "restore"
@@ -1111,7 +1185,7 @@ async def test_roll_after_rejected_take_profit_restoration(
     await settle_events()
     (combo,) = _spreads(broker)
     assert combo.order.action == "BUY" and combo.order.totalQuantity == 3
-    await broker.fill(combo, price=1.25)
+    await broker.commission(await broker.fill(combo, price=1.25))
     assert await controller.sync() is SyncOutcome.OK
     _check_endpoints(rolling, state_saver, 0, 3)
     assert not runtime.book.rolls.for_signal("alpha")
@@ -1128,6 +1202,23 @@ async def test_roll_after_rejected_take_profit_restoration(
     )
     assert runtime.book.orders.by_id(4).review_reason
     assert len(broker.submitted) == 6 and not controller._trading_disabled
+
+    # The retained rejection must not require the old member at the next startup.
+    runtime.contract_registry.reset_data(
+        [
+            [
+                ibi.ContractDetails(contract=c, timeZoneId="UTC", minTick=0.25)
+                for c in (active, following)
+            ]
+        ]
+    )
+    runtime, broker, controller, _ = restart_runtime(rolling)
+    controller.missing_brackets = "restore"
+    compose()
+    assert await controller.run() is SyncOutcome.OK
+    assert runtime.book.orders.by_id(4).review_reason
+    assert len(broker.submitted) == 6
+    assert [t.contract for t in broker.openTrades()] == [active]
 
 
 async def test_custom_take_profit_keeps_trigger_and_blocks_unsupported_roll(rolling):

@@ -207,7 +207,7 @@ class SerialTargetExecutionModel(ExecutionModel):
             raise ValueError(
                 f"Active adjustment for {target.contract!r} belongs to {owner!r}"
             )
-        self.book.update_target(
+        saved = self.book.update_target(
             ContractTarget(
                 execution_model_name=self.name,
                 contract=target.contract,
@@ -215,6 +215,8 @@ class SerialTargetExecutionModel(ExecutionModel):
                 target_created_at=target.created_at,
             )
         )
+        if saved is None:
+            return False
         self._converge(target.contract)
         return True
 

@@ -505,6 +505,8 @@ class BracketExecutionModel(ExecutionModel):
             signal_key=self.signal_key, role=EMERGENCY_CLOSE
         ):
             return False
+        if self.book.targets.stale_signal_target(self.signal_key, target.created_at):
+            return False
         effective = self.book.signal_quantity(self.signal_key)
         expected = self._expected_intent(effective, target.target_quantity)
         if target.intent is not expected:
@@ -514,13 +516,6 @@ class BracketExecutionModel(ExecutionModel):
                 f"expected {expected.value}"
             )
         state = self.book.positions.for_signal(self.signal_key)
-        accepted = self.book.targets.for_signal(self.signal_key)
-        if (
-            accepted is not None
-            and accepted.target_created_at is not None
-            and target.created_at < accepted.target_created_at
-        ):
-            return False
         if (
             state is not None
             and state.execution_model_name != self.name

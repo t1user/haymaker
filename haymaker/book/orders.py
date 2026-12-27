@@ -392,7 +392,7 @@ class OrderInfo(OrderAttribution):
         params: Diagnostic inputs captured at submission.
         signed_total_quantity: Signed local instruction, independent of the Trade.
         partial_entry_finalized: A cancelled partial OPEN has been reconciled.
-        cancellation: Local request or settled decision, retained across recovery.
+        cancellation: Local request, accounted OCA winner or settled decision.
         fills: Normalized execution evidence already observed.
         pending_commissions: Fee callbacks waiting for independent execution evidence.
         required_quantity: Largest verified quantity due in normalized executions.
@@ -416,7 +416,7 @@ class OrderInfo(OrderAttribution):
     _awaiting_positions: bool = field(default=False, init=False, repr=False)
     report_ready_at: datetime | None = None
     partial_entry_finalized: bool = False
-    cancellation: Literal["requested", "settled"] | None = None
+    cancellation: Literal["requested", "oca", "settled"] | None = None
     generated_reference: bool = False
     terminated: bool = field(default=False, init=False)
     _awaiting_session: bool = field(default=False, init=False, repr=False)

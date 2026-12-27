@@ -7,6 +7,7 @@ import datetime
 import itertools
 import logging
 from collections.abc import Callable, Mapping
+from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
@@ -21,7 +22,7 @@ from haymaker.base import Atom
 from haymaker.book import FutureRollStage, OrderInfo, RollState
 from haymaker.book.manual import ManualClose
 from haymaker.book.metadata import DecisionMetadata
-from haymaker.book.positions import SignalTarget, compatible_exits
+from haymaker.book.positions import SignalTarget, compatible_exits, sum_quantities
 from haymaker.book.targets import ContractTarget
 from haymaker.book.rolls import ProtectionTerms
 from haymaker.book.orders import (
@@ -1081,6 +1082,55 @@ class Controller(Atom):
         self.book.request_cancellation(trade)
         return self.trader.cancel(trade)
 
+    async def _correct_brackets(self, changes: list[tuple[OrderInfo, float]]) -> None:
+        """Adjust verified exits before accepting an inferred position correction.
+
+        Preserve the working order and its OCA group on an increase. IB reports
+        the new total through openOrder. A local Modify event only acknowledges
+        the request. A flat correction requires confirmed cancellations.
+        """
+
+        def confirmed(info: OrderInfo, quantity: float) -> bool:
+            if not quantity and info.cancelled and not info.unsettled:
+                return True
+            if info.terminal or info.review_reason:
+                raise SyncBrokenStateError(
+                    f"Unexpected bracket outcome during correction, orderId={info.orderId}"
+                )
+            return bool(quantity and info.signed_working_quantity == -quantity)
+
+        try:
+            for info, quantity in changes:
+                if self.comparison_interrupted() is not None:
+                    return
+                if not quantity:
+                    self.cancel(info.trade)
+                    continue
+                if info.signed_working_quantity == -quantity:
+                    continue
+                order = copy(info.trade.order)
+                order.totalQuantity = sum_quantities(
+                    (info.executed_quantity, abs(quantity))
+                )
+                self.book.request_bracket_resize(info, order)
+                if self.trader.modify(info.trade.contract, order) is not info.trade:
+                    raise OrderIdentityError(
+                        "Bracket resize returned a different Trade"
+                    )
+
+        except Exception as exc:
+            raise SyncBrokenStateError(
+                f"Bracket correction failed for orderId={info.orderId}: {exc}"
+            ) from exc
+        try:
+            async with asyncio.timeout(self.broker_request_timeout):
+                while not all(confirmed(info, qty) for info, qty in changes):
+                    if self.comparison_interrupted() is not None:
+                        return
+                    await asyncio.sleep(0.01)
+        except TimeoutError as exc:
+            raise SyncBrokenStateError("Bracket correction was not confirmed") from exc
+
     def modify(self, contract: ibi.Contract, order: ibi.Order) -> ibi.Trade:
         """Amend a working order without changing its side or quantity.
 
@@ -1542,11 +1592,10 @@ class Controller(Atom):
         ):
             raise ValueError("Manual close conflicts with an unresolved roll")
         states = self.book.positions.signal_positions_for_contract(contract)
-        target = self.book.targets.for_holding(contract)
         signal_key = position_id = None
         if (
             len(states) == 1
-            and target is None
+            and self.book.targets.for_holding(contract) is None
             and self.execution_mode != ExecutionMode.CONTRACT
         ):
             state = states[0]
@@ -1554,14 +1603,14 @@ class Controller(Atom):
                 raise ValueError("Manual close lacks a unique signal position")
             signal_key, position_id = state.signal_key, state.position_id
             model = state.execution_model_name
-        elif not states and target and self.execution_mode == ExecutionMode.CONTRACT:
+        elif not states and self.execution_mode == ExecutionMode.CONTRACT:
+            address, model = self.book.manual_contract_owner(contract)
             if (
-                self.book.contract_roll(target.contract)
-                or self.book.orders.adjustments_for_target(target.contract)
-                or self.book.manual_close_pending(target.contract)
+                self.book.contract_roll(address)
+                or self.book.orders.adjustments_for_target(address)
+                or self.book.manual_close_pending(address)
             ):
                 raise ValueError("Manual close conflicts with pending contract work")
-            model = target.execution_model_name
         else:
             raise ValueError("Ambiguous manual close ownership")
         exits = []

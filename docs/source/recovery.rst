@@ -79,16 +79,21 @@ A pending or failed request leaves the outcome unresolved. A local
 cancellation request or the routine cancellation of a sibling bracket
 after a close does not trigger this alert.
 
+For a CLOSE targeting zero, cancellation is also routine when Book has
+accounted for a stop-loss or take-profit fill that closed the same position
+ID in the same OCA group. If that fill wins during a REVERSE, Haymaker
+reports the cancelled CLOSE as an ERROR and abandons the reversal. It stays
+flat until a new decision arrives.
+
 Check the order status, actual fills, fees and remaining working orders.
 Compare Book with broker positions on each concrete contract. Verify the
 remaining stop quantity and OCA group before deciding whether to trade
 again. A partial OPEN must pass :ref:`execution:Initial and missing protection`.
-A cancelled reversal close cannot open the replacement.
 
 Book withdraws only the decision that submitted the order, matched by
-identity and creation time. Haymaker never retries its unfilled quantity on
-restart. A newer decision can proceed after settlement using actual holdings.
-A fresh decision can request the original quantity again. Check the latest
+identity and creation time. Book retains that time across restarts and
+ignores the same decision or an older one. After settlement a decision with
+a later ``created_at`` can request the original quantity again. Check the latest
 target before intervening. A rejection also ends its submitting decision
 and counts toward the model's rejection limit. Cancellations do not.
 
@@ -102,10 +107,12 @@ and an opposite order for the entire holding on one concrete Contract.
 Signal execution also requires a unique signal and position ID. Offsetting
 owners, an unfinished roll, a competing adjustment or an intentional reduction
 require review. A zero order ID can only rebind through a known permanent ID.
+In contract execution a verified full close still works after withdrawal
+if Book can identify the holding's execution model.
 
 For example, a sell order for five against a long holding of five can fill
 in two executions of three and two. After the first execution Book shows two
-remaining and keeps the accepted target. Convergence pauses for that holding
+remaining and keeps any accepted target. Convergence pauses for that holding
 across restarts. A cancelled remainder or terminal shortfall stops trading.
 An order for only three requires review on its first live execution.
 
@@ -164,9 +171,9 @@ the broker fields it receives. Cancellation requires the ID on the broker
 Order.
 
 Use ``Controller.modify()`` with a copy of the working Order to change prices.
-Preserve the order identity, account, side and quantity. A local Modify event
-records a request. Haymaker rejects size changes before sending them. To
-change exposure, submit a new target through the execution model. Wait for
+Preserve the order identity, account, side and quantity. The method rejects
+size changes before sending them. A local Modify event records a request.
+To change exposure, submit a new target through the execution model. Wait for
 existing work to settle before placing an independent order.
 
 ``OrderInfo.executed_quantity`` and ``remaining_quantity`` are magnitudes.
@@ -478,10 +485,13 @@ periodic synchronization:
 * ``correct``: opt into the existing signal execution correction rules. A sole
   holding signal can absorb an increase or flatten when the broker is flat.
   Partial reductions, reversals and ambiguous ownership require review.
-  Correction aligns targets to the resulting quantities and clears
-  position recovery inputs when flat. It must be followed by a clean fresh
-  pass; ambiguous or unrecoverable state still fails. This is not a general
-  repair mechanism for contract execution or corporate actions.
+  For an increase, Controller resizes each matching working bracket order
+  in place so its unfilled quantity covers the corrected holding. For a flat
+  position, Controller cancels those orders. Both actions require broker
+  confirmation even when ``missing_brackets`` is ``ignore``. Book then aligns
+  the holding and target and clears position recovery inputs when flat.
+  Trading requires a fresh, clean comparison. Contract execution mismatches
+  still require operator review.
 
 For deployments that intentionally accept inferred corrections:
 

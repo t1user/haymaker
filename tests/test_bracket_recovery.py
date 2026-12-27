@@ -1038,6 +1038,188 @@ async def test_fractional_tick_on_initial_and_restored_stop(entry_path, restart_
         assert order.triggerPrice % tick == order.adjustedStopPrice % tick == 0
 
 
+@pytest.mark.parametrize(
+    "entry_path, quantity, policy",
+    [(({}, {}), 0, "ignore"), (({}, {}), 5, "restore"), (({}, {}, -1), -5, "ignore")],
+    indirect=["entry_path"],
+)
+async def test_position_correction_adjusts_brackets(
+    entry_path, restart_entry, monkeypatch, quantity, policy
+):
+    runtime, broker, model, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.commission(await broker.fill(entry))
+    controller = runtime.controller
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    controller.sync_resync_delay = 0
+    controller.position_mismatch_policy = "correct"
+    controller.missing_brackets = policy
+    assert await controller.sync() is SyncOutcome.OK
+    stop, profit = broker.openTrades()
+    group = stop.order.ocaGroup
+    broker.delay_cancellations = not quantity
+    broker.quantities[entry.contract] = quantity
+    before = broker.position_requests
+    sync = asyncio.create_task(controller.sync())
+    if not quantity:
+        assert await wait_for_condition(lambda: len(broker.cancellations) == 2)
+        broker.confirm_cancel(stop)
+        await settle_events()
+        assert not sync.done() and not controller.broker_ready
+        assert runtime.book.positions.filled_quantity(entry.contract) == 3
+        broker.confirm_cancel(profit)
+    assert await sync is SyncOutcome.OK
+    assert broker.position_requests >= before + 2
+    assert runtime.book.positions.filled_quantity(entry.contract) == quantity
+    assert runtime.book.targets.for_signal("alpha").target_quantity == quantity
+    assert len(broker.submitted) == 3
+    if not quantity:
+        assert broker.cancellations == [stop, profit]
+        assert not broker.openTrades() and not broker.positions()
+    else:
+        assert broker.openTrades() == [stop, profit]
+        assert all(t.order.totalQuantity == abs(quantity) for t in (stop, profit))
+    fresh, session, recovery, model = restart_entry(runtime, broker)
+    assert await recovery.run() is SyncOutcome.OK
+    model.recover()
+    if quantity:
+        stop, profit = session.openTrades()
+        for trade in (stop, profit):
+            info = fresh.book.orders.by_id(trade.order.orderId)
+            assert (
+                info.signed_working_quantity == info.signed_total_quantity == -quantity
+            )
+            assert trade.order.ocaGroup == group
+        await session.fill(stop)
+    assert not session.openTrades() and not session.positions()
+    assert not fresh.book.positions.by_contract()
+    assert len(session.submitted) == 3
+
+
+async def test_position_correction_resizes_only_the_remainder(entry_path, monkeypatch):
+    runtime, broker, _, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    stop, profit = broker.openTrades()
+    broker.confirm_cancel(profit)
+    await broker.fill(stop, 1)
+    controller = runtime.controller
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    controller.position_mismatch_policy = "correct"
+    controller.sync_resync_delay = 0
+    assert await controller.sync() is SyncOutcome.OK
+    broker.quantities[entry.contract] = 4
+    assert await controller.sync() is SyncOutcome.OK
+    assert broker.openTrades() == [stop]
+    assert stop.order.totalQuantity == 5
+    assert runtime.book.orders.match_trade(stop).signed_working_quantity == -4
+    await broker.fill(stop)
+    assert not broker.positions() and not runtime.book.positions.by_contract()
+
+
+async def test_correction_recovers_confirmed_resize_without_resending(
+    entry_path, restart_entry, monkeypatch
+):
+    runtime, broker, _, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.commission(await broker.fill(entry))
+    controller = runtime.controller
+    monkeypatch.setattr(broker, "isConnected", lambda: True)
+    controller.position_mismatch_policy = "correct"
+    assert await controller.sync() is SyncOutcome.OK
+    lost = asyncio.Event()
+    controller.set_sync_abort_event(lost)
+    broker.delay_submissions = True
+    broker.quantities[entry.contract] = 4
+    sync = asyncio.create_task(controller.sync())
+    assert await wait_for_condition(
+        lambda: all(broker.record_trade(i).order.totalQuantity == 4 for i in (2, 3))
+    )
+    assert all(t.order.totalQuantity == 3 for t in broker.openTrades())
+    assert runtime.book.positions.filled_quantity(entry.contract) == 3
+    lost.set()
+    assert await sync is SyncOutcome.ABORTED
+
+    fresh, session, recovery, _ = restart_entry(runtime, broker)
+    recovery.position_mismatch_policy = "correct"
+    recovery._restart_before_correction = False
+    modified = []
+    session.orderModifyEvent += modified.append
+    assert await recovery.run() is SyncOutcome.OK
+    assert not modified
+    assert fresh.book.positions.filled_quantity(entry.contract) == 4
+    await session.fill(session.openTrades()[0])
+    assert not session.positions() and not fresh.book.positions.by_contract()
+
+
+@pytest.mark.parametrize(
+    "winner, reverse, restart",
+    [
+        (None, False, False),
+        ("STP", False, False),
+        ("LMT", False, True),
+        ("STP", True, True),
+    ],
+)
+async def test_oca_close_cancellation(
+    entry_path, restart_entry, caplog, winner, reverse, restart
+):
+    runtime, broker, model, _ = entry_path
+    entry = broker.submitted[0]
+    await broker.fill(entry)
+    exits = broker.openTrades()
+    decision = PositionTarget(
+        signal_key="alpha",
+        contract=entry.contract,
+        target_quantity=-3 if reverse else 0,
+        intent=TargetIntent.REVERSE if reverse else TargetIntent.CLOSE,
+        metadata={"atr": 5},
+    )
+    model.onData(decision)
+    close = broker.submitted[-1]
+    broker.acknowledge(close)
+    assert close.order.ocaGroup and all(
+        t.order.ocaGroup == close.order.ocaGroup for t in exits
+    )
+    if winner is None:
+        broker.confirm_cancel(close)
+        await settle_events()
+        assert "Unexpected cancellation of CLOSE" in caplog.text
+        assert broker.openTrades() == exits
+        assert runtime.book.positions.filled_quantity(entry.contract) == 3
+        assert runtime.book.targets.for_signal("alpha") is None
+        return
+    exit_trade = next(t for t in exits if t.order.orderType == winner)
+    broker.hold_oca = restart
+    await broker.commission(await broker.fill(exit_trade))
+    if restart:
+        # The winner has retired before recovery learns about the cancellation.
+        assert runtime.book.orders.by_id(exit_trade.order.orderId) is None
+        broker.apply_oca(exit_trade)
+        runtime, broker, controller, model = restart_entry(runtime, broker)
+        assert await controller.run() is SyncOutcome.OK
+        model.recover()
+    await settle_events()
+    alerts = [
+        r for r in caplog.records if "Unexpected cancellation of CLOSE" in r.message
+    ]
+    assert [r.levelname for r in alerts] == (["ERROR"] if reverse else [])
+    assert not model.accept(decision)
+    assert not broker.openTrades() and not broker.positions()
+    assert len(broker.submitted) == 4 and not runtime.book.positions.by_contract()
+    assert runtime.book.targets.for_signal("alpha").target_quantity == 0
+    if reverse:
+        model.onData(
+            replace(
+                decision,
+                intent=TargetIntent.OPEN,
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        (fresh,) = broker.openTrades()
+        assert fresh.order.action == "SELL" and fresh.order.totalQuantity == 3
+
+
 @pytest.mark.parametrize("role", ["STOP_LOSS", "TAKE_PROFIT"])
 async def test_rejected_restoration_does_not_repeat(entry_path, restart_entry, role):
     runtime, broker, _, _ = entry_path

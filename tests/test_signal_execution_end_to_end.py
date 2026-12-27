@@ -670,6 +670,8 @@ async def test_unfilled_entry_does_not_retry_the_same_decision(
 ):
     runtime, broker, signal, model, _ = position
     broker.delay_submissions = True
+    accepted = []
+    model.dataEvent += lambda target, name: accepted.append(target)
     signal.onData(observation(1))
     (first,) = broker.submitted
     if reject:
@@ -679,6 +681,8 @@ async def test_unfilled_entry_does_not_retry_the_same_decision(
         broker.confirm_cancel(first)
     await settle_events()
     model.recover()
+    model.onData(accepted[0])
+    assert len(accepted) == 1
     assert broker.submitted == [first]
     assert runtime.book.orders.rejection_count("brackets") == int(reject)
     assert ("Unexpected cancellation of OPEN" in caplog.text) == (not reject)

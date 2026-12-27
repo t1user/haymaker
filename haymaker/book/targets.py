@@ -92,18 +92,27 @@ class ContractTarget:
         return target
 
 
+@dataclass(frozen=True)
+class _WithdrawnTarget:
+    """Keep the owner and decision time without retaining a quantity to pursue."""
+
+    execution_model_name: str
+    target_created_at: datetime
+
+
 @dataclass(frozen=True, kw_only=True)
 class ContractExecutionState:
     """Store concrete holdings separately from the latest decisions.
 
     Automatic execution retains the model even after a target is withdrawn.
-    With user-managed expiries each target names its own model.
+    With user-managed expiries each expiry retains its own model.
     """
 
     contract_spec_key: str
     contract_spec: ibi.Contract
     positions: Mapping[int, Position] = field(default_factory=dict)
     targets: Mapping[str | int, ContractTarget] = field(default_factory=dict)
+    withdrawn: Mapping[str | int, _WithdrawnTarget] = field(default_factory=dict)
     execution_model_name: str | None = None
     fill_recovery_cutoff: datetime | None = None
 
@@ -116,6 +125,21 @@ class ContractExecutionState:
             raise ValueError("Inconsistent Contract membership")
         if self.execution_model_name is not None:
             non_empty_string(self.execution_model_name, "execution_model_name")
+        for key, ended in self.withdrawn.items():
+            if isinstance(key, str) and (
+                key != self.contract_spec_key
+                or ended.execution_model_name != self.execution_model_name
+            ):
+                raise ValueError("Inconsistent withdrawn target identity")
+            flat = self.targets.get(key)
+            if flat is not None and (
+                flat.target_quantity
+                or flat.target_created_at != ended.target_created_at
+                or flat.execution_model_name != ended.execution_model_name
+            ):
+                raise ValueError("Withdrawn decision conflicts with contract target")
+            non_empty_string(ended.execution_model_name, "execution_model_name")
+            aware_datetime(ended.target_created_at, "target_created_at")
         for key, target in self.targets.items():
             if isinstance(key, str):
                 if (
@@ -129,6 +153,7 @@ class ContractExecutionState:
                 raise ValueError("Inconsistent concrete target")
         object.__setattr__(self, "positions", MappingProxyType(dict(self.positions)))
         object.__setattr__(self, "targets", MappingProxyType(dict(self.targets)))
+        object.__setattr__(self, "withdrawn", MappingProxyType(dict(self.withdrawn)))
 
     def encode(self) -> dict[str, Any]:
         return {
@@ -139,6 +164,14 @@ class ContractExecutionState:
             "execution_model_name": self.execution_model_name,
             "positions": encode_positions(self.positions),
             "targets": [target.encode() for _, target in sorted(self.targets.items())],
+            "withdrawn": [
+                {
+                    "key": key,
+                    "execution_model_name": ended.execution_model_name,
+                    "target_created_at": ended.target_created_at.isoformat(),
+                }
+                for key, ended in self.withdrawn.items()
+            ],
             "fill_recovery_cutoff": self.fill_recovery_cutoff,
         }
 
@@ -159,12 +192,23 @@ class ContractExecutionState:
             targets[key] = target
         if auto_roll_futures and data["positions"] and not data["execution_model_name"]:
             raise ValueError("Missing execution model for automatic contract holdings")
+        withdrawn: dict[str | int, _WithdrawnTarget] = {}
+        for row in data.get("withdrawn", ()):
+            key = row["key"]
+            if key in withdrawn or not isinstance(
+                key, str if auto_roll_futures else int
+            ):
+                raise ValueError("Invalid withdrawn target identity")
+            withdrawn[key] = _WithdrawnTarget(
+                row["execution_model_name"], decode_tree(row["target_created_at"])
+            )
         return cls(
             contract_spec_key=data["contract_spec_key"],
             contract_spec=ib_contract(decode_target_contract(data["contract_spec"])),
             execution_model_name=data["execution_model_name"],
             positions=decode_positions(data["positions"]),
             targets=targets,
+            withdrawn=withdrawn,
             fill_recovery_cutoff=decode_tree(data["fill_recovery_cutoff"]),
         )
 
@@ -187,6 +231,20 @@ class TargetStore:
         """Return the accepted signal target, if one exists."""
         state = self._positions._for_signal(signal_key)
         return state.target if state is not None else None
+
+    def stale_signal_target(self, signal_key: str, created_at: datetime | None) -> bool:
+        """Check decision time before interpreting intent against the current holding."""
+        state = self._positions._for_signal(signal_key)
+        if state is None:
+            return False
+        withdrawn = state.withdrawn_target_created_at
+        if withdrawn is not None and (created_at is None or created_at <= withdrawn):
+            return True
+        return (
+            state.target_created_at is not None
+            and created_at is not None
+            and created_at < state.target_created_at
+        )
 
     def contract_key(self, contract: ibi.Contract) -> str | int:
         """Identify a target by declaration or, with rolling off, by conId."""
@@ -232,8 +290,12 @@ class TargetStore:
 
     def _put(
         self, state: ContractExecutionState, target: ContractTarget
-    ) -> ContractTarget:
+    ) -> ContractTarget | None:
         key = self.contract_key(target.contract)
+        withdrawn = dict(state.withdrawn)
+        ended = withdrawn.pop(key, None)
+        if ended and target.target_created_at <= ended.target_created_at:
+            return None
         current = state.targets.get(key)
         if current is not None and (
             target == current or target.target_created_at < current.target_created_at
@@ -243,6 +305,7 @@ class TargetStore:
             replace(
                 state,
                 targets={**state.targets, key: target},
+                withdrawn=withdrawn,
                 execution_model_name=(
                     target.execution_model_name if isinstance(key, str) else None
                 ),
@@ -257,7 +320,44 @@ class TargetStore:
         current = targets.get(identity)
         if current and current.target_created_at == created:
             del targets[identity]
-            self._save(replace(state, targets=targets))
+            ended = _WithdrawnTarget(current.execution_model_name, created)
+            self._save(
+                replace(
+                    state,
+                    targets=targets,
+                    withdrawn={**state.withdrawn, identity: ended},
+                )
+            )
+
+    def _manual_close(self, key: str, contract: ibi.Contract, model: str) -> None:
+        """Record the verified close without treating it as a new decision."""
+        state = self._items[key]
+        automatic = self._writer.auto_roll_futures
+        identity = key if automatic else contract.conId
+        current = state.targets.get(identity)
+        if automatic and state.positions:
+            # Closing one expiry gives no instruction to sell the others.
+            if current:
+                self._withdraw(key, contract, current.target_created_at)
+            return
+        previous = current or state.withdrawn.get(identity)
+        created = previous.target_created_at if previous else utc_now()
+        flat = ContractTarget(
+            execution_model_name=model,
+            contract=state.contract_spec if automatic else contract,
+            target_quantity=0,
+            target_created_at=created,
+        )
+        self._save(
+            replace(
+                state,
+                targets={**state.targets, identity: flat},
+                withdrawn={
+                    **state.withdrawn,
+                    identity: _WithdrawnTarget(model, created),
+                },
+            )
+        )
 
     def _move(self, key: str, deltas: Mapping[ibi.Contract, float]) -> None:
         state = self._items[key]
@@ -292,7 +392,11 @@ class TargetStore:
         for state in self._items.values():
             self._save(
                 replace(
-                    state, positions={}, targets={}, fill_recovery_cutoff=cleared_at
+                    state,
+                    positions={},
+                    targets={},
+                    withdrawn={},
+                    fill_recovery_cutoff=cleared_at,
                 )
             )
 

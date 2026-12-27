@@ -40,6 +40,7 @@ from .orders import (
     FillRecord,
     OrderStore,
     fill_direction,
+    submitted_quantity,
     valid_commission,
 )
 from .positions import (
@@ -520,7 +521,11 @@ class Book:
             if "roll_signals" in info.params:
                 self.order_owner(info)
                 continue
-            if info._incomplete_reason() is None:
+            # A settled optional rejection can outlive its expiry in the registry.
+            if (
+                info.rejected_take_profit_restoration
+                or info._incomplete_reason() is None
+            ):
                 continue
             if info.signal_key:
                 if isinstance(info.trade.contract, ibi.Bag):
@@ -649,7 +654,9 @@ class Book:
                 and state.position_id == info.position_id
                 and state.target_created_at == created
             ):
-                self._update_signal_state(replace(state, target=None))
+                self._update_signal_state(
+                    replace(state, target=None, withdrawn_target_created_at=created)
+                )
         elif info.role == "TARGET_ADJUSTMENT" and info.contract_spec_key:
             self.targets._withdraw(info.contract_spec_key, info.trade.contract, created)
 
@@ -927,24 +934,22 @@ class Book:
             )
         )
 
-    def update_signal_target(self, target: SignalTarget) -> SignalTarget:
-        """Accept a signal setpoint without changing the held position inputs."""
+    def update_signal_target(self, target: SignalTarget) -> SignalTarget | None:
+        """Return the current decision, or None for a replay after withdrawal."""
         if target.contract is not None:
             self.validate_target_contract(target.contract)
         current = self.positions._for_signal(target.signal_key)
         if current is not None:
+            if self.targets.stale_signal_target(
+                target.signal_key, target.target_created_at
+            ):
+                return current.target
             if current.target == target:
                 return target
-            if (
-                current.target_created_at is not None
-                and target.target_created_at is not None
-                and target.target_created_at < current.target_created_at
-            ):
-                assert current.target is not None
-                return current.target
             state = replace(
                 current,
                 target=target,
+                withdrawn_target_created_at=None,
                 position=replace(
                     current.position,
                     execution_model_name=target.execution_model_name,
@@ -987,8 +992,8 @@ class Book:
         return self.positions._put_signal(state)
 
     @_operation
-    def update_target(self, state: ContractTarget) -> ContractTarget:
-        """Save the decision independently of concrete holdings."""
+    def update_target(self, state: ContractTarget) -> ContractTarget | None:
+        """Return the current decision, or None for a replay after withdrawal."""
         return self.targets._put(self._owner(state.contract, target=True), state)
 
     @_operation
@@ -1104,6 +1109,21 @@ class Book:
         ).position
 
     @_operation
+    def request_bracket_resize(self, info: OrderInfo, order: ibi.Order) -> None:
+        """Record the new total before a correction can receive broker executions."""
+        quantity = submitted_quantity(order)
+        if (
+            self.orders.by_id(order.orderId) is not info
+            or not info.protective_exit
+            or not info.active
+            or quantity * info.signed_total_quantity <= 0
+            or abs(quantity) <= info.working_size
+        ):
+            raise ValueError("Invalid bracket resize")
+        info.signed_total_quantity = quantity
+        self.orders._put(info)
+
+    @_operation
     def request_cancellation(self, trade: ibi.Trade) -> None:
         """Record a local request before IB can synchronously confirm it."""
         info = self.orders.match_trade(trade)
@@ -1132,7 +1152,7 @@ class Book:
         # position and protection basis have been reconciled.
         if info.cancelled:
             self._withdraw_target(info)
-            if info.cancellation != "requested":
+            if info.cancellation not in {"requested", "oca"}:
                 if info.signal_key:
                     position = self.positions.for_signal(info.signal_key)
                     held = position.filled_quantity if position else 0
@@ -1221,6 +1241,25 @@ class Book:
             info.review_reason = reason
             self.save_order(info)
 
+    def manual_contract_owner(self, contract: ibi.Contract) -> tuple[ibi.Contract, str]:
+        """Return the target address and model for a held contract execution member.
+
+        A withdrawn decision still identifies the model for a user-managed expiry.
+        Automatic execution retains the model on the declaration itself.
+        """
+        state = self._owner(contract)
+        if contract.conId not in state.positions:
+            raise ValueError("Missing manual close holding")
+        if self.auto_roll_futures and state.execution_model_name:
+            return state.contract_spec, state.execution_model_name
+        if not self.auto_roll_futures:
+            decision = state.targets.get(contract.conId) or state.withdrawn.get(
+                contract.conId
+            )
+            if decision:
+                return contract, decision.execution_model_name
+        raise ValueError("Missing manual close contract owner")
+
     @_operation
     def admit_manual_close(
         self, info: OrderInfo, close: ManualClose, fill: ibi.Fill
@@ -1276,11 +1315,8 @@ class Book:
             ):
                 raise ValueError("Manual close position changed")
         else:
-            target = self.targets.for_holding(trade.contract)
-            if (
-                target is None
-                or target.execution_model_name != info.execution_model_name
-            ):
+            _, model = self.manual_contract_owner(trade.contract)
+            if model != info.execution_model_name:
                 raise ValueError("Manual close contract owner changed")
         for record in additions:
             execution = record.execution
@@ -1312,20 +1348,9 @@ class Book:
             return
         if close.signal_key is None:
             key = info.contract_spec_key
-            target = (
-                self.targets.for_contract_spec(key)
-                if self.auto_roll_futures and key
-                else self.targets.for_contract(record.contract)
-            )
-            if target is None or key is None:
-                raise ValueError("Missing manual close contract target")
-            if self.auto_roll_futures and self.positions.for_contract_spec(key):
-                # Closing one expiry gives no instruction to sell the others.
-                self.targets._withdraw(key, record.contract, target.target_created_at)
-            else:
-                self.update_target(
-                    replace(target, target_quantity=0, updated_at=utc_now())
-                )
+            if key is None:
+                raise ValueError("Missing manual close contract owner")
+            self.targets._manual_close(key, record.contract, info.execution_model_name)
         self.safety._put(replace(close, flat=True))
 
     @_operation
@@ -1377,6 +1402,21 @@ class Book:
         previous_old, previous_new = roll_movements(info)
         return old - previous_old, new - previous_new
 
+    def _record_oca_close(self, winner: OrderInfo) -> None:
+        # The winning bracket may retire before the CLOSE cancellation arrives.
+        group = winner.trade.order.ocaGroup
+        if not group or not winner.position_id:
+            return
+        for close in self.orders.query(signal_key=winner.signal_key, role="CLOSE"):
+            if (
+                close.cancellation is None
+                and close.params.get("target_quantity") == 0
+                and close.position_id == winner.position_id
+                and close.trade.order.ocaGroup == group
+            ):
+                close.cancellation = "oca"
+                self.orders._put(close)
+
     def _apply_executions(
         self,
         info: OrderInfo,
@@ -1403,9 +1443,17 @@ class Book:
                 group = roll.brackets.get(info.signal_key) if roll else None
                 roll_exit = group is not None and info.orderId in group.order_ids()
             for record in sorted(records, key=lambda item: item.time):
-                self.positions._put_signal(
-                    self.positions._after_fill(info, record, roll_exit=roll_exit)
-                )
+                before = self.positions.for_signal(info.signal_key)
+                state = self.positions._after_fill(info, record, roll_exit=roll_exit)
+                self.positions._put_signal(state)
+                if (
+                    info.protective_exit
+                    and before is not None
+                    and before.position_id == info.position_id
+                    and before.filled_quantity
+                    and not state.filled_quantity
+                ):
+                    self._record_oca_close(info)
         elif info.contract_spec_key:
             delta = sum_quantities(
                 fill_direction(record) * record.execution.shares for record in records

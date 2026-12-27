@@ -195,6 +195,11 @@ is absent. Its ``targets`` list contains at most one decision for the
 registered declaration. With user-managed expiries it can contain one
 decision per qualified member. Book computes the total from positions.
 
+Book keeps the creation time of a withdrawn decision in its execution
+document. Contract execution also retains the model for that target address
+so Book can verify a manual close. Book cannot recover a missing decision
+time or model from an earlier withdrawal that omitted it.
+
 Build the indexes offline during conversion before deployment. Keep full
 unique indexes on ``orderId`` and ``state_key`` in their respective collections.
 The single-field partial index on ``terminated`` uses
@@ -217,8 +222,10 @@ and check broker identity before resuming.
 Each attributed order stores its signed instruction in
 ``signed_total_quantity``. Broker diagnostics record the size IB supplies
 at the time of observation. A price amendment preserves the instruction's
-size. An OCA reduction can change the broker's working size
-independently. Keep both quantities for review.
+size. A bracket resize during position correction updates the instruction to
+include both prior fills and the corrected holding. An OCA reduction can
+change the broker's working size independently. Keep both quantities for
+review.
 
 Unfinished rolls retain their endpoints, participants, generation and
 submission evidence. Signal rolls also store the exit order IDs, accounted
