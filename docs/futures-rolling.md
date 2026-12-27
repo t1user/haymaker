@@ -11,7 +11,8 @@ executor compatible until completion.
 - Use one FutureRollExecutor family for the process. Preserve its mode
   and name until all accepted rolls complete. Resume saved endpoints and
   generations independently of the current selection.
-- Only discover work with `book.auto_roll_futures` enabled and outside reset.
+- Only discover work with `book.auto_roll_futures` enabled in a reconciled
+  workload. [Reset](order-recovery.md#reset) never constructs a roll executor.
   Enumerate Book positions, including contract holdings whose submitting
   decision was rejected or cancelled. Match qualified `conId` values to
   the registry selector's `past_contracts` and move those holdings to
@@ -26,7 +27,7 @@ executor compatible until completion.
   the old expiry. If that expiry is flat, complete without a BAG.
 - Before a BAG in either mode, confirm `SUBMITTING_ROLL` through the shared
   writer. Only the requesting continuation in the same workload may send
-  the order. Recheck reset, safety and holdings. Register its actual ID and
+  the order. Recheck the workload, safety and holdings. Register its actual ID and
   order in one mutation. An orphaned intent requires broker review. Never
   retry based on a matching spread size or broker net.
 - Compare fresh broker quantities on both expiries before release. COMPLETE

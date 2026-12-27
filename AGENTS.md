@@ -120,7 +120,9 @@ Discuss material deviations and obtain agreement before implementing them.
 - Compare fresh positions by account and concrete Contract. Default to
   `position_mismatch_policy: fail`. An outage alone calls for supervisor
   recovery. A supervisor reconnect must never clear a trading-disabled latch.
-  Keep reset and emergency reset distinct. Do not repair state during code work.
+  Keep [account actions](docs/order-recovery.md#reset) out of reconnects.
+  Verify flatness and no open orders before `--zero`. Liquidate before
+  accounting on `--reset` and exit. Do not repair state during code work.
 - Use only `IBKR_FLEX_TOKEN` from the process environment for Flex.
   Never read dotenv files, store credentials or log request URLs, response
   bodies or CSV contents. Use fake HTTP and synthetic reports and stores.

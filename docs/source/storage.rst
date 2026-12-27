@@ -171,12 +171,21 @@ intermediate values. On restart Book completes a pending write before it
 loads orders and state. A malformed record or conflicting revision blocks
 startup. Do not remove the marker to bypass recovery.
 
-A fill must fit in one pending document. If an account reset exceeds that
-limit, Book saves ``reset_in_progress`` before writing individual replacements.
-An interruption leaves startup blocked, including with ``--cold-start``.
-Keep the process stopped, preserve the evidence, verify and finish the
-remaining reset work offline, and obtain fresh broker confirmation that the
-account is flat before clearing the marker under operator review.
+A fill must fit in one pending document. For a larger reset, Book saves
+``reset_in_progress`` before writing individual replacements. An incomplete
+account action blocks ordinary startup. Haymaker also creates a file
+under ``storage.base_directory`` named for the selected database and state
+collection, for example ``.test_data.state.reset-pending``. This file
+protects the same installation if MongoDB is unavailable. Other hosts
+cannot see a local file. Keep every other writer stopped and use the
+original storage directory for recovery.
+
+Preserve the evidence and leave these markers in place. Verify that the
+account has no positions or open orders and follow :ref:`account-reset`.
+The fresh start requires permission to list and rename the selected MongoDB
+collections and move the active CSV file if enabled. Each rename is separate.
+An interrupted archive can leave some stores under their original names.
+Previously archived data stays under its timestamped name.
 
 Book schema 3 records ``auto_roll_futures`` alongside ``execution_mode``
 and the account in ``book:current``. Restoration requires that marker in

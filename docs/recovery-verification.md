@@ -212,7 +212,7 @@ A full fill cancels them automatically. To delay that outcome, set
 For a running Book, call `controller.suspend_broker_work()` before
 simulating a disconnect. Use `broker.offline_fill(trade)` while disconnected.
 The old client sees no callback. Use `broker.reconnect(cached_fills=[])`
-to rebuild the cache before `await controller.sync()`. For a cold start, use
+to rebuild the cache before `await controller.sync()`. For a process restart, use
 `session = broker.restarted(cached_fills=[])` with a fresh runtime and
 restore Book from the saved documents. Both paths retain the simulated
 positions and orders. The new cache contains working Trades and no fills.
@@ -238,7 +238,12 @@ evidence on both paths.
 - `test_book_recovery_boundaries.py` checks interrupted operations,
   revision conflicts, acknowledgement order, drain failure and reset markers.
 - `test_controller.py` and `test_broker_parity.py` cover live and cached
-  evidence, manual closes, offsetting gaps, missing stops and reset outcomes.
+  evidence, manual closes, offsetting gaps and missing stops.
+- `test_reset.py` exercises both CLI actions. Check broker requests before
+  storage access, simultaneous closes, execution during cancellation, failed
+  verification, signal allocations and ordinary restart after accounting.
+  Verify archives with invalid records, both blotter backends and a failed
+  rename. Use only a temporary data directory and synthetic stores.
 - `test_flex_recovery.py`, `test_flex_input.py` and `test_flex_audit.py`
   compare exact and blank references, overlapping executions, callback
   races, fees and historical differences that leave a matching broker net.

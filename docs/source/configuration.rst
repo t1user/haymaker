@@ -20,8 +20,7 @@ Values are merged in this order, from lowest to highest priority:
 #. A YAML file selected by the profile's environment variable.
 #. A YAML file supplied with ``--file`` or ``-f``.
 #. Repeatable dotted-path ``--set-option`` or ``-s`` overrides.
-#. Dedicated command-line switches such as ``--reset`` or
-   ``--gap-fill-mode``.
+#. The dataloader's positional CSV source and ``--gap-fill-mode``.
 
 Mappings are merged recursively. Lists and scalar values replace the lower
 priority value. A typed mapping such as ``blotter.saver`` is replaced as a
@@ -114,18 +113,19 @@ as strings. Quote values containing spaces or values that the shell could
 interpret. Use the bundled profile comments to find supported setting paths;
 unknown options fail when their target is constructed.
 
-Dedicated live switches are ``--cold-start``, ``--reset``, ``--zero``, and
-``--nuke``. The dataloader provides ``--gap-fill-mode`` and accepts the contract
-source CSV as its optional positional argument. Dedicated switches have the
-highest precedence.
+Choose at most one live account action. These switches apply to a single
+invocation. You cannot enable them in YAML or with ``--set-option``.
+Remove ``controller.startup`` and ``book.restore`` from override files.
+The loader rejects either setting before it connects.
 
-``--reset`` requests a reset: close all open positions and cancel pending orders.
-Book state is cleared only after reset completion is confirmed. See
-:ref:`the reset documentation <account-reset>` for completion requirements and
-failure behavior. ``--nuke`` requests a separate emergency reset: it disables
-trading before any broker operation and bypasses normal submission policies,
-without verifying completion or clearing Book state. Persistence checks remain
-active; broker or persistence failures propagate with trading left disabled.
+* ``haymaker --reset -f live_config.yaml`` cancels orders, closes net
+  broker positions, verifies the result and exits. It never imports a strategy.
+* ``haymaker strategy.py --zero -f live_config.yaml`` verifies an account
+  you already cleared offline. It archives Book and the enabled blotter,
+  then starts the strategy. **Trading can begin immediately.**
+
+Without either switch, Haymaker restores Book and reconciles before trading.
+See :ref:`account-reset` for the account scope, checks and restart procedure.
 
 .. argparse::
    :module: haymaker.config.cli_options
@@ -150,9 +150,8 @@ closely related runtime objects.
    broker logging. See :doc:`logging`.
 
 ``controller``
-   Broker-facing one-run actions under ``controller.startup``, synchronization,
-   health checks, execution verification, error filtering, unknown-trade policy,
-   bracket policy, and futures-roll time.
+   Synchronization, health checks, execution verification, error filtering,
+   unknown-trade policy, bracket policy and futures-roll time.
    ``position_mismatch_policy`` defaults to ``fail``; ``correct`` explicitly
    permits inferred signal execution Book/target corrections. See
    :ref:`position-mismatch-policy` for trading safety and offline repair.
@@ -161,10 +160,9 @@ closely related runtime objects.
    Optional execution reports. See :ref:`flex-execution-reports`.
 
 ``book``
-   Construction-time state restoration, critical-save policy, ``orders`` and
-   ``state`` Mongo collection names, and the rejected-order limit. The bundled
-   live profile restores Book before the first broker connection; ``--cold-start``
-   disables that restoration. An interrupted write still blocks cold start.
+   Critical-save policy, MongoDB order and state collection names, and the
+   rejected-order limit. Ordinary startup restores Book once before connecting.
+   A supervised reconnect reconciles the Book already in memory.
    Live execution requires ``book.save_async: true`` so broker callbacks can
    queue changes without waiting for storage. Synchronous writes are available
    only for isolated tests and offline conversion.

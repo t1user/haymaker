@@ -6,7 +6,11 @@ survive changes to the runtime or a component.
 
 ## Workload lifetime
 
-The CLI configures logging and imports the strategy after installing services.
+The CLI handles [account actions](order-recovery.md#reset) before building a
+strategy. `--reset` exits after liquidation and verification. `--zero` first
+checks the account and archives the configured accounting stores.
+
+For trading, the CLI imports the strategy after installing services.
 Import constructs the graph once. `App` runs the supervisor on the active
 asyncio loop. A reconnect can start the same graph again, with new broker
 handles. Rebind handles before reusing them across workloads.
@@ -22,8 +26,7 @@ handles. Rebind handles before reusing them across workloads.
 - After suspension or an abort, refuse strategy targets before changing Book
   or placing an order. Keep accounting active. An explicit successful sync
   for the current connection resumes submissions. Allow reconciliation to
-  restore brackets on existing holdings and complete pending rolls. Keep
-  the reset liquidation path available.
+  restore brackets on existing holdings and complete pending rolls.
 - `ConnectionSupervisor` owns IB socket recovery for live and dataloader runs,
   not gateway process management. Route restart requests through it. An outage
   alone is not unsafe trading state. Disable trading for failed recovery or
@@ -375,7 +378,7 @@ emission across a workload change.
   custom strategy-owned stores. Default component choices are documented in
   the [storage guide](source/storage.rst).
 - CLI loads configuration once. Owning subsystems construct themselves from
-  their mappings. Controller one-run actions live under `controller.startup`.
+  their mappings. Keep account actions out of persistent settings.
   Logging and dataloader `download` remain subsystem groups.
 - Live storage has `base_directory`, `mongodb.client`, `mongodb.database`.
   The [dataloader guide](dataloader.md) owns its narrower schema.

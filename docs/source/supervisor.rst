@@ -41,8 +41,11 @@ Recovery Policies
 Usage
 -----
 
-The live-trading command and managed dataloader create and run the supervisor
-automatically. Strategy modules do not need to instantiate or control it.
+Strategy runs and the managed dataloader start the supervisor automatically.
+The one-shot ``--reset`` command never starts a supervised workload.
+With ``--zero``, the supervisor takes over the verified connection after
+archiving. Neither :ref:`account action <account-reset>` runs on reconnect.
+Strategy modules do not need to instantiate or control the supervisor.
 Custom restart-enabled
 :class:`~haymaker.components.MarketDataTimeout` instances created with
 ``MarketDataTimeout.from_atom()`` must be created from ``onStart()`` or later,

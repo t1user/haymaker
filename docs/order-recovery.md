@@ -65,8 +65,10 @@ survive a process restart.
   submission, including copied replacements and reset orders. Modifications
   retain it. Preserve imported and manual references, including blanks.
   Reject conflicting nonempty references. Match by broker IDs only.
-  Register, queue the write and bind callbacks before yielding. A crash before
-  the initial write can lose attribution. Never resubmit solely on that basis.
+  During normal trading register, queue the write and bind callbacks before
+  yielding. [Reset](#reset) retains Trades until verification and attempts
+  accounting afterward. A crash before the initial write can lose attribution.
+  Never resubmit solely on that basis.
 - Validate fill identity before accounting or reporting. Conflicting permanent IDs
   must never fall back to matching local order IDs. Retain accepted order identity
   independently of mutable IB Trade objects. Log and exclude foreign/empty execution
@@ -281,13 +283,12 @@ failure policy's priority over this request.
    for the shared writer and repeat the comparison if necessary. Release
    verified manual closes only after cancellation and fresh comparison.
 2. Call `recover_brackets()` for missed entry brackets. It skips work
-   during reset, zero, emergency reset or disabled trading. A roll waiting
-   on an OPEN needs that stop before it can cancel and transfer brackets.
+   while trading is disabled. A roll waiting on an OPEN needs that stop
+   before it can cancel and transfer brackets.
    A confirmed initial stop rejection disables trading. Keep the order and
    `execution_safety:current` across restart even under `ignore`.
 3. Call `future_roller.recover()`. If this mutates Book, obtain another
-   snapshot before continuing. Follow [roll sequencing](futures-rolling.md)
-   and the [reset rules](#reset) during startup.
+   snapshot before continuing. Follow [roll sequencing](futures-rolling.md).
 4. Call `sync_brackets` for the configured missing-bracket policy. Recheck
    unsettled outcomes and changed holdings. Never treat missing evidence as
    permission to install another stop. See [model responsibilities](runtime-and-components.md#signal-positions-and-brackets).
@@ -299,26 +300,42 @@ comparison during that adjustment.
 
 ## Reset
 
-- A reset closes all open positions and cancels pending orders. Use `reset`
-  consistently for this action. Keep sequencing in `haymaker.controller.reset`.
-  `Controller.execute_reset` and `execute_emergency_reset` delegate to `Reset`
-  and `EmergencyReset`. Give cancellations a bounded grace period,
-  then liquidate even if some cancellations are unconfirmed because
-  getting flat takes priority. Startup sync still rebinds orders and
-  accounts for executions. Both executors check `_can_advance()` before
-  a waiting roll can checkpoint a BAG, including on an adjustment callback.
-  Keep the reset check in the write confirmation too. A saved submission
-  intent without a verified order still requires review.
-  Require each liquidation to finish with executions covering its submitted
-  size. Keep its OrderInfo through the wait because a paid order can leave
-  Book. Clear state only after all pre-reset orders are terminal and a fresh
-  broker request confirms flatness. On failure preserve the accounted fills
-  and reset flag, and prevent trading from being enabled.
-  `--nuke` requests an emergency reset. `EmergencyReset` disables trading before
-  any broker operation, then bypasses normal submission policies through
-  Controller's registered submission path. Persistence checks still apply.
-  Failures propagate with trading disabled. It neither verifies completion nor
-  clears Book state.
+The CLI consumes one explicit account action before strategy construction.
+Keep these actions out of Controller flags, supervised reconnects and
+configuration. See [operator instructions](source/recovery.rst#account-reset).
+
+- `--zero` uses fresh all-client order and position requests and the connected
+  session's caches. Require one flat account with no open orders before any
+  archive operation. `book/live.py` renames the raw state and order collections
+  and enabled blotter. Do this before constructing savers or reading Book,
+  since invalid records can prevent even index creation. Start the regular
+  runtime with the verified connection. Reconnects reuse its Book.
+- `controller/reset.py` owns the independent `--reset` connection's broker
+  actions. Request global cancellation first. Use the broker's concrete
+  positions, qualify any missing exchange by conId and submit all closes
+  without waiting on individual fills. Do not wait for MongoDB, strategy
+  imports, a historical probe, Flex or normal reconciliation. Never start a
+  supervisor, restore brackets, resume rolls or run a strategy on this path.
+- Keep the original Trade handles. Require terminal outcomes, fresh open
+  orders across clients and verified flat positions. Only repeat global
+  cancellation for observed working orders after closes finish. Limit a
+  second close to fresh exposure on a previously unsent Contract or a
+  concurrent execution. A stale report alone cannot authorize a duplicate.
+- After verification use `OrderSync` for known orders and offline fills.
+  Book must match the executed closes by account and concrete Contract.
+  `Book.account_reset` writes liquidation evidence and clears decisions
+  through the guarded writer. Single owners retain normal attribution.
+  For several signals, store signed allocations with the net order and
+  the common price on the cleared signal records. A fully offset group
+  gets a reference price when available. Never invent broker executions.
+- Set a local guard before liquidation so MongoDB outages cannot expose stale
+  targets to a restart on the same installation. An incomplete action also
+  sets `reset_in_progress` in MongoDB when possible. Keep startup blocked
+  until `--zero` or until the original reset has drained its accounting
+  writes and verified the broker again. Request fresh orders across clients
+  because the session cache can miss other clients' orders. Repeating
+  `--reset` cannot clear a prior failure. Check both outcomes in
+  `tests/test_reset.py`.
 
 ## Flex recovery
 

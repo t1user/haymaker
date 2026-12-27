@@ -51,11 +51,13 @@ Use coordinated Book mutations: ``apply_fill``, ``update_position``,
 mutation hooks. A custom Portfolio can save opaque normalized recovery mappings
 with ``book.portfolios.save(key, mapping)`` and ``load(key)``.
 
-Book stores orders, state and optional blotter rows in ``orders``, ``state`` and
-``blotter``. Each ``signal_execution:{signal_key}`` holds at most one position,
-its accepted target, protection and direction block. A bracket fill that flattens the position
-clears the opening target in the same operation as the fill. A reversal keeps
-held protection inputs separate from the next opening's inputs.
+By default Book uses the ``orders`` and ``state`` collections. The optional
+blotter writes to a CSV file or a configured MongoDB collection. Each
+``signal_execution:{signal_key}`` holds at most one position, its accepted
+target, protection and direction block. A bracket fill that flattens the
+position clears the opening target in the same operation as the fill.
+A reversal keeps held protection inputs separate from the next opening's
+inputs.
 
 For either setting, ``book.targets.for_contract(address)`` takes the same
 ``contract`` as a PositionTarget. Use ``book.targets.for_holding(contract)``
@@ -141,7 +143,7 @@ and net positions independently.
 Order evidence and retirement
 -----------------------------
 
-An explicit reset retains order evidence and a cutoff for delayed executions.
+A fully accounted reset retains order evidence and a cutoff for delayed executions.
 Book logs an execution timestamp at or before a reset, correction or position
 change at INFO. A previously unseen execution can still change exposure, even
 if it is genuinely old. Timing alone cannot establish whether a correction
@@ -308,34 +310,84 @@ Book never assigns a synthetic key to an unmatched zero-ID Trade.
 
 .. _account-reset:
 
-Reset and emergency reset
+Liquidate or start fresh
 -------------------------
 
-A **reset** closes all open positions and cancels pending orders. Request it
-with ``--reset`` or ``controller.startup.reset``. Controller executes the reset
-through ``Controller.execute_reset()``. It waits briefly for cancellations,
-then attempts liquidation even if some cancellations remain unconfirmed.
-Startup reconciles orders and accounts for offline fills before liquidation.
-While reset is pending, neither discovery nor recovery submits a new roll
-order, even if an adjustment finished offline. Check both expiries for
-fills on a spread submitted before reset. An unverified submission still
-requires review.
+Stop the running strategy and any automatic relaunch first. Use the same
+configuration, including the IB endpoint, MongoDB database and storage
+directory. Both commands require a single account or subaccount dedicated
+to Haymaker. Check the selected account before running either command.
 
-Controller clears Book only when all pre-reset orders are terminal, each
-required liquidation has finished with accounted executions covering its full
-size, and a fresh broker position request confirms flatness. Commissions can
-arrive later. Cached positions can guide a residual close if a request fails.
-Only the final fresh request can confirm flatness.
+Emergency liquidation with ``--reset``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-On failure, Controller disables trading and retains the reset flag and recovery
-state, including any fills that occurred during the attempt. It does not retry
-an accepted liquidation automatically.
+.. code-block:: bash
 
-``Controller.execute_emergency_reset()`` (also requested by ``--nuke``) disables
-trading before cancelling orders and submitting closes for cached broker
-positions. It bypasses normal submission policies, but order registration and
-persistence checks still apply. It does not verify completion or clear Book
-state. Broker and persistence failures propagate with trading left disabled.
+   haymaker --reset -f live_config.yaml
+
+**This sends live orders.** Global cancellation includes orders placed
+through TWS and other API clients. Haymaker requests positions and sends
+a market order for the net quantity of each concrete Contract. It can use
+the connected session's positions if the first request fails. It submits
+the closes without waiting for individual fills. Each close uses ``DAY``
+and requests execution outside regular trading hours. Haymaker never imports
+a strategy, starts a roll or resumes trading. It ignores any strategy path
+you supply.
+
+Each expiry closes separately. If two signals hold +2 and -1 on the same
+Contract, Haymaker sells one. If they hold +2 and -2, it sends no order.
+Book discrepancies, a missing Flex token and database outages cannot hold
+up liquidation.
+
+Haymaker waits for terminal orders and checks fresh positions and open
+orders across clients. A competing fill during cancellation can require
+another close. A rejection, a timeout or a lost connection can leave
+working orders or exposure. **If verification fails, inspect the broker
+immediately.** Check actual executions and working quantities before
+sending anything else. The command exits with a failure if it cannot
+verify the result.
+
+After verification Haymaker tries to account for the closes. A shared
+close uses the quantity-weighted price of its executions. Fully offset
+signals use a common market or entry price when available. They have no
+broker fill. Haymaker checks positions and open orders again after
+accounting. A successful exit confirms liquidation. Check the final log
+message to see whether you can restart normally.
+
+* **Reset accounting complete** means you can start normally when the
+  strategy is ready. Book retains order evidence, sets signal targets
+  to zero and clears holdings, contract targets, rolls and Portfolio state.
+  Missing commissions can arrive later.
+* **Broker flat, reset accounting incomplete** means liquidation succeeded
+  but the old Book is unsafe to resume. Keep trading stopped. Review the
+  available evidence and use ``--zero`` when ready to start fresh. The
+  same procedure applies after an interrupted or unverified reset once
+  you have resolved any remaining broker positions and orders.
+
+Fresh start with ``--zero``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   haymaker strategy.py --zero -f live_config.yaml
+
+Use this only after you have cleared every position and order offline and
+decided to discard the previous accounting state. Haymaker requests broker
+positions and open orders across clients. It refuses to proceed if either
+check fails, any position remains or any order is open. The check sends
+no close or cancellation.
+
+On success Haymaker archives the configured Book state, orders and enabled
+blotter with a shared UTC suffix such as ``_zeroed_20261227T143000123456Z``.
+The MongoDB database name stays the same. Haymaker moves only the active
+CSV file when using a CSV blotter. Older timestamped files, other collections,
+market data and Signal data stay in place.
+Haymaker skips the old records, creates a fresh Book and starts the strategy
+under normal supervision. **New targets can open positions immediately.**
+
+If archiving stops partway through, preserve the archives and fix the storage
+problem. Recheck the broker and repeat ``--zero``. See
+:ref:`storage:Accounting persistence` for restart protection.
 
 Controller and reporting
 ------------------------
@@ -409,7 +461,7 @@ The last execution supplies ``last_fill_time``. Disabling the blotter leaves
 these accounting records intact.
 
 Controller offers a detached row once per resident order. Live reporting
-never reads past rows. A cold start skips orders already marked ready.
+never reads past rows. A restart skips orders already marked ready.
 A crash can lose a queued row or duplicate one if the report reached storage
 before the order write. Use Book evidence for recovery.
 
@@ -562,7 +614,7 @@ Changing the rolling setting or Book schema
 
 A populated Book requires its original execution mode and rolling setting.
 Startup refuses an earlier schema or a different ``auto_roll_futures``.
-Do not edit the marker or use ``--cold-start`` to bypass that check.
+Preserve the marker and recover the original Book before making the change.
 
 Recover with the version and configuration that wrote the data. Reconcile
 orders, executions, fees, protection and unfinished rolls before switching.
@@ -773,9 +825,9 @@ Cutover and rollback
    separately authorized conversion. See :ref:`state-conversion`.
 3. Require verified readback, the current schema and a successful isolated
    restore. Check outstanding orders, pending writes, manual closes and roll
-   state. On the first startup leave restoration enabled. Do not use
-   ``--cold-start`` to bypass restoration. Verify the broker's open orders,
-   fresh positions and brackets against Book before allowing strategy work.
+   state. Start normally so Haymaker restores the converted Book. Verify
+   the broker's open orders, fresh positions and brackets against Book before
+   allowing strategy work.
    Reconcile any fill during downtime. Never run both writers.
 4. If verification fails before any new trading, stop the new runtime,
    preserve both databases and check the broker again before considering
