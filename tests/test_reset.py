@@ -409,6 +409,8 @@ def command(monkeypatch, tmp_path, storage, broker):
     """Run the actual parser and action workflow with no real socket or file logging."""
     from haymaker import cli
 
+    # The CLI owns only the queues created during this invocation.
+    monkeypatch.setattr(cli.QueueRunner, "_instances", [])
     monkeypatch.setattr(cli, "setup_logging", Mock())
     monkeypatch.setattr(cli, "shutdown_logging_queue", Mock())
     monkeypatch.setattr(cli, "MongoService", lambda options: storage.mongo)

@@ -52,6 +52,16 @@ def _roll(controller):
     controller.future_roller.roll()
 
 
+async def _wait_for_roll(rolling, stage):
+    runtime, _, controller, (old, _, _) = rolling
+    key = runtime.contract_registry.series_key(old)
+    assert await wait_for_condition(
+        lambda: runtime.book.rolls.for_series(key).stage is stage
+    )
+    if controller._extra_sync:
+        await controller._extra_sync
+
+
 def apply_day_preset(broker, trade):
     if trade.order.orderType == "MKT" and not trade.order.tif:
         wrapper = broker.wrapper
@@ -1599,7 +1609,7 @@ async def test_restored_target_after_old_expiry_leaves_registry(
     await settle_events()
     combo = broker.submitted[-1]
     await broker.commission(await broker.fill(combo))
-    await settle_events()
+    await _wait_for_roll(rolling, FutureRollStage.COMPLETE)
     registry = ContractRegistry(today=ROLL_DAY)
     registry.register_contract_spec(ES)
     registry.reset_data(
@@ -2206,9 +2216,7 @@ async def test_offsetting_group_reuses_one_price_after_restart(
     assert await controller.sync() is SyncOutcome.OK
     assert len(broker.cancellations) == 4
     controller.future_roller.recover()
-    await settle_events()
-    if controller._extra_sync:
-        await controller._extra_sync
+    await _wait_for_roll(rolling, FutureRollStage.COMPLETE)
     _check_transfers(rolling, (3, -3), 1.5, ids)
     _check_endpoints(rolling, state_saver, 0, -1)
     assert not _spreads(broker) and not runtime.book.orders.query(role="ROLL")
@@ -2751,7 +2759,7 @@ async def test_roll_keeps_brackets_of_participant_closed_while_waiting(
     assert combo.order.action == "SELL" and combo.order.totalQuantity == 2
     if outcome == "reject":
         broker.reject(combo)
-        await settle_events()
+        await _wait_for_roll(rolling, FutureRollStage.BLOCKED)
         state = runtime.book.rolls.for_signal("alpha")
         assert "original brackets restored" in state.failure_reason
         assert not state.brackets["alpha"].replacements
@@ -2921,7 +2929,7 @@ async def test_rejected_bag_restores_old_group(rolling, state_saver, policy):
     (combo,) = _spreads(broker)
     assert len(broker.cancellations) == 4
     broker.reject(combo)
-    await settle_events()
+    await _wait_for_roll(rolling, FutureRollStage.BLOCKED)
     state = runtime.book.rolls.for_signal("alpha")
     assert state.stage is FutureRollStage.BLOCKED
     assert "original brackets restored" in state.failure_reason
